@@ -79,8 +79,15 @@ func testEventsSecret() [stores.SecretLen]byte { return event.ColdIndexSecret(te
 // testEventsSecretBytes is testEventsSecret as a slice, for ingest.Config.EventsSecret.
 func testEventsSecretBytes() []byte { s := testEventsSecret(); return s[:] }
 
-// testCatalogSecret is testTxhashKey as the catalog secret hot DBs open with.
-var testCatalogSecret = [32]byte(testTxhashKey)
+// testHotSecrets is the secret source hot DBs open with: testTxhashKey is
+// the catalog secret.
+type testHotSecrets struct{}
+
+func (testHotSecrets) Secret() [32]byte { return [32]byte(testTxhashKey) }
+
+func (testHotSecrets) TxHashIndexLayout() geometry.TxHashIndexLayout {
+	return geometry.NewLayout("").TxHashIndex()
+}
 
 // ───────────────────────── test metric sink ─────────────────────────
 
@@ -1372,7 +1379,7 @@ func TestWriteColdChunk_DrainStreamError_NoArtifact(t *testing.T) {
 func openTestHotDB(t *testing.T) *hotchunk.DB {
 	t.Helper()
 	dirs := geometry.NewLayout(t.TempDir()).HotChunkDirs(0)
-	db, err := hotchunk.Open(dirs, chunk.ID(0), testCatalogSecret, hotTestLogger())
+	db, err := hotchunk.Open(dirs, chunk.ID(0), testHotSecrets{}, hotTestLogger())
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = db.Close() })
 	return db
@@ -1482,7 +1489,7 @@ func TestHotService_EmitsEveryPhaseOnSuccess(t *testing.T) {
 // no whole-ledger sample.
 func TestHotService_EmitsEveryPhaseOnFailedApply(t *testing.T) {
 	dirs := geometry.NewLayout(t.TempDir()).HotChunkDirs(0)
-	db, err := hotchunk.Open(dirs, chunk.ID(0), testCatalogSecret, hotTestLogger())
+	db, err := hotchunk.Open(dirs, chunk.ID(0), testHotSecrets{}, hotTestLogger())
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = db.Close() })
 	// A file where the events index wants its load directory makes every
