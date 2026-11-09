@@ -57,8 +57,9 @@ data_path = "/var/stellar/rpc-v2"
 # from the ledger packs after losing the disk. A first start holds every
 # window's .bin files at once, so size that volume for the full history. events
 # and events_index move independently: the indexes are small and read randomly,
-# so putting events_index on fast disk speeds up filtered event queries over
-# wide ranges.
+# so a fast disk speeds up filtered event queries over wide ranges, but only
+# use one that survives a node replacement. After losing events_index, every
+# chunk's events have to be rebuilt from the ledger packs.
 #catalog = ""        # {data_path}/catalog/rocksdb  (catalog RocksDB)
 #ledgers = ""        # {data_path}/ledgers          (ledger packs)
 #events = ""         # {data_path}/events/data      (event packs)
