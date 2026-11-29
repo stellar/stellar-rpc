@@ -23,6 +23,7 @@ import (
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/observability"
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/query"
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/stores/hotchunk"
+	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/stores/ledger"
 )
 
 // run is the daemon's startup, in two steps: (1) BACKFILL to the tip, then
@@ -100,6 +101,8 @@ func run(ctx context.Context, cfg StartConfig) error {
 		}
 	}()
 	cfg.Exec.Process.HotHandle = registry.Handle
+	// The lifecycle's freezes run beside queries; the catch-up above ran before them.
+	cfg.Exec.Process.FreezeCopyLimit = ledger.NewFreezeCopyLimit()
 	// Runs after g.Wait joins the loops below; Registry.Close owns the
 	// double-close story.
 	defer registry.Close()

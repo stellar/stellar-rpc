@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"os"
 
+	"golang.org/x/time/rate"
+
 	"github.com/stellar/go-stellar-sdk/ingest/ledgerbackend"
 	supportlog "github.com/stellar/go-stellar-sdk/support/log"
 
@@ -44,6 +46,11 @@ type ProcessConfig struct {
 	// compaction and read a just-deleted file. Nil during the startup catch-up
 	// (before ingestion starts, so no writer is open), where a read-only reopen is safe.
 	HotHandle func(chunk.ID) (*hotchunk.DB, bool)
+
+	// FreezeCopyLimit, if set, limits the freezes' ledger copies (see
+	// ledger.NewFreezeCopyLimit). Nil during the startup catch-up, which runs
+	// before serving starts, so its freezes copy at full speed.
+	FreezeCopyLimit *rate.Limiter
 }
 
 func (cfg ProcessConfig) validate() error {
@@ -139,7 +146,7 @@ func processChunk(ctx context.Context, chunkID chunk.ID, artifacts catalog.Artif
 	}
 	ic := ingestConfigFor(artifacts, chunkID, cfg)
 	if hot != nil {
-		if ferr := ingest.FreezeColdChunk(ctx, cfg.Logger, chunkID, hot, dirs, cfg.Sink, ic); ferr != nil {
+		if ferr := ingest.FreezeColdChunk(ctx, cfg.Logger, chunkID, hot, dirs, cfg.Sink, ic, cfg.FreezeCopyLimit); ferr != nil {
 			return fmt.Errorf("freeze chunk %s %s: %w", chunkID, artifacts, ferr)
 		}
 	} else {

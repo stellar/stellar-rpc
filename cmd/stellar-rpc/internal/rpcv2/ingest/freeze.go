@@ -7,6 +7,8 @@ import (
 	"os"
 	"time"
 
+	"golang.org/x/time/rate"
+
 	supportlog "github.com/stellar/go-stellar-sdk/support/log"
 
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/chunk"
@@ -23,6 +25,7 @@ import (
 // event data seals are decompressed and extracted again. The artifacts are
 // WriteColdChunk's bytes, and so are the metrics and the failure semantics:
 // the first error stops the freeze, and a retry overwrites what it left.
+// The ledger copy's reads wait on copyLimit if it is set.
 func FreezeColdChunk(
 	ctx context.Context,
 	logger *supportlog.Entry,
@@ -31,6 +34,7 @@ func FreezeColdChunk(
 	dirs ColdDirs,
 	sink MetricSink,
 	cfg Config,
+	copyLimit *rate.Limiter,
 ) error {
 	if err := cfg.validate(); err != nil {
 		return err
@@ -51,7 +55,7 @@ func FreezeColdChunk(
 			return db.FreezeLedgersCold(ctx, dirs.LedgerPack, ledger.ColdWriterOptions{
 				Concurrency:  coldEncoderConcurrency,
 				BytesPerSync: coldBytesPerSync,
-			})
+			}, copyLimit)
 		}); err != nil {
 			return err
 		}

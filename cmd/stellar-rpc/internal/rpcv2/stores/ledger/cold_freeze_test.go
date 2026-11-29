@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"golang.org/x/time/rate"
 
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/chunk"
 )
@@ -25,7 +26,21 @@ func TestFreezeColdFromStore_RefusesAGapAndAShortChunk(t *testing.T) {
 			require.NoError(t, addLedgers(h, Entry{Seq: seq, Bytes: []byte("v")}))
 		}
 		path := filepath.Join(t.TempDir(), "x.pack")
-		_, err := FreezeColdFromStore(context.Background(), c, store, path, ColdWriterOptions{})
+		_, err := FreezeColdFromStore(context.Background(), c, store, path, ColdWriterOptions{}, nil)
 		require.ErrorContains(t, err, tc.want)
 	}
+}
+
+// A ledger bigger than the limit's burst is waited for in burst-sized steps,
+// and a cancelled context ends the wait.
+func TestWaitCopyLimit(t *testing.T) {
+	require.NoError(t, waitCopyLimit(context.Background(), rate.NewLimiter(1e9, 4), 10))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	require.ErrorIs(t, waitCopyLimit(ctx, rate.NewLimiter(1, 4), 10), context.Canceled)
+
+	// No limit copies at full speed but still stops when ctx ends.
+	require.NoError(t, waitCopyLimit(context.Background(), nil, 10))
+	require.ErrorIs(t, waitCopyLimit(ctx, nil, 10), context.Canceled)
 }

@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"golang.org/x/sync/errgroup"
+	"golang.org/x/time/rate"
 
 	sdkingest "github.com/stellar/go-stellar-sdk/ingest"
 	supportlog "github.com/stellar/go-stellar-sdk/support/log"
@@ -357,10 +358,13 @@ func (d *DB) FreezeEventsCold(
 const freezeWorkers = 1
 
 // FreezeLedgersCold builds the chunk's cold ledger pack at packPath from the
-// shared store: see ledger.FreezeColdFromStore. The chunk must be complete,
-// and the DB may be open read-only.
-func (d *DB) FreezeLedgersCold(ctx context.Context, packPath string, opts ledger.ColdWriterOptions) (int, error) {
-	return ledger.FreezeColdFromStore(ctx, d.chunkID, d.store, packPath, opts)
+// shared store, its reads waiting on copyLimit if it is set: see
+// ledger.FreezeColdFromStore. The chunk must be complete, and the DB may be
+// open read-only.
+func (d *DB) FreezeLedgersCold(
+	ctx context.Context, packPath string, opts ledger.ColdWriterOptions, copyLimit *rate.Limiter,
+) (int, error) {
+	return ledger.FreezeColdFromStore(ctx, d.chunkID, d.store, packPath, opts, copyLimit)
 }
 
 // FreezeTxhashCold writes the chunk's cold .bin at path from the shared

@@ -68,7 +68,7 @@ func TestFreezeColdChunk_ByteIdenticalToWalk(t *testing.T) {
 	}
 	ctx := context.Background()
 	require.NoError(t, WriteColdChunk(ctx, testLogger(), chunkID, rawIter, walk, nil, cfg))
-	require.NoError(t, FreezeColdChunk(ctx, testLogger(), chunkID, db, frozen, nil, cfg))
+	require.NoError(t, FreezeColdChunk(ctx, testLogger(), chunkID, db, frozen, nil, cfg, nil))
 	require.NoDirExists(t, frozen.TxhashRuns)
 
 	eventFiles := []string{event.EventsPackName(chunkID), event.IndexPackName(chunkID), event.IndexHashName(chunkID)}
