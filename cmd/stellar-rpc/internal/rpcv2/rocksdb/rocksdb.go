@@ -6,6 +6,7 @@ package rocksdb
 import (
 	"bytes"
 	"cmp"
+	"context"
 	"errors"
 	"fmt"
 	"iter"
@@ -18,8 +19,11 @@ import (
 
 	"github.com/dustin/go-humanize"
 	"github.com/linxGnu/grocksdb"
+	"golang.org/x/sync/errgroup"
 
 	supportlog "github.com/stellar/go-stellar-sdk/support/log"
+
+	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/packfile"
 )
 
 var (
@@ -117,6 +121,11 @@ type Config struct {
 	// should already hold. Ignored when ReadOnly is set (read-only never creates
 	// regardless).
 	MustExist bool
+
+	// MultiGetConcurrency is how many goroutines one BatchMultiGet reads on,
+	// each taking a contiguous share of the keys. RocksDB is built without
+	// io_uring, so a MultiGet reads one block after another. Zero means 1.
+	MultiGetConcurrency int
 }
 
 // Store is the Layer-1 RocksDB handle. Concrete struct: one impl,
@@ -240,7 +249,7 @@ func (s *Store) GetPinned(cf string, key []byte, fn func(value []byte) error) (b
 	return s.getPinnedWith(s.ro, cf, key, fn)
 }
 
-// BatchMultiGet reads many keys from cf in a single batched call.
+// BatchMultiGet reads many keys from cf.
 // Returns a [][]byte of length len(keys) where result[i] is the
 // value for keys[i] (a fresh copy the caller owns), or nil if that
 // key is absent. An empty keys slice returns (nil, nil).
@@ -250,14 +259,16 @@ func (s *Store) GetPinned(cf string, key []byte, fn func(value []byte) error) (b
 // merge adjacent SST seeks across the input set. Behavior on
 // unsorted input is undefined per RocksDB semantics.
 //
-// Uses async_io read options so the kernel can issue overlapping
-// I/Os under the hood (notable on EBS / high random-latency
-// storage). The batched call is a single CGO crossing; callers
-// needing cancellation between individual key reads should not use
-// this API — split into multiple calls or use Get in a loop.
-func (s *Store) BatchMultiGet(cf string, keys [][]byte) ([][]byte, error) {
+// The keys are read in up to Config.MultiGetConcurrency contiguous shares, the
+// first on the calling goroutine and each other on its own. A done ctx fails
+// the call before it reads. A panic in a read is logged and returned as a
+// *packfile.PanicError.
+func (s *Store) BatchMultiGet(ctx context.Context, cf string, keys [][]byte) ([][]byte, error) {
 	if len(keys) == 0 {
 		return nil, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -269,28 +280,46 @@ func (s *Store) BatchMultiGet(cf string, keys [][]byte) ([][]byte, error) {
 		return nil, err
 	}
 
-	// Fresh ReadOptions: mutating s.ro would surface async_io to
-	// every concurrent reader on this Store.
-	ro := grocksdb.NewDefaultReadOptions()
-	ro.SetAsyncIO(true)
-	defer ro.Destroy()
-
-	pinned, err := s.db.BatchedMultiGetCF(ro, cfh, true /* sortedInput */, keys...)
+	results := make([][]byte, len(keys))
+	workers := min(max(1, s.cfg.MultiGetConcurrency), len(keys))
+	if workers == 1 {
+		err = s.multiGetInto(cfh, keys, results)
+	} else {
+		share := (len(keys) + workers - 1) / workers
+		var group errgroup.Group
+		for lo := share; lo < len(keys); lo += share {
+			hi := min(lo+share, len(keys))
+			group.Go(func() error { return s.multiGetInto(cfh, keys[lo:hi], results[lo:hi]) })
+		}
+		err = errors.Join(s.multiGetInto(cfh, keys[:share], results[:share]), group.Wait())
+	}
 	if err != nil {
 		return nil, fmt.Errorf("rocksdb: batched multi get on %q: %w", cf, err)
 	}
-	defer pinned.Destroy()
-
-	results := make([][]byte, len(keys))
-	for i, p := range pinned {
-		if !p.Exists() {
-			continue
-		}
-		// p.Data() points into the pinned cache page; copy before
-		// Destroy invalidates it.
-		results[i] = bytes.Clone(p.Data())
-	}
 	return results, nil
+}
+
+// multiGetInto reads one share of a BatchMultiGet's keys in one batched call
+// and copies each value found into results at the key's position.
+func (s *Store) multiGetInto(cfh *grocksdb.ColumnFamilyHandle, keys, results [][]byte) (err error) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			err = packfile.NewPanicError(s.cfg.Logger, "rocksdb: batched multi get", recovered)
+		}
+	}()
+	pinned, err := s.db.BatchedMultiGetCF(s.ro, cfh, true /* sortedInput */, keys...)
+	if err != nil {
+		return err
+	}
+	defer pinned.Destroy()
+	for i, p := range pinned {
+		if p.Exists() {
+			// p.Data() points into the pinned cache page; copy before
+			// Destroy invalidates it.
+			results[i] = bytes.Clone(p.Data())
+		}
+	}
+	return nil
 }
 
 // Delete removes key from cf. Idempotent: no error on miss.
@@ -454,7 +483,7 @@ func (s *Store) GetAsOf(snap *Snapshot, cf string, key []byte) ([]byte, bool, er
 		return nil, false, ErrSnapshotReleased
 	}
 	// Fresh ReadOptions: setting the snapshot on shared s.ro would surface it
-	// to every concurrent live reader (same reason as BatchMultiGet).
+	// to every concurrent live reader.
 	ro := grocksdb.NewDefaultReadOptions()
 	ro.SetSnapshot(snap.snap)
 	defer ro.Destroy()

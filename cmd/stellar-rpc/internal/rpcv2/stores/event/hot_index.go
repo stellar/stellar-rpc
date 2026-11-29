@@ -1,6 +1,7 @@
 package event
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"fmt"
@@ -73,31 +74,6 @@ func (x *hotIndex) seal(s *hotSlab) error {
 		return fmt.Errorf("events: seal index slab %d: %w", s.slab, err)
 	}
 	return nil
-}
-
-// sealedBitmap reads a term's event ids in a sealed slab, nil if it has none.
-func (x *hotIndex) sealedBitmap(slab uint32, k TermKey) (*roaring.Bitmap, error) {
-	val, found, err := x.store.Get(IndexCF, hotIndexKey(slab, k))
-	if err != nil || !found {
-		return nil, err
-	}
-	bm := roaring.New()
-	if _, err := bm.FromUnsafeBytes(val); err != nil {
-		return nil, fmt.Errorf("decode %s slab %d: %w", IndexCF, slab, err)
-	}
-	return bm, nil
-}
-
-// slabBitmap returns a term's event ids in one slab, nil if it has none:
-// from memory while v holds the slab, from IndexCF once it is sealed.
-func (x *hotIndex) slabBitmap(v *stores.View[hotSlab], slab uint32, k TermKey) (*roaring.Bitmap, error) {
-	switch {
-	case slab == v.Live.slab:
-		return v.Live.bitmap(k), nil
-	case v.Prev != nil && slab == v.Prev.slab:
-		return v.Prev.bitmap(k), nil
-	}
-	return x.sealedBitmap(slab, k)
 }
 
 // ledgerTerms are consecutive events' terms, event i's at
@@ -194,7 +170,8 @@ func (x *hotIndex) add(startID uint32, t *ledgerTerms) error {
 }
 
 // lookup returns each term's event ids in the slabs the window touches, and
-// the id range those slabs span.
+// the id range those slabs span: from IndexCF for the sealed slabs, then from
+// memory for the slabs v holds, which are the newest.
 func (x *hotIndex) lookup(ctx context.Context, terms []Term, window IDRange) ([]*roaring.Bitmap, IDRange, error) {
 	out := make([]*roaring.Bitmap, len(terms))
 	for i := range out {
@@ -211,19 +188,74 @@ func (x *hotIndex) lookup(ctx context.Context, terms []Term, window IDRange) ([]
 
 	keys := keysUnder(x.secret, terms)
 	v := x.unsealed.Load()
-	for slab := first; slab <= min(last, v.Live.slab); slab++ {
-		if err := ctx.Err(); err != nil {
-			return nil, IDRange{}, err
+	inMemory := []*hotSlab{v.Live}
+	if v.Prev != nil {
+		inMemory = []*hotSlab{v.Prev, v.Live}
+	}
+	if err := x.orSealed(ctx, keys, first, min(last+1, inMemory[0].slab), out); err != nil {
+		return nil, IDRange{}, err
+	}
+	for _, slab := range inMemory {
+		if slab.slab < first || slab.slab > last {
+			continue
 		}
 		for i, k := range keys {
-			bm, err := x.slabBitmap(v, slab, k)
-			if err != nil {
-				return nil, IDRange{}, err
-			}
-			if bm != nil {
+			if bm := slab.bitmap(k); bm != nil {
 				out[i].Or(bm)
 			}
 		}
 	}
 	return out, covered, nil
+}
+
+// orSealed ORs each key's event ids in the sealed slabs [from, to) into out at
+// the key's position, reading IndexCF matchBatchSize keys at a time as
+// FetchEvents does. Keys are slab first, so taking the slabs in order with the
+// terms sorted by key reads them in ascending order.
+func (x *hotIndex) orSealed(ctx context.Context, keys []TermKey, from, to uint32, out []*roaring.Bitmap) error {
+	if from >= to {
+		return nil
+	}
+	byKey := make([]int, len(keys))
+	for i := range byKey {
+		byKey[i] = i
+	}
+	slices.SortFunc(byKey, func(a, b int) int { return bytes.Compare(keys[a][:], keys[b][:]) })
+
+	step := max(1, matchBatchSize)
+	batch := make([][]byte, 0, min(step, int(to-from)*len(keys)))
+	batchTerms := make([]int, 0, cap(batch))
+	read := func() error {
+		values, err := x.store.BatchMultiGet(ctx, IndexCF, batch)
+		if err != nil {
+			return err
+		}
+		for j, val := range values {
+			if val == nil {
+				continue
+			}
+			bm := roaring.New()
+			if _, err := bm.FromUnsafeBytes(val); err != nil {
+				return fmt.Errorf("decode %s slab %d: %w", IndexCF, binary.BigEndian.Uint16(batch[j]), err)
+			}
+			out[batchTerms[j]].Or(bm)
+		}
+		batch, batchTerms = batch[:0], batchTerms[:0]
+		return nil
+	}
+	for slab := from; slab < to; slab++ {
+		for _, i := range byKey {
+			batch = append(batch, hotIndexKey(slab, keys[i]))
+			batchTerms = append(batchTerms, i)
+			if len(batch) == step {
+				if err := read(); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	if len(batch) > 0 {
+		return read()
+	}
+	return nil
 }

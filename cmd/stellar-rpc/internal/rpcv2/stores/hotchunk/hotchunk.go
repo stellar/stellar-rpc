@@ -103,6 +103,8 @@ func config(dirs geometry.HotDirs, logger *supportlog.Entry, readOnly, mustExist
 		PerCFOptions:   perCF,
 		ReadOnly:       readOnly,
 		MustExist:      mustExist,
+
+		MultiGetConcurrency: 16,
 	}
 }
 
