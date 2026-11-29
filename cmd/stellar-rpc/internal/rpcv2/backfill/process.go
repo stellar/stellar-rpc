@@ -249,20 +249,20 @@ func resolveHotSource(
 }
 
 // tryHotSource handles the hot branch under a "ready" key: it opens the chunk's
-// shared hot DB read-only (never auto-healed) straight from its Layout path.
+// shared hot DB read-only (never auto-healed) straight from its Layout dirs.
 // used=true when present AND complete; used=false when present-but-incomplete
 // (staleness, caller falls through); err when a "ready" DB is absent or unopenable
 // — an ordinary run-failing error, detected lazily on the open.
 func tryHotSource(
 	state geometry.HotState, chunkID chunk.ID, cfg ProcessConfig,
 ) (ledgerbackend.LedgerStream, func() error, bool, error) {
-	dir := cfg.Catalog.Layout().HotChunkPath(chunkID)
+	dirs := cfg.Catalog.Layout().HotChunkDirs(chunkID)
 	// Open the chunk's shared multi-CF DB READ-ONLY via the single ready-open
 	// enforcement site: the freeze reads its ledgers to re-derive the cold artifacts
 	// and must never mutate it (the read-only open replays any un-synced WAL into
 	// memtables but persists nothing). An absent or gutted "ready" DB fails the open
 	// — fails the run, never auto-created.
-	hot, err := hotchunk.OpenReadyView(state, dir, chunkID, cfg.Catalog.Secret(), cfg.Logger)
+	hot, err := hotchunk.OpenReadyView(state, dirs, chunkID, cfg.Catalog.Secret(), cfg.Logger)
 	if err != nil {
 		return nil, nil, false, err
 	}

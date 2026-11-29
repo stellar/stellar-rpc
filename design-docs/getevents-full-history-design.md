@@ -190,8 +190,8 @@ completely differently — the pack is streamed sequentially and holds
 almost all of the bytes, while `index.pack` is probed at random — so a
 deployment can put the index on storage with the IOPS to serve those
 probes without moving the pack's terabytes with it. The runs an index
-build spills (`{chunk}-index.runs/`) are written under the hot root's
-`scratch/` directory and merged once at finalize. The two roots
+build spills (`{chunk}-index.runs/`) are written under the scratch root
+and merged once at finalize. The two roots
 default to siblings:
 
 ```

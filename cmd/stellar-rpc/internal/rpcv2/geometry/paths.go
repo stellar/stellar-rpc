@@ -15,68 +15,73 @@ import (
 //
 //	{root}/
 //	├── catalog/rocksdb/
-//	├── hot/
-//	│   ├── {chunk:08d}/                                      (per-chunk hot RocksDB)
-//	│   ├── txhash-index-{window:08d}/{lo:08d}-{hi:08d}.idx   (the window still being rebuilt)
-//	│   └── scratch/{chunk:08d}-index.runs/                   (while a chunk's events index is built)
+//	├── hot/{chunk:08d}/                     (a hot DB's data files)
+//	├── hot-wal/{chunk:08d}/                 (a hot DB's WAL, MANIFEST and other small files)
+//	├── scratch/{chunk:08d}-index.runs/      (while a chunk's events index is built)
 //	├── ledgers/{bucket:05d}/{chunk:08d}.pack
 //	├── events/
 //	│   ├── data/{bucket:05d}/{chunk:08d}-events.pack
 //	│   └── index/{bucket:05d}/{chunk:08d}-index.pack (+ -index.hash)
 //	└── txhash/
 //	    ├── raw/{bucket:05d}/{chunk:08d}.bin
-//	    └── index/{idx:08d}/{lo:08d}-{hi:08d}.idx  (terminal windows)
+//	    └── index/{idx:08d}/{lo:08d}-{hi:08d}.idx
 //
 // Each root is independently settable (NewLayoutFromRoots) for the [storage]
 // path overrides. Bucket ids never appear in meta-store keys.
 type Layout struct {
-	catalogRoot     string // meta-store RocksDB dir (a leaf, not a tree root)
-	hotRoot         string
-	ledgersRoot     string
-	eventsRoot      string
-	eventsIndexRoot string
-	txhashRawRoot   string
-	txhashIndexRoot string
-	txhash          TxHashIndexLayout
+	roots  Roots
+	txhash TxHashIndexLayout
+}
+
+// Roots are the per-tree roots of a Layout. Catalog is the meta-store RocksDB
+// dir, a leaf rather than a tree root.
+type Roots struct {
+	Catalog     string
+	Hot         string
+	HotWAL      string
+	Scratch     string
+	Ledgers     string
+	Events      string
+	EventsIndex string
+	TxHashRaw   string
+	TxHashIndex string
+}
+
+// All is every root: the trees a second daemon could point at independently.
+func (r Roots) All() []string {
+	return []string{r.Catalog, r.Hot, r.HotWAL, r.Scratch, r.Ledgers, r.Events, r.EventsIndex, r.TxHashRaw, r.TxHashIndex}
 }
 
 // NewLayout is the no-override deployment: NewLayoutFromRoots of the per-tree
 // roots a Config resolves with nothing overridden.
 func NewLayout(root string) Layout {
-	return Layout{
-		catalogRoot:     filepath.Join(root, "catalog", "rocksdb"),
-		hotRoot:         filepath.Join(root, "hot"),
-		ledgersRoot:     filepath.Join(root, "ledgers"),
-		eventsRoot:      filepath.Join(root, "events", "data"),
-		eventsIndexRoot: filepath.Join(root, "events", "index"),
-		txhashRawRoot:   filepath.Join(root, "txhash", "raw"),
-		txhashIndexRoot: filepath.Join(root, "txhash", "index"),
-		txhash:          TxHashIndexLayout{cpi: ChunksPerTxhashIndex},
-	}
+	return NewLayoutFromRoots(Roots{
+		Catalog:     filepath.Join(root, "catalog", "rocksdb"),
+		Hot:         filepath.Join(root, "hot"),
+		HotWAL:      filepath.Join(root, "hot-wal"),
+		Scratch:     filepath.Join(root, "scratch"),
+		Ledgers:     filepath.Join(root, "ledgers"),
+		Events:      filepath.Join(root, "events", "data"),
+		EventsIndex: filepath.Join(root, "events", "index"),
+		TxHashRaw:   filepath.Join(root, "txhash", "raw"),
+		TxHashIndex: filepath.Join(root, "txhash", "index"),
+	})
 }
 
 // NewLayoutFromRoots binds a Layout to explicit per-tree roots — the resolved,
 // independently-overridable storage paths the daemon prepares and opens. Taking
-// strings (rather than the config Paths struct) keeps geometry free of any
-// config dependency; the config package's NewLayoutFromPaths adapts a Paths
-// to this so prepared roots and data location can never disagree.
-func NewLayoutFromRoots(
-	catalogRoot, hotRoot, ledgersRoot, eventsRoot, eventsIndexRoot, txhashRawRoot, txhashIndexRoot string,
-) Layout {
-	return Layout{
-		catalogRoot:     catalogRoot,
-		hotRoot:         hotRoot,
-		ledgersRoot:     ledgersRoot,
-		eventsRoot:      eventsRoot,
-		eventsIndexRoot: eventsIndexRoot,
-		txhashRawRoot:   txhashRawRoot,
-		txhashIndexRoot: txhashIndexRoot,
-		txhash:          TxHashIndexLayout{cpi: ChunksPerTxhashIndex},
-	}
+// Roots (rather than the config Paths struct) keeps geometry free of any
+// config dependency; config.Paths embeds Roots, so prepared roots and data
+// location can never disagree.
+func NewLayoutFromRoots(roots Roots) Layout {
+	return Layout{roots: roots, txhash: TxHashIndexLayout{cpi: ChunksPerTxhashIndex}}
 }
 
+// Roots are the layout's per-tree roots.
+func (l Layout) Roots() Roots { return l.roots }
+
 // WithTxHashIndex returns the layout with another tx-hash index width, which
-// decides where a window's index lives (TxHashIndexDir).
+// decides which window a chunk's index belongs to.
 func (l Layout) WithTxHashIndex(t TxHashIndexLayout) Layout {
 	l.txhash = t
 	return l
@@ -86,22 +91,38 @@ func (l Layout) WithTxHashIndex(t TxHashIndexLayout) Layout {
 func (l Layout) TxHashIndex() TxHashIndexLayout { return l.txhash }
 
 // CatalogPath is the meta-store RocksDB directory.
-func (l Layout) CatalogPath() string { return l.catalogRoot }
+func (l Layout) CatalogPath() string { return l.roots.Catalog }
 
-// HotRoot is the local tier: the per-chunk hot RocksDB dirs, the index of
-// the window still being rebuilt, and the builds' scratch.
-func (l Layout) HotRoot() string { return l.hotRoot }
+// HotRoot is the root of the hot DBs' data files.
+func (l Layout) HotRoot() string { return l.roots.Hot }
 
-// HotChunkPath is a chunk's hot RocksDB dir.
-func (l Layout) HotChunkPath(c chunk.ID) string {
-	return filepath.Join(l.hotRoot, c.String())
+// HotWALRoot is the root of the hot DBs' own directories: each one's WAL,
+// MANIFEST and the other files every commit waits on.
+func (l Layout) HotWALRoot() string { return l.roots.HotWAL }
+
+// HotDirs are a hot DB's two directories: DB is its RocksDB directory (the WAL,
+// the MANIFEST and the other small files), and SST is where its data files go.
+type HotDirs struct {
+	DB  string
+	SST string
 }
+
+// All is both directories.
+func (d HotDirs) All() []string { return []string{d.DB, d.SST} }
+
+// HotChunkDirs are a chunk's hot DB directories.
+func (l Layout) HotChunkDirs(c chunk.ID) HotDirs {
+	return HotDirs{DB: filepath.Join(l.roots.HotWAL, c.String()), SST: filepath.Join(l.roots.Hot, c.String())}
+}
+
+// ScratchRoot is where builds keep what they remove before their key flips.
+func (l Layout) ScratchRoot() string { return l.roots.Scratch }
 
 // LedgerPackPath is a chunk's ledger pack. Layout composes the bucket dir; the
 // leaf is owned by ledger.PackName (shared with the cold writer and reader).
 // EventsPaths/TxHashBinPath follow the same split.
 func (l Layout) LedgerPackPath(c chunk.ID) string {
-	return LedgerPackPath(l.ledgersRoot, c)
+	return LedgerPackPath(l.roots.Ledgers, c)
 }
 
 // LedgerPackPath composes a chunk's ledger pack path under an explicit ledgers
@@ -118,13 +139,13 @@ func LedgerPackPath(ledgersRoot string, c chunk.ID) string {
 // largest artifact, while the index is probed randomly, so an operator can
 // put the index on fast storage without moving terabytes of pack with it.
 func (l Layout) EventsBucketDir(c chunk.ID) string {
-	return filepath.Join(l.eventsRoot, c.BucketID())
+	return filepath.Join(l.roots.Events, c.BucketID())
 }
 
 // EventsIndexBucketDir is a chunk's events INDEX directory — the bucket dir
 // index.pack and index.hash live under.
 func (l Layout) EventsIndexBucketDir(c chunk.ID) string {
-	return filepath.Join(l.eventsIndexRoot, c.BucketID())
+	return filepath.Join(l.roots.EventsIndex, c.BucketID())
 }
 
 // EventsColdDirs are the directories a chunk's events artifacts live in and
@@ -132,7 +153,7 @@ func (l Layout) EventsIndexBucketDir(c chunk.ID) string {
 // caller composes it by hand and none can pick up one root while missing
 // another.
 func (l Layout) EventsColdDirs(c chunk.ID) event.ColdDirs {
-	return event.ColdDirs{Data: l.EventsBucketDir(c), Index: l.EventsIndexBucketDir(c), Scratch: l.scratchDir()}
+	return event.ColdDirs{Data: l.EventsBucketDir(c), Index: l.EventsIndexBucketDir(c), Scratch: l.roots.Scratch}
 }
 
 // EventsPaths are a chunk's three events cold-segment files, which span the
@@ -155,37 +176,31 @@ func (l Layout) ChunkPaths(c chunk.ID, kind Kind) ([]string, []string) {
 
 // TxHashBinPath is a chunk's raw txhash run. Leaf owned by txhash.ColdBinName.
 func (l Layout) TxHashBinPath(c chunk.ID) string {
-	return filepath.Join(l.txhashRawRoot, c.BucketID(), txhash.ColdBinName(c))
+	return filepath.Join(l.roots.TxHashRaw, c.BucketID(), txhash.ColdBinName(c))
 }
 
 // LedgersRoot is the root a cold ledger ingester composes LedgerPackPath under.
-func (l Layout) LedgersRoot() string { return l.ledgersRoot }
+func (l Layout) LedgersRoot() string { return l.roots.Ledgers }
 
 // EventsIndexRoot is the root the events index files live under.
-func (l Layout) EventsIndexRoot() string { return l.eventsIndexRoot }
+func (l Layout) EventsIndexRoot() string { return l.roots.EventsIndex }
 
 // EventsRoot is the root the events packs live under; EventsPaths also
 // composes under EventsIndexRoot.
-func (l Layout) EventsRoot() string { return l.eventsRoot }
+func (l Layout) EventsRoot() string { return l.roots.Events }
 
 // TxHashRawRoot is its own root because the cold pipeline (ingest.WriteColdChunk)
 // takes an explicit per-kind root (ingest.ColdDirs) rather than a single
 // coldDir/<dataType> layout.
-func (l Layout) TxHashRawRoot() string { return l.txhashRawRoot }
+func (l Layout) TxHashRawRoot() string { return l.roots.TxHashRaw }
 
-// TxHashIndexRoot is the root terminal indexes live under.
-func (l Layout) TxHashIndexRoot() string { return l.txhashIndexRoot }
+// TxHashIndexRoot is the root the tx-hash indexes live under.
+func (l Layout) TxHashIndexRoot() string { return l.roots.TxHashIndex }
 
-// TxHashIndexDir is a coverage's directory. A terminal index is a cold
-// artifact under the txhash index root. The index of a window still being
-// rebuilt at every boundary lives with the hot tier, one directory under the
-// hot root beside the chunk DBs, so each rewrite lands there and not under a
-// cold root.
+// TxHashIndexDir is a coverage's directory: its window's, under the txhash
+// index root, whether the window is complete or still being rebuilt.
 func (l Layout) TxHashIndexDir(cov TxHashIndexCoverage) string {
-	if l.txhash.IsTerminalCoverage(cov) {
-		return filepath.Join(l.txhashIndexRoot, cov.Index.String())
-	}
-	return filepath.Join(l.hotRoot, "txhash-index-"+cov.Index.String())
+	return filepath.Join(l.roots.TxHashIndex, cov.Index.String())
 }
 
 // TxHashIndexFilePath derives the .idx name from a coverage: lo-hi names the range it
@@ -217,8 +232,5 @@ func (l Layout) scratchPaths(c chunk.ID, kind Kind) []string {
 	if kind != KindEvents {
 		return nil
 	}
-	return []string{filepath.Join(l.scratchDir(), event.IndexRunsDirName(c))}
+	return []string{filepath.Join(l.roots.Scratch, event.IndexRunsDirName(c))}
 }
-
-// scratchDir is where builds keep what they remove before their key flips.
-func (l Layout) scratchDir() string { return filepath.Join(l.hotRoot, "scratch") }

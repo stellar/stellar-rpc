@@ -92,7 +92,7 @@ func runHot(ctx context.Context, logger *supportlog.Entry, opts hotOptions) erro
 	}
 	layout := geometry.NewLayout(opts.HotRoot)
 	// Create + fsync the roots up front — the daemon's own root prep.
-	if err := config.PrepareRoots(layout.CatalogPath(), layout.HotRoot()); err != nil {
+	if err := config.PrepareRoots(layout.CatalogPath(), layout.HotRoot(), layout.HotWALRoot()); err != nil {
 		return fmt.Errorf("prepare --hot-dir roots: %w", err)
 	}
 	cat, err := openDatasetCatalog(layout, logger)

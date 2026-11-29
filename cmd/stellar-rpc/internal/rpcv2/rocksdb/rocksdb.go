@@ -5,9 +5,11 @@ package rocksdb
 
 import (
 	"bytes"
+	"cmp"
 	"errors"
 	"fmt"
 	"iter"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -19,6 +21,8 @@ import (
 	"github.com/linxGnu/grocksdb"
 
 	supportlog "github.com/stellar/go-stellar-sdk/support/log"
+
+	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/durable"
 )
 
 var (
@@ -76,6 +80,13 @@ type Config struct {
 	// Created (with parents) by New if missing.
 	Path string
 
+	// SSTDir, if set, is where the store's data files go, so they can sit on
+	// another volume than Path, which then keeps only RocksDB's own files: the
+	// WAL, the MANIFEST and the others every write waits on. Every open of the
+	// store must pass the same value: RocksDB deletes data files it finds in
+	// SSTDir that its MANIFEST doesn't list.
+	SSTDir string
+
 	// ColumnFamilies — full CF list, fixed for the store's lifetime.
 	// nil or [] means default-CF only. "default" is implicitly added
 	// if the caller leaves it out. Empty string at the call site
@@ -122,6 +133,9 @@ type Config struct {
 // grocksdb's LOCK by design.
 type Store struct {
 	cfg Config
+	// dataDir is the absolute directory the data files go in: cfg.SSTDir, or
+	// the store's own directory when that is empty.
+	dataDir string
 
 	db        *grocksdb.DB
 	opts      *grocksdb.Options
@@ -692,17 +706,30 @@ func (s *Store) constructAndOpen() error {
 	if err != nil {
 		return fmt.Errorf("rocksdb: canonicalize path %s: %w", s.cfg.Path, err)
 	}
-	// Read-only and must-exist opens require a pre-existing DB; neither creates
-	// the directory. Only a plain read-write open (create-if-missing) does.
-	if !s.cfg.ReadOnly && !s.cfg.MustExist {
-		if err := os.MkdirAll(abs, dirPerm); err != nil {
-			return fmt.Errorf("mkdir %s: %w", abs, err)
+	dataPath := cmp.Or(s.cfg.SSTDir, s.cfg.Path)
+	dataDir, err := filepath.Abs(dataPath)
+	if err != nil {
+		return fmt.Errorf("rocksdb: canonicalize path %s: %w", dataPath, err)
+	}
+	creating := !s.cfg.ReadOnly && !s.cfg.MustExist
+	// Only a plain read-write open (create-if-missing) creates directories.
+	// Read-only and must-exist opens require the DB to exist, and a missing
+	// directory fails them instead of RocksDB recreating it, say on an
+	// unmounted volume's mount point.
+	for _, dir := range []string{abs, dataDir} {
+		if creating {
+			err = os.MkdirAll(dir, dirPerm)
+		} else {
+			_, err = os.Stat(dir)
+		}
+		if err != nil {
+			return fmt.Errorf("rocksdb: open %s: %w", dir, err)
 		}
 	}
 
 	cfNames := resolveCFNames(s.cfg)
 	opts := grocksdb.NewDefaultOptions()
-	if !s.cfg.ReadOnly && !s.cfg.MustExist {
+	if creating {
 		opts.SetCreateIfMissing(true)
 		opts.SetCreateIfMissingColumnFamilies(true)
 	}
@@ -713,6 +740,9 @@ func (s *Store) constructAndOpen() error {
 	}
 
 	s.applyTuning(opts, cfNames, cfOpts)
+	dbPath := grocksdb.NewDBPath(dataDir, math.MaxUint64)
+	opts.SetDBPaths([]*grocksdb.DBPath{dbPath})
+	dbPath.Destroy()
 
 	start := time.Now()
 	var (
@@ -726,6 +756,16 @@ func (s *Store) constructAndOpen() error {
 		db, cfHandles, err = grocksdb.OpenDbForReadOnlyColumnFamilies(opts, abs, cfNames, cfOpts, false)
 	} else {
 		db, cfHandles, err = grocksdb.OpenDbColumnFamilies(opts, abs, cfNames, cfOpts)
+		// The flush that replays a crashed run's WAL into a data file at open
+		// fsyncs the file but not its directory, then deletes the WAL.
+		if err == nil {
+			if err = durable.FsyncDir(dataDir); err != nil {
+				for _, h := range cfHandles {
+					h.Destroy()
+				}
+				db.Close()
+			}
+		}
 	}
 	elapsed := time.Since(start)
 	if err != nil {
@@ -748,7 +788,8 @@ func (s *Store) constructAndOpen() error {
 		return fmt.Errorf("rocksdb: open %s: %w", abs, err)
 	}
 
-	s.removeUnfinishedLoads(abs)
+	s.dataDir = dataDir
+	s.removeUnfinishedLoads()
 
 	s.db = db
 	s.opts = opts

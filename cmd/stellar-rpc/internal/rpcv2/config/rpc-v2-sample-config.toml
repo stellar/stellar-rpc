@@ -41,32 +41,21 @@
 data_path = "/var/stellar/rpc-v2"
 # Per-store paths, for putting stores on different disks. Relative paths
 # resolve against the working directory, and two stores cannot share a path.
-# With a local NVMe disk and slower durable volumes, put hot (and [captive_core]
-# storage_path) on the NVMe disk, and keep the catalog and the other stores on a
-# durable volume. Size the NVMe disk for hot at its peak: the
-# hot DBs of chunks not yet frozen, 2.55 times the txhash index of the window
-# being filled (each rebuild writes the new index beside the old, at 1.55 times
-# its final size until the build trims it), and while
-# backfilling, one chunk build's scratch per [backfill] worker. On today's
-# pubnet that is about 20 GB, 48 GB near a window's end and a few hundred MB
-# per worker, plus about 35 GB for captive core. All of it grows with
-# transaction volume, and a local disk can't be grown without replacing the
-# node, so leave headroom. Give txhashes a durable volume of its own: every
-# chunk boundary rereads the window's .bin files in full, which slows queries
-# on a shared volume, and on the NVMe disk they would have to be regenerated
-# from the ledger packs after losing the disk. A first start holds every
-# window's .bin files at once, so size that volume for the full history. events
-# and events_index move independently: the indexes are small and read randomly,
-# so a fast disk speeds up filtered event queries over wide ranges, but only
-# use one that survives a node replacement. After losing events_index, every
-# chunk's events have to be rebuilt from the ledger packs.
+# Every ledger commit waits on an fsync in hot_wal, so put hot_wal and the
+# catalog on a volume that nothing else writes to in bulk. scratch and
+# txhashes take the builds' bulk reads and writes, so keep them off the
+# volumes that serve queries: hot, ledgers, events, events_index and
+# txhash_index. A first start holds every window's .bin files at once, so size
+# txhashes for the full history.
 #catalog = ""        # {data_path}/catalog/rocksdb  (catalog RocksDB)
 #ledgers = ""        # {data_path}/ledgers          (ledger packs)
 #events = ""         # {data_path}/events/data      (event packs)
 #events_index = ""   # {data_path}/events/index     (event indexes)
 #txhashes = ""       # {data_path}/txhash/raw       (unindexed tx hashes)
-#txhash_index = ""   # {data_path}/txhash/index     (terminal txhash indexes)
-#hot = ""            # {data_path}/hot              (recent chunks, the txhash index still being rebuilt, build scratch)
+#txhash_index = ""   # {data_path}/txhash/index     (txhash indexes)
+#hot = ""            # {data_path}/hot              (recent chunks' data files)
+#hot_wal = ""        # {data_path}/hot-wal          (recent chunks' WAL and MANIFEST)
+#scratch = ""        # {data_path}/scratch          (build scratch)
 
 # -----------------------------------------------------------------------------
 # [history]: how much ledger history this daemon keeps

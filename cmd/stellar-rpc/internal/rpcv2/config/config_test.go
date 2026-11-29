@@ -9,6 +9,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/geometry"
 )
 
 // A fully-populated, documented-valid config. Every section present with
@@ -484,9 +486,11 @@ func TestResolvePaths_DefaultsUnderDataDir(t *testing.T) {
 	assert.Equal(t, filepath.Join("/data", "ledgers"), p.Ledgers)
 	assert.Equal(t, filepath.Join("/data", "events", "data"), p.Events)
 	assert.Equal(t, filepath.Join("/data", "events", "index"), p.EventsIndex)
-	assert.Equal(t, filepath.Join("/data", "txhash", "raw"), p.TxhashRaw)
-	assert.Equal(t, filepath.Join("/data", "txhash", "index"), p.TxhashIndex)
-	assert.Equal(t, filepath.Join("/data", "hot"), p.HotStorage)
+	assert.Equal(t, filepath.Join("/data", "txhash", "raw"), p.TxHashRaw)
+	assert.Equal(t, filepath.Join("/data", "txhash", "index"), p.TxHashIndex)
+	assert.Equal(t, filepath.Join("/data", "hot"), p.Hot)
+	assert.Equal(t, filepath.Join("/data", "hot-wal"), p.HotWAL)
+	assert.Equal(t, filepath.Join("/data", "scratch"), p.Scratch)
 }
 
 func TestResolvePaths_OverridesWin(t *testing.T) {
@@ -497,31 +501,34 @@ func TestResolvePaths_OverridesWin(t *testing.T) {
 	assert.Equal(t, "/mnt/catalog", p.Catalog)
 	assert.Equal(t, "/mnt/ledgers", p.Ledgers)
 	assert.Equal(t, "/mnt/events", p.Events)
-	assert.Equal(t, "/mnt/txhash/raw", p.TxhashRaw)
-	assert.Equal(t, "/mnt/txhash/index", p.TxhashIndex)
-	assert.Equal(t, "/mnt/hot", p.HotStorage)
+	assert.Equal(t, "/mnt/txhash/raw", p.TxHashRaw)
+	assert.Equal(t, "/mnt/txhash/index", p.TxHashIndex)
+	assert.Equal(t, "/mnt/hot", p.Hot)
 }
 
 func TestRoots_AllDistinct(t *testing.T) {
 	cfg, err := ParseConfig([]byte(minimalValidConfig))
 	require.NoError(t, err)
-	roots := cfg.ResolvePaths().Roots()
-	// Meta store + five immutable trees + hot storage = seven roots.
+	roots := cfg.ResolvePaths().All()
+	// Meta store + five immutable trees + two hot trees + scratch = nine roots.
 	// The events pack and its index are separate trees so a deployment can put
 	// the randomly-probed index on faster storage than the bulk pack.
-	require.Len(t, roots, 7)
+	require.Len(t, roots, 9)
 	assert.NotContains(t, roots, "/data", "the data dir parent is not itself a root")
 }
 
 func TestValidateRoots(t *testing.T) {
-	base := Paths{
+	base := Paths{Roots: geometry.Roots{
 		Catalog:     "/data/catalog/rocksdb",
 		Ledgers:     "/data/ledgers",
 		Events:      "/data/events",
-		TxhashRaw:   "/data/txhash/raw",
-		TxhashIndex: "/data/txhash/index",
-		HotStorage:  "/data/hot",
-	}
+		EventsIndex: "/data/events-index",
+		TxHashRaw:   "/data/txhash/raw",
+		TxHashIndex: "/data/txhash/index",
+		Hot:         "/data/hot",
+		HotWAL:      "/data/hot-wal",
+		Scratch:     "/data/scratch",
+	}}
 
 	t.Run("default sibling layout is valid", func(t *testing.T) {
 		require.NoError(t, base.ValidateRoots())
@@ -529,7 +536,7 @@ func TestValidateRoots(t *testing.T) {
 
 	t.Run("duplicate roots rejected", func(t *testing.T) {
 		p := base
-		p.HotStorage = p.Catalog
+		p.Hot = p.Catalog
 		err := p.ValidateRoots()
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "more than one store")
@@ -537,7 +544,7 @@ func TestValidateRoots(t *testing.T) {
 
 	t.Run("duplicate via unclean spelling rejected", func(t *testing.T) {
 		p := base
-		p.HotStorage = "/data/../data/catalog/rocksdb/" // same tree, different spelling
+		p.Hot = "/data/../data/catalog/rocksdb/" // same tree, different spelling
 		err := p.ValidateRoots()
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "more than one store")

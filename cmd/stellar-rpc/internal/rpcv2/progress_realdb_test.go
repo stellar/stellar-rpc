@@ -19,8 +19,10 @@ import (
 // looks at the ledgers CF's last key; the payload bytes are never decoded).
 func seedLedgersCF(t *testing.T, cat *catalog.Catalog, c chunk.ID, entries ...ledger.Entry) {
 	t.Helper()
+	dirs := cat.Layout().HotChunkDirs(c)
 	store, err := rocksdb.New(rocksdb.Config{
-		Path:           cat.Layout().HotChunkPath(c),
+		Path:           dirs.DB,
+		SSTDir:         dirs.SST,
 		ColumnFamilies: hotchunk.ColumnFamilies(),
 		Logger:         silentLogger(),
 	})

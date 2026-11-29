@@ -358,8 +358,10 @@ func TestE2E_DaemonLifecycle_FirstStartIngestFreezeLookupRestartPrune(t *testing
 		config.Config{Storage: config.StorageConfig{DataPath: dataDir}}.WithDefaults().ResolvePaths())
 	require.Eventually(t, func() bool {
 		for _, c := range []chunk.ID{c0, c1} {
-			if _, statErr := os.Stat(hotLayout.HotChunkPath(c)); !os.IsNotExist(statErr) {
-				return false
+			for _, dir := range hotLayout.HotChunkDirs(c).All() {
+				if _, statErr := os.Stat(dir); !os.IsNotExist(statErr) {
+					return false
+				}
 			}
 		}
 		return true
@@ -436,7 +438,7 @@ func TestE2E_DaemonLifecycle_FirstStartIngestFreezeLookupRestartPrune(t *testing
 	// writer closed (the same transient a production reader retries through).
 	var liveDB *hotchunk.DB
 	require.Eventually(t, func() bool {
-		db, oerr := hotchunk.Open(postCat.Layout().HotChunkPath(c2), c2, postCat.Secret(), silentLogger())
+		db, oerr := hotchunk.Open(postCat.Layout().HotChunkDirs(c2), c2, postCat.Secret(), silentLogger())
 		if oerr != nil {
 			return false
 		}

@@ -18,13 +18,9 @@ func RequireDiskMatchesCatalog(t testing.TB, cat *catalog.Catalog) {
 	t.Helper()
 	layout := cat.Layout()
 	files, dirs := namedPaths(t, cat)
-	_, scratch := layout.ChunkPaths(0, geometry.KindEvents)
-	scratchRoot := filepath.Dir(scratch[0])
+	scratchRoot := layout.ScratchRoot()
 	var unnamed, missing []string
-	for _, root := range []string{
-		layout.HotRoot(), layout.LedgersRoot(), layout.EventsRoot(), layout.EventsIndexRoot(),
-		layout.TxHashRawRoot(), layout.TxHashIndexRoot(),
-	} {
+	for _, root := range layout.Roots().All() {
 		require.NoError(t, filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 			switch {
 			case path == root && errors.Is(err, fs.ErrNotExist):
@@ -79,7 +75,9 @@ func namedPaths(t testing.TB, cat *catalog.Catalog) (map[string]bool, map[string
 	hot, err := cat.HotChunkKeys()
 	require.NoError(t, err)
 	for _, c := range hot {
-		dirs[layout.HotChunkPath(c)] = true
+		for _, dir := range layout.HotChunkDirs(c).All() {
+			dirs[dir] = true
+		}
 	}
 	return files, dirs
 }

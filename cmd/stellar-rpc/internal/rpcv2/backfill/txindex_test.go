@@ -211,8 +211,8 @@ func TestBuildThenSweep_RollingPredecessorDemotedNotSwept(t *testing.T) {
 		require.True(t, ok)
 		require.Equal(t, chunk.ID(0), frozen.Lo)
 		require.Equal(t, hi, frozen.Hi)
-		require.True(t, strings.HasPrefix(cat.Layout().TxHashIndexFilePath(frozen), cat.Layout().HotRoot()),
-			"a window still filling keeps its index with the hot tier")
+		require.True(t, strings.HasPrefix(cat.Layout().TxHashIndexFilePath(frozen), cat.Layout().TxHashIndexRoot()),
+			"a window still filling keeps its index under the txhash index root")
 
 		// The predecessors linger as "pruning" debris: the old .idx is
 		// query-visible, so its deletion waits for a lifecycle run's grace-
@@ -521,10 +521,10 @@ func TestBuildCrashMatrix_AfterCommitBeforeSweep(t *testing.T) {
 	require.Equal(t, geometry.StateFrozen, states[geometry.TxHashIndexKey(0, 0, 3)])
 	require.Equal(t, geometry.StatePruning, states[pred.Key])
 
-	// The lifecycle's destroy takes the predecessor's file and its hot-tier
-	// directory; the terminal index stays in the cold root.
+	// The lifecycle's destroy takes the predecessor's file; the terminal index
+	// beside it in the window's directory stays.
 	require.NoError(t, cat.DestroyTxHashIndexKey(pred))
-	require.NoDirExists(t, cat.Layout().TxHashIndexDir(pred))
+	require.NoFileExists(t, predPath)
 	require.FileExists(t, cat.Layout().TxHashIndexFilePath(frozen))
 }
 

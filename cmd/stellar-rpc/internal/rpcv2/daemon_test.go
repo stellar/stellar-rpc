@@ -277,6 +277,8 @@ func TestRunDaemon_StoragePathOverridesHonored(t *testing.T) {
 	dataDir := t.TempDir()
 	overrideRoot := t.TempDir() // a distinct mount, e.g. /mnt/nvme
 	hotOverride := filepath.Join(overrideRoot, "hot")
+	hotWALOverride := filepath.Join(overrideRoot, "hotwal")
+	scratchOverride := filepath.Join(overrideRoot, "scratch")
 	ledgersOverride := filepath.Join(overrideRoot, "ledgers")
 	eventsOverride := filepath.Join(overrideRoot, "events")
 	eventsIndexOverride := filepath.Join(overrideRoot, "eventsidx")
@@ -294,6 +296,8 @@ func TestRunDaemon_StoragePathOverridesHonored(t *testing.T) {
 			Txhashes:    txhashRawOverride,
 			TxhashIndex: txhashIndexOverride,
 			Hot:         hotOverride,
+			HotWAL:      hotWALOverride,
+			Scratch:     scratchOverride,
 		},
 	}.WithDefaults()
 
@@ -304,7 +308,11 @@ func TestRunDaemon_StoragePathOverridesHonored(t *testing.T) {
 	const cid = chunk.ID(5350)
 	assert.Equal(t, catalogOverride, layout.CatalogPath())
 	assert.Equal(t, hotOverride, layout.HotRoot())
-	assert.Equal(t, filepath.Join(hotOverride, cid.String()), layout.HotChunkPath(cid))
+	assert.Equal(t, hotWALOverride, layout.HotWALRoot())
+	assert.Equal(t, geometry.HotDirs{
+		DB: filepath.Join(hotWALOverride, cid.String()), SST: filepath.Join(hotOverride, cid.String()),
+	}, layout.HotChunkDirs(cid))
+	assert.Equal(t, scratchOverride, layout.ScratchRoot())
 	assert.Equal(t, filepath.Join(ledgersOverride, cid.BucketID(), cid.String()+".pack"),
 		layout.LedgerPackPath(cid))
 	assert.Equal(t, ledgersOverride, layout.LedgersRoot())
@@ -326,7 +334,9 @@ func TestRunDaemon_StoragePathOverridesHonored(t *testing.T) {
 		assert.False(t, filepathHasPrefix(p, eventsOverride), "events index %q must not sit under the data root", p)
 	}
 	// Nothing resolves under {DataDir}/hot or {DataDir}/ledgers.
-	assert.NotEqual(t, filepath.Join(dataDir, "hot", cid.String()), layout.HotChunkPath(cid))
+	for _, dir := range layout.HotChunkDirs(cid).All() {
+		assert.False(t, filepathHasPrefix(dir, dataDir), "hot dir %q under the data dir", dir)
+	}
 }
 
 // filepathHasPrefix reports whether path lives under prefix, comparing cleaned

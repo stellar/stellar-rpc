@@ -94,10 +94,7 @@ func runCold(ctx context.Context, logger *supportlog.Entry, opts coldOptions) er
 	}
 	// Create and fsync the write roots up front — the daemon's own root prep.
 	layout := geometry.NewLayout(opts.ColdRoot)
-	if err := config.PrepareRoots(
-		layout.CatalogPath(), layout.LedgersRoot(), layout.EventsRoot(), layout.EventsIndexRoot(),
-		layout.TxHashRawRoot(), layout.TxHashIndexRoot(), layout.HotRoot(),
-	); err != nil {
+	if err := config.PrepareRoots(layout.Roots().All()...); err != nil {
 		return fmt.Errorf("prepare --cold-out-dir write roots: %w", err)
 	}
 	cat, err := openDatasetCatalog(layout, logger)

@@ -96,8 +96,10 @@ Every TOML leaf is also settable from the command line:
 | `events` | `{data_path}/events/data` | events `.pack` segments |
 | `events_index` | `{data_path}/events/index` | events `index.pack` + `index.hash` |
 | `txhashes` | `{data_path}/txhash/raw` | transient `.bin` files |
-| `txhash_index` | `{data_path}/txhash/index` | the `.idx` of each terminal window |
-| `hot` | `{data_path}/hot` | per-chunk hot RocksDB databases, the `.idx` of the window still being rebuilt, and build scratch |
+| `txhash_index` | `{data_path}/txhash/index` | the `.idx` files, of the window still being rebuilt and of each terminal window |
+| `hot` | `{data_path}/hot` | the per-chunk hot RocksDB databases' data files |
+| `hot_wal` | `{data_path}/hot-wal` | the same databases' WAL, MANIFEST and other small files, which every ledger commit waits on |
+| `scratch` | `{data_path}/scratch` | build scratch |
 
 **[backfill]**
 
@@ -169,22 +171,21 @@ Chunk-level files group into buckets of 1,000 chunks (`bucket_id = chunk_id / 10
 ```
 {data_path}/
 ├── catalog/rocksdb/                                  ← catalog (WAL always on)
-├── hot/
-│   ├── {chunk:08d}/                               ← per-chunk hot RocksDB (transient)
-│   ├── txhash-index-{window:08d}/{lo:08d}-{hi:08d}.idx  ← the window still being rebuilt
-│   └── scratch/{chunk:08d}-index.runs/            ← while the events key is "freezing": the index build's spilled slabs and their merge, removed before the key flips
+├── hot/{chunk:08d}/                               ← per-chunk hot RocksDB's data files (transient)
+├── hot-wal/{chunk:08d}/                           ← the same RocksDB's WAL, MANIFEST and other small files
+├── scratch/{chunk:08d}-index.runs/                ← while the events key is "freezing": the index build's spilled slabs and their merge, removed before the key flips
 ├── ledgers/{bucket:05d}/{chunk:08d}.pack
 ├── events/
 │   ├── data/{bucket:05d}/{chunk:08d}-events.pack
 │   └── index/{bucket:05d}/{chunk:08d}-index.pack   (+ -index.hash)
 └── txhash/
     ├── raw/{bucket:05d}/{chunk:08d}.bin           ← transient until window finalization (or retention pruning)
-    └── index/{window:08d}/{lo:08d}-{hi:08d}.idx   ← one frozen file per terminal window, coverage-named
+    └── index/{window:08d}/{lo:08d}-{hi:08d}.idx   ← coverage-named: the window still being rebuilt, then one frozen file once it is terminal
 ```
 
 ### The chunk hot DB
 
-During ingestion the daemon maintains **one hot RocksDB per chunk** at `{storage.hot}/{chunk:08d}/`, holding everything for that chunk not yet materialized to cold artifacts. The data types are column families of the one instance:
+During ingestion the daemon maintains **one hot RocksDB per chunk**, its data files at `{storage.hot}/{chunk:08d}/` and its WAL and MANIFEST at `{storage.hot_wal}/{chunk:08d}/` (every ledger commit waits on an fsync there, so that root can sit on a volume with no bulk traffic), holding everything for that chunk not yet materialized to cold artifacts. The data types are column families of the one instance:
 
 | Column family | Holds | Serves |
 |---|---|---|
@@ -227,7 +228,7 @@ For the per-chunk keys, `"freezing"` means the immutable file is being written; 
 
 ### Index keys
 
-An index key `index:{txhash_index:08d}:{lo:08d}:{hi:08d}` names the chunk range `[lo, hi]` that its `.idx` covers, mapping 1:1 to the file `{lo:08d}-{hi:08d}.idx`: under `txhash/index/{txhash_index:08d}/` once the coverage is terminal, and under `hot/txhash-index-{txhash_index:08d}/` while the window is still being rebuilt, so the per-boundary rewrite stays with the hot tier.
+An index key `index:{txhash_index:08d}:{lo:08d}:{hi:08d}` names the chunk range `[lo, hi]` that its `.idx` covers, mapping 1:1 to the file `{lo:08d}-{hi:08d}.idx` under `txhash/index/{txhash_index:08d}/`, whether the window is still being rebuilt or terminal.
 
 `hi` grows as the window fills: each rebuild folds in the chunks frozen since the last one, advancing `hi` — by one in steady state, by many when catching up. When `hi` reaches the window's last chunk, the window is **complete** and its index is **terminal** — rebuilt again only if retention widening later drops the floor into the window, when backfill re-derives the spent `.bin` inputs from the local packs and rebuilds the index wider.
 
@@ -500,7 +501,7 @@ Startup runs in two steps, both in `startStreaming` below:
 1. **Backfill** brings on-disk coverage in line with the retention window, up through the last *complete* chunk at the tip. The partial chunk still forming at the tip is left to hot-DB ingestion: on a restart its ledgers so far are already in the live hot DB, on a first start ingestion fetches them from the resume ledger forward, and either way ingestion completes the chunk as new ledgers arrive. Backfill re-runs if the tip advances mid-pass, and when it returns, the whole in-retention history up to that point is on disk as frozen files — ready to serve.
 2. **Serve + ingest** opens the resume chunk's hot DB, starts captive core, serving, the lifecycle goroutine, and the hot-DB ingestion loop. The lifecycle is seeded with the last complete chunk — when one exists; a young network's first run waits for the first boundary — so its first run fires at once and finishes any crash/downtime leftovers concurrently with serving. Reads never wait for it, because a reader only ever resolves a `"ready"` hot DB or a `"frozen"` cold file — never a transient key.
 
-Operational note — **peak disk after long downtime**: pruning runs only in the first run's prune stage, *after* backfill has materialized every newly-in-retention chunk, so a downtime approaching or exceeding the retention window transiently holds up to ~2× the retention footprint (the stale window plus its replacement). A deep backfill also holds the transient `.bin` inputs for every window it is building at once, not just one (the transactions design, §7.4), and, under the hot root's `scratch/`, the spilled index runs of every events build in flight and the terms file they merge into (about three times the chunk's index.pack, 9.3 GB for a sac-9000 chunk, `workers` chunks at once). Size volumes accordingly; a disk-full during backfill fails the run before the relieving prune can fire, on every pass.
+Operational note — **peak disk after long downtime**: pruning runs only in the first run's prune stage, *after* backfill has materialized every newly-in-retention chunk, so a downtime approaching or exceeding the retention window transiently holds up to ~2× the retention footprint (the stale window plus its replacement). A deep backfill also holds the transient `.bin` inputs for every window it is building at once, not just one (the transactions design, §7.4), and, under the scratch root, the spilled index runs of every events build in flight and the terms file they merge into (about three times the chunk's index.pack, 9.3 GB for a sac-9000 chunk, `workers` chunks at once). Size volumes accordingly; a disk-full during backfill fails the run before the relieving prune can fire, on every pass.
 
 The retention floor and resume point are computed by:
 

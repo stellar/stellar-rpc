@@ -168,7 +168,7 @@ func runDaemonWith(ctx context.Context, configPath string, opts daemonOptions) e
 	if err := paths.ValidateRoots(); err != nil {
 		return err
 	}
-	if err := config.PrepareRoots(paths.Roots()...); err != nil {
+	if err := config.PrepareRoots(paths.All()...); err != nil {
 		return err
 	}
 

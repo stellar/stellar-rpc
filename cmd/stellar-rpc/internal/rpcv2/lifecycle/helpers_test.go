@@ -2,7 +2,6 @@ package lifecycle
 
 import (
 	"fmt"
-	"os"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -75,14 +74,10 @@ func freezeCoverage(t *testing.T, cat *catalog.Catalog, w geometry.TxHashIndexID
 // create branch the lifecycle tests need (no crash-recovery / fsync — those edges
 // are covered by the root hotloop_test.go opener tests).
 func openHotDBForChunk(cat *catalog.Catalog, chunkID chunk.ID, logger *supportlog.Entry) (*hotchunk.DB, error) {
-	dir := cat.Layout().HotChunkPath(chunkID)
-	if err := os.RemoveAll(dir); err != nil {
-		return nil, fmt.Errorf("wipe leftover hot dir %s: %w", dir, err)
+	if err := cat.BeginHotCreate(chunkID); err != nil {
+		return nil, err
 	}
-	if err := cat.PutHotTransient(chunkID); err != nil {
-		return nil, fmt.Errorf("mark hot transient chunk %s: %w", chunkID, err)
-	}
-	db, err := hotchunk.Open(dir, chunkID, cat.Secret(), logger)
+	db, err := hotchunk.Open(cat.Layout().HotChunkDirs(chunkID), chunkID, cat.Secret(), logger)
 	if err != nil {
 		return nil, fmt.Errorf("create hot DB chunk %s: %w", chunkID, err)
 	}

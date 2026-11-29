@@ -21,7 +21,9 @@ import (
 // The other roots need no lock of their own — cold artifact trees are
 // write-once behind the one-write protocol (two writers produce identical
 // bytes and the atomic rename resolves the race: redundant work, not
-// corruption), and each hot chunk DB carries its own RocksDB LOCK.
+// corruption), and each hot chunk DB carries its own RocksDB LOCK, in its
+// hot_wal directory. That LOCK doesn't cover the chunk's directory under hot,
+// so two deployments must not share a hot root.
 
 // PrepareRoots creates each non-empty root (if absent) and fsyncs the new
 // directory chain. Idempotent — existing roots are left untouched.
