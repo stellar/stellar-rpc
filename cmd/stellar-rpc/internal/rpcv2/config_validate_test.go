@@ -304,39 +304,39 @@ func TestValidateConfig_RejectsMalformedBSB(t *testing.T) {
 	}{
 		{
 			"zero buffer_size",
-			func(c *config.Config) { c.Backfill.BSB.BufferSize = uint32Ptr(0) },
-			"[backfill.bsb].buffer_size",
+			func(c *config.Config) { c.Backfill.BufferedStorageBackend.BufferSize = uint32Ptr(0) },
+			"[backfill.buffered_storage_backend_config].buffer_size",
 		},
 		{
 			"zero num_workers",
-			func(c *config.Config) { c.Backfill.BSB.NumWorkers = uint32Ptr(0) },
-			"[backfill.bsb].num_workers",
+			func(c *config.Config) { c.Backfill.BufferedStorageBackend.NumWorkers = uint32Ptr(0) },
+			"[backfill.buffered_storage_backend_config].num_workers",
 		},
 		{
 			// The nanosecond trap again: retry_wait = 10 decodes as 10ns.
 			"sub-millisecond retry_wait",
-			func(c *config.Config) { c.Backfill.BSB.RetryWait = durPtr(10) },
+			func(c *config.Config) { c.Backfill.BufferedStorageBackend.RetryWait = durPtr(10) },
 			wantNanosecondHint,
 		},
 		{
 			"num_workers above buffer_size",
 			func(c *config.Config) {
-				c.Backfill.BSB.BufferSize = uint32Ptr(10)
-				c.Backfill.BSB.NumWorkers = uint32Ptr(50)
+				c.Backfill.BufferedStorageBackend.BufferSize = uint32Ptr(10)
+				c.Backfill.BufferedStorageBackend.NumWorkers = uint32Ptr(50)
 			},
 			"num_workers",
 		},
 		{
 			"negative buffer_bytes",
-			func(c *config.Config) { c.Backfill.BSB.BufferBytes = int64Ptr(-1) },
-			"[backfill.bsb].buffer_bytes",
+			func(c *config.Config) { c.Backfill.BufferedStorageBackend.BufferBytes = int64Ptr(-1) },
+			"[backfill.buffered_storage_backend_config].buffer_bytes",
 		},
 		{
 			// There is no off switch; zero would silently mean "cap off" at the
 			// SDK, which is the configuration that caused #895.
 			"zero buffer_bytes",
-			func(c *config.Config) { c.Backfill.BSB.BufferBytes = int64Ptr(0) },
-			"[backfill.bsb].buffer_bytes",
+			func(c *config.Config) { c.Backfill.BufferedStorageBackend.BufferBytes = int64Ptr(0) },
+			"[backfill.buffered_storage_backend_config].buffer_bytes",
 		},
 	}
 	for _, tc := range tests {
@@ -506,7 +506,7 @@ func TestValidateConfig_AcceptsZeroBSBMaxRetries(t *testing.T) {
 	uint32Ptr := func(v uint32) *uint32 { return &v }
 	cat, _ := testCatalog(t)
 	cfg := validCfg(4, 3, "genesis")
-	cfg.Backfill.BSB.MaxRetries = uint32Ptr(0)
+	cfg.Backfill.BufferedStorageBackend.RetryLimit = uint32Ptr(0)
 	_, err := callValidate(t, cfg, cat, downTip())
 	require.NoError(t, err)
 }

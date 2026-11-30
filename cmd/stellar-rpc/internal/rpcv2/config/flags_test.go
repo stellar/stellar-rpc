@@ -37,10 +37,10 @@ func TestBindFlags_LockstepWithTOMLSchema(t *testing.T) {
 		"retention.earliest_ledger",
 		"retention.retention_chunks",
 		"backfill.worker_count",
-		"backfill.datastore.type",
-		"backfill.datastore.params",
-		"backfill.datastore.schema.ledgers_per_file",
-		"backfill.bsb.retry_wait",
+		"backfill.datastore_config.type",
+		"backfill.datastore_config.params",
+		"backfill.datastore_config.schema.ledgers_per_file",
+		"backfill.buffered_storage_backend_config.retry_wait",
 		"captive_core.config_path",
 		"captive_core.history_archive_urls",
 		"logging.level",
@@ -107,8 +107,8 @@ func TestApplyFlags_OverridesFileValues(t *testing.T) {
 		"--service.fee_stats.classic_retention_window=33",
 		"--backfill.worker_count=3",
 		"--captive_core.history_archive_urls=https://a.example,https://b.example",
-		"--backfill.bsb.retry_wait=7s",
-		"--backfill.bsb.buffer_bytes=1024",
+		"--backfill.buffered_storage_backend_config.retry_wait=7s",
+		"--backfill.buffered_storage_backend_config.buffer_bytes=1024",
 	}))
 
 	cfg, err := DecodeConfig([]byte(minimalValidConfig))
@@ -121,8 +121,8 @@ func TestApplyFlags_OverridesFileValues(t *testing.T) {
 	assert.Equal(t, uint32(33), *cfg.Service.FeeStats.ClassicRetentionWindow)
 	assert.Equal(t, 3, *cfg.Backfill.WorkerCount)
 	assert.Equal(t, []string{"https://a.example", "https://b.example"}, cfg.CaptiveCore.HistoryArchiveURLs)
-	assert.Equal(t, 7*time.Second, *cfg.Backfill.BSB.RetryWait)
-	assert.EqualValues(t, 1024, *cfg.Backfill.BSB.BufferBytes,
+	assert.Equal(t, 7*time.Second, *cfg.Backfill.BufferedStorageBackend.RetryWait)
+	assert.EqualValues(t, 1024, *cfg.Backfill.BufferedStorageBackend.BufferBytes,
 		"an explicit budget must survive WithDefaults, not be replaced by the default")
 }
 
@@ -171,7 +171,7 @@ func TestApplyFlags_CoreHTTPPortMovesTheDerivedURL(t *testing.T) {
 
 func TestApplyFlags_MapFlagMergesPerKey(t *testing.T) {
 	fs := newBoundFlagSet(t)
-	require.NoError(t, fs.Parse([]string{"--backfill.datastore.params=region=us-west-1"}))
+	require.NoError(t, fs.Parse([]string{"--backfill.datastore_config.params=region=us-west-1"}))
 
 	cfg, err := DecodeConfig([]byte(minimalValidConfig))
 	require.NoError(t, err)
@@ -184,7 +184,7 @@ func TestApplyFlags_MapFlagMergesPerKey(t *testing.T) {
 
 func TestApplyFlags_MapFlagOverwritesExistingKey(t *testing.T) {
 	fs := newBoundFlagSet(t)
-	require.NoError(t, fs.Parse([]string{"--backfill.datastore.params=destination_bucket_path=other/bucket"}))
+	require.NoError(t, fs.Parse([]string{"--backfill.datastore_config.params=destination_bucket_path=other/bucket"}))
 
 	cfg, err := DecodeConfig([]byte(minimalValidConfig))
 	require.NoError(t, err)
@@ -196,7 +196,7 @@ func TestApplyFlags_MapFlagOverwritesExistingKey(t *testing.T) {
 
 func TestApplyFlags_MapFlagAllocatesAbsentMap(t *testing.T) {
 	fs := newBoundFlagSet(t)
-	require.NoError(t, fs.Parse([]string{"--backfill.datastore.params=region=eu-west-1"}))
+	require.NoError(t, fs.Parse([]string{"--backfill.datastore_config.params=region=eu-west-1"}))
 
 	cfg, err := DecodeConfig([]byte(`
 [storage]

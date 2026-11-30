@@ -85,7 +85,7 @@ func RunDaemonWithOptions(ctx context.Context, configPath string, opts Options) 
 // daemonOptions carries the daemon's injectable seams; production leaves every field zero.
 type daemonOptions struct {
 	// Backend is the bulk ledger source backfill freezes from and samples the tip from.
-	// nil ⇒ runDaemonWith builds it: the bulk lake from [backfill.datastore], else —
+	// nil ⇒ runDaemonWith builds it: the bulk lake from [backfill.datastore_config], else —
 	// with history archives configured — captive core replaying from the archives
 	// (#833). Tests inject a fakeBackend.
 	Backend backfill.Backend
@@ -198,7 +198,7 @@ func runDaemonWith(ctx context.Context, configPath string, opts daemonOptions) e
 	}
 
 	// --- Resolve the backfill backend: injected (tests), the bulk lake
-	// ([backfill.datastore]), or captive core replaying from the archives when no
+	// ([backfill.datastore_config]), or captive core replaying from the archives when no
 	// lake is configured (#833). Its Tip is THE network frontier — every backfill
 	// pass samples it and the freeze's coverage wait polls it — so validateConfig
 	// (which needs the tip) runs after this. ---
@@ -217,7 +217,7 @@ func runDaemonWith(ctx context.Context, configPath string, opts daemonOptions) e
 	if backend == nil {
 		// In production newCaptiveCoreOpeners already rejects missing archive URLs;
 		// this config-shaped message covers an injected Core bypassing that gate.
-		return errors.New("no bulk ledger source configured: set [backfill.datastore] " +
+		return errors.New("no bulk ledger source configured: set [backfill.datastore_config] " +
 			"or [captive_core].history_archive_urls")
 	}
 
@@ -454,7 +454,7 @@ func buildSinks(opts daemonOptions, registry *prometheus.Registry) (observabilit
 // ---------------------------------------------------------------------------
 
 // buildBackfillBackend opens the bulk ledger source backfill freezes from. With a
-// [backfill.datastore] it is the SDK datastore (GCS/S3/Filesystem/...) wrapped as a
+// [backfill.datastore_config] it is the SDK datastore (GCS/S3/Filesystem/...) wrapped as a
 // backfill.Backend, plus a cleanup that releases the datastore handle at shutdown.
 // With no datastore but history archives configured it is captive core instead
 // (captiveSource): core replays each chunk's bounded range and the archives' root
@@ -473,7 +473,7 @@ func buildBackfillBackend(
 ) (backfill.Backend, func(), error) {
 	if cfg.Backfill.DataStore.Type != "" {
 		dsCfg := cfg.Backfill.DataStore.SDKConfig(networkPassphrase)
-		backend, cleanup, err := backfill.NewBSBBackendFromConfig(ctx, dsCfg, cfg.Backfill.BSB.SDKConfig())
+		backend, cleanup, err := backfill.NewBSBBackendFromConfig(ctx, dsCfg, cfg.Backfill.BufferedStorageBackend.SDKConfig())
 		if err != nil {
 			return nil, nil, err
 		}

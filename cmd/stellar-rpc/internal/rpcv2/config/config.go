@@ -254,7 +254,8 @@ type StorageConfig struct {
 	Hot         string `toml:"hot"`          // per-chunk hot RocksDB root
 }
 
-// BackfillConfig is [backfill] plus the nested [backfill.datastore] and [backfill.bsb].
+// BackfillConfig is [backfill] plus the nested [backfill.datastore_config] and
+// [backfill.buffered_storage_backend_config], which keep v1's table names.
 type BackfillConfig struct {
 	// Concurrent task-slot count for bulk backfill; >= 1. Default GOMAXPROCS.
 	// Named like [preflight].worker_count.
@@ -267,14 +268,14 @@ type BackfillConfig struct {
 	// DataStore is the bulk ledger source. An empty Type means no lake — backfill
 	// then replays through captive core from the history archives; otherwise any
 	// SDK datastore type is accepted.
-	DataStore DataStoreConfig `toml:"datastore"`
+	DataStore DataStoreConfig `toml:"datastore_config"`
 
-	// BSB tunes the buffered-storage stream over DataStore.
-	BSB BSBConfig `toml:"bsb"`
+	// BufferedStorageBackend tunes the buffered-storage stream over DataStore.
+	BufferedStorageBackend BufferedStorageBackendConfig `toml:"buffered_storage_backend_config"`
 }
 
-// DataStoreConfig is [backfill.datastore] — the bulk ledger source. The key
-// names match the SDK's datastore.DataStoreConfig, but the struct is a mirror
+// DataStoreConfig is [backfill.datastore_config] — the bulk ledger source. The
+// table and key names match v1's [datastore_config] and the SDK's datastore.DataStoreConfig, but the struct is a mirror
 // rather than the SDK type itself: the SDK struct carries extra untagged fields
 // (NetworkPassphrase, Compression), and go-toml matches untagged exported
 // fields by name, so embedding it would silently admit those as file keys. In
@@ -293,15 +294,15 @@ type DataStoreConfig struct {
 	Schema DataStoreSchemaConfig `toml:"schema"`
 }
 
-// DataStoreSchemaConfig is [backfill.datastore.schema] — how the lake's ledger
-// files are laid out. Must match how the lake was exported.
+// DataStoreSchemaConfig is [backfill.datastore_config.schema] — how the lake's
+// ledger files are laid out. Must match how the lake was exported.
 type DataStoreSchemaConfig struct {
 	LedgersPerFile    uint32 `toml:"ledgers_per_file"`
 	FilesPerPartition uint32 `toml:"files_per_partition"`
 }
 
-// SDKConfig converts the [backfill.datastore] section into the SDK's config
-// type. networkPassphrase is the one read back from the captive-core file (empty
+// SDKConfig converts the [backfill.datastore_config] section into the SDK's
+// config type. networkPassphrase is the one read back from the captive-core file (empty
 // = unknown, e.g. an injected test core): when non-empty, the SDK compares it
 // against the lake's manifest and refuses a lake exported from a different
 // network.
@@ -317,14 +318,15 @@ func (d DataStoreConfig) SDKConfig(networkPassphrase string) datastore.DataStore
 	}
 }
 
-// BSBConfig is [backfill.bsb] — tuning for the buffered-storage stream that
-// downloads ledger objects from [backfill.datastore] during backfill. It mirrors
-// the SDK's ledgerbackend.BufferedStorageBackendConfig rather than embedding it,
-// for two reasons: the fields are pointers so an absent key is distinguishable
-// from an explicit zero (max_retries = 0 genuinely disables retries), and the
-// key is named max_retries to match [backfill].retry_limit instead of the SDK's
-// retry_limit. SDKConfig converts to the SDK type at the daemon boundary.
-type BSBConfig struct {
+// BufferedStorageBackendConfig is [backfill.buffered_storage_backend_config] —
+// tuning for the buffered-storage stream that downloads ledger objects from
+// [backfill.datastore_config] during backfill. The table and key names match
+// v1's [buffered_storage_backend_config] and the SDK's
+// ledgerbackend.BufferedStorageBackendConfig. It mirrors the SDK type rather
+// than embedding it so the fields can be pointers: an absent key is then
+// distinguishable from an explicit zero (retry_limit = 0 genuinely disables
+// retries). SDKConfig converts to the SDK type at the daemon boundary.
+type BufferedStorageBackendConfig struct {
 	// BufferSize is the prefetch depth of one chunk task, in datastore OBJECTS
 	// (an object holds ledgersPerFile ledgers). >= 1. It bounds per-object
 	// overhead, not memory.
@@ -337,27 +339,28 @@ type BSBConfig struct {
 	// NumWorkers is how many object downloads run concurrently for one chunk
 	// task; >= 1 and <= buffer_size.
 	NumWorkers *uint32 `toml:"num_workers"`
-	// MaxRetries caps how many times ONE object download (a single ledger file
+	// RetryLimit caps how many times ONE object download (a single ledger file
 	// fetched from the datastore) is retried after a transient error, waiting
 	// RetryWait between attempts; when the budget is exhausted the whole stream
 	// fails. 0 = fail on the first error, no retries. This is a different knob
 	// from [backfill].retry_limit, which re-runs a whole chunk task. Default
 	// backfill.DefaultBSBMaxRetries.
-	MaxRetries *uint32 `toml:"max_retries"`
+	RetryLimit *uint32 `toml:"retry_limit"`
 	// RetryWait is the pause between retries of one object download; >= 1ms
 	// (validateConfig applies the same nanosecond-typo guard as the [service]
 	// durations). Default backfill.DefaultBSBRetryWait.
 	RetryWait *time.Duration `toml:"retry_wait"`
 }
 
-// SDKConfig converts the resolved [backfill.bsb] section into the SDK's config
-// type. Call it only after WithDefaults, when every field is non-nil.
-func (b BSBConfig) SDKConfig() ledgerbackend.BufferedStorageBackendConfig {
+// SDKConfig converts the resolved [backfill.buffered_storage_backend_config]
+// section into the SDK's config type. Call it only after WithDefaults, when
+// every field is non-nil.
+func (b BufferedStorageBackendConfig) SDKConfig() ledgerbackend.BufferedStorageBackendConfig {
 	return ledgerbackend.BufferedStorageBackendConfig{
 		BufferSize:  *b.BufferSize,
 		BufferBytes: *b.BufferBytes,
 		NumWorkers:  *b.NumWorkers,
-		RetryLimit:  *b.MaxRetries,
+		RetryLimit:  *b.RetryLimit,
 		RetryWait:   *b.RetryWait,
 	}
 }
@@ -608,12 +611,12 @@ func (cfg Config) WithDefaults() Config {
 	// Resolve through backfill.FillBSBDefaults so this path and the bench
 	// cannot drift apart.
 	resolved := backfill.FillBSBDefaults(ledgerbackend.BufferedStorageBackendConfig{})
-	fillUint32(&cfg.Backfill.BSB.BufferSize, resolved.BufferSize)
-	fillInt64(&cfg.Backfill.BSB.BufferBytes, backfill.DefaultBSBPrefetchBytes)
-	fillUint32(&cfg.Backfill.BSB.NumWorkers,
-		min(resolved.NumWorkers, *cfg.Backfill.BSB.BufferSize))
-	fillUint32(&cfg.Backfill.BSB.MaxRetries, backfill.DefaultBSBMaxRetries)
-	fillDuration(&cfg.Backfill.BSB.RetryWait, backfill.DefaultBSBRetryWait)
+	fillUint32(&cfg.Backfill.BufferedStorageBackend.BufferSize, resolved.BufferSize)
+	fillInt64(&cfg.Backfill.BufferedStorageBackend.BufferBytes, backfill.DefaultBSBPrefetchBytes)
+	fillUint32(&cfg.Backfill.BufferedStorageBackend.NumWorkers,
+		min(resolved.NumWorkers, *cfg.Backfill.BufferedStorageBackend.BufferSize))
+	fillUint32(&cfg.Backfill.BufferedStorageBackend.RetryLimit, backfill.DefaultBSBMaxRetries)
+	fillDuration(&cfg.Backfill.BufferedStorageBackend.RetryWait, backfill.DefaultBSBRetryWait)
 	if cfg.Retention.RetentionChunks == nil {
 		v := uint32(0)
 		cfg.Retention.RetentionChunks = &v

@@ -16,7 +16,7 @@
 # other. A flag overrides this file, but a more specific setting always
 # wins: --service.methods.queue_limit does not override a queue_limit set in a
 # method's own table. A map flag such as
-# --backfill.datastore.params=region=us-east-1 sets one entry, and a list flag
+# --backfill.datastore_config.params=region=us-east-1 sets one entry, and a list flag
 # replaces the whole list.
 #
 # Durations are strings such as "10s" or "500ms". A bare integer is read as
@@ -203,23 +203,23 @@ retry_limit = 3
 # [captive_core].history_archive_urls, which is much slower. When the lake has a
 # manifest (.config.json), startup checks that it is for the same network as
 # the captive-core file.
-[backfill.datastore]
+[backfill.datastore_config]
 type = "GCS"
 
 # GCS and S3 need destination_bucket_path. S3 also needs region and accepts
 # endpoint_url. Filesystem needs destination_path.
-[backfill.datastore.params]
+[backfill.datastore_config.params]
 destination_bucket_path = "my-bucket/path/to/ledgers"
 
 # The lake's file layout. Unset by default, which reads it from the lake's
 # manifest. A lake without a manifest needs both keys.
-[backfill.datastore.schema]
+[backfill.datastore_config.schema]
 #ledgers_per_file = 1
 #files_per_partition = 64000
 
 # Download tuning for the lake. The buffer and download settings apply per
 # chunk, so totals scale with [backfill].worker_count.
-[backfill.bsb]
+[backfill.buffered_storage_backend_config]
 # Prefetch budget in bytes. This is what bounds memory.
 #buffer_bytes = 33_554_432  # 32 MiB
 # Concurrent downloads. At most buffer_size.
@@ -228,7 +228,7 @@ destination_bucket_path = "my-bucket/path/to/ledgers"
 #buffer_size = 5000
 # Retries for one file download (0 means none), and the wait between them.
 # [backfill].retry_limit is separate: it retries a whole chunk.
-max_retries = 3
+retry_limit = 3
 retry_wait = "5s"
 
 # -----------------------------------------------------------------------------

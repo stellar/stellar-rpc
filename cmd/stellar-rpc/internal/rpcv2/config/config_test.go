@@ -58,13 +58,13 @@ hot = "/mnt/hot"
 worker_count = 8
 retry_limit = 5
 
-[backfill.datastore]
+[backfill.datastore_config]
 type = "GCS"
 
-[backfill.datastore.params]
+[backfill.datastore_config.params]
 destination_bucket_path = "my-bucket/ledgers"
 
-[backfill.bsb]
+[backfill.buffered_storage_backend_config]
 buffer_size = 2000
 num_workers = 40
 
@@ -81,10 +81,10 @@ const minimalValidConfig = `
 [storage]
 data_path = "/data"
 
-[backfill.datastore]
+[backfill.datastore_config]
 type = "GCS"
 
-[backfill.datastore.params]
+[backfill.datastore_config.params]
 destination_bucket_path = "bucket/path"
 
 [captive_core]
@@ -117,8 +117,8 @@ func TestParseConfig_FullDocument(t *testing.T) {
 	assert.Equal(t, 5, *cfg.Backfill.RetryLimit)
 	assert.Equal(t, "GCS", cfg.Backfill.DataStore.Type)
 	assert.Equal(t, "my-bucket/ledgers", cfg.Backfill.DataStore.Params["destination_bucket_path"])
-	assert.Equal(t, uint32(2000), *cfg.Backfill.BSB.BufferSize)
-	assert.Equal(t, uint32(40), *cfg.Backfill.BSB.NumWorkers)
+	assert.Equal(t, uint32(2000), *cfg.Backfill.BufferedStorageBackend.BufferSize)
+	assert.Equal(t, uint32(40), *cfg.Backfill.BufferedStorageBackend.NumWorkers)
 	assert.Equal(t, "/etc/captive-core.toml", cfg.CaptiveCore.ConfigPath)
 	assert.Equal(t, "debug", cfg.Logging.Level)
 	assert.Equal(t, "json", cfg.Logging.Format)
@@ -136,11 +136,11 @@ func TestParseConfig_MinimalAppliesDefaults(t *testing.T) {
 	// Documented defaults filled.
 	assert.Equal(t, runtime.GOMAXPROCS(0), *cfg.Backfill.WorkerCount)
 	assert.Equal(t, DefaultRetryLimit, *cfg.Backfill.RetryLimit)
-	assert.Equal(t, uint32(backfill.DefaultBSBPrefetchObjects), *cfg.Backfill.BSB.BufferSize)
-	assert.Equal(t, uint32(backfill.DefaultBSBDownloads), *cfg.Backfill.BSB.NumWorkers)
-	assert.Equal(t, int64(backfill.DefaultBSBPrefetchBytes), *cfg.Backfill.BSB.BufferBytes)
-	assert.Equal(t, uint32(backfill.DefaultBSBMaxRetries), *cfg.Backfill.BSB.MaxRetries)
-	assert.Equal(t, backfill.DefaultBSBRetryWait, *cfg.Backfill.BSB.RetryWait)
+	assert.Equal(t, uint32(backfill.DefaultBSBPrefetchObjects), *cfg.Backfill.BufferedStorageBackend.BufferSize)
+	assert.Equal(t, uint32(backfill.DefaultBSBDownloads), *cfg.Backfill.BufferedStorageBackend.NumWorkers)
+	assert.Equal(t, int64(backfill.DefaultBSBPrefetchBytes), *cfg.Backfill.BufferedStorageBackend.BufferBytes)
+	assert.Equal(t, uint32(backfill.DefaultBSBMaxRetries), *cfg.Backfill.BufferedStorageBackend.RetryLimit)
+	assert.Equal(t, backfill.DefaultBSBRetryWait, *cfg.Backfill.BufferedStorageBackend.RetryWait)
 	assert.Equal(t, uint32(0), *cfg.Retention.RetentionChunks)
 	assert.Equal(t, DefaultEarliestLedger, cfg.Retention.EarliestLedger)
 	assert.Equal(t, DefaultLogLevel, cfg.Logging.Level)
@@ -169,7 +169,7 @@ func TestWithDefaults_FillsEveryPointerLeaf(t *testing.T) {
 
 func TestDecodeConfig_RejectsPassphraseUnderDatastore(t *testing.T) {
 	_, err := DecodeConfig([]byte(`
-[backfill.datastore]
+[backfill.datastore_config]
 type = "GCS"
 NetworkPassphrase = "oops"
 `))
@@ -193,11 +193,11 @@ func TestDataStoreConfig_SDKConfigCarriesPassphrase(t *testing.T) {
 }
 
 func TestParseConfig_ExplicitZeroBSBMaxRetriesSurvives(t *testing.T) {
-	cfg, err := ParseConfig([]byte(minimalValidConfig + "\n[backfill.bsb]\nmax_retries = 0\n"))
+	cfg, err := ParseConfig([]byte(minimalValidConfig + "\n[backfill.buffered_storage_backend_config]\nretry_limit = 0\n"))
 	require.NoError(t, err)
 
-	assert.Zero(t, *cfg.Backfill.BSB.MaxRetries)
-	assert.Zero(t, cfg.Backfill.BSB.SDKConfig().RetryLimit)
+	assert.Zero(t, *cfg.Backfill.BufferedStorageBackend.RetryLimit)
+	assert.Zero(t, cfg.Backfill.BufferedStorageBackend.SDKConfig().RetryLimit)
 }
 
 func TestParseConfig_ServiceDefaults(t *testing.T) {
@@ -460,7 +460,7 @@ config_path = "/cc"
 			text: `
 [storage]
 data_path = "/d"
-[backfill.bsb]
+[backfill.buffered_storage_backend_config]
 bucket_path = "b/p"
 bufer_size = 10
 [captive_core]

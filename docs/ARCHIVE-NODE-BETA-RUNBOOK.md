@@ -87,10 +87,10 @@ data_path = "/data"
 endpoint       = "0.0.0.0:8000"  # JSON-RPC endpoint (Binds 0.0.0.0 for Docker forwarding)
 admin_endpoint = "0.0.0.0:6061"  # Prometheus metrics & pprof (Internal only - DO NOT EXPOSE TO INTERNET)
 
-[backfill.datastore]
+[backfill.datastore_config]
 type = "S3"                     # "S3" or "GCS"
 
-[backfill.datastore.params]
+[backfill.datastore_config.params]
 destination_bucket_path = "aws-public-blockchain/v1.1/stellar/ledgers/pubnet"
 region                  = "us-east-2" # AWS region hosting the public data lake bucket
 
