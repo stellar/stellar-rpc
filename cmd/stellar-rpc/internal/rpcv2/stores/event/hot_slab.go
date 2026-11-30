@@ -65,16 +65,19 @@ func (s *hotSlab) add(k TermKey, id uint32) {
 
 // bitmap returns the term's event ids in this slab, nil if it has none.
 func (s *hotSlab) bitmap(k TermKey) *roaring.Bitmap {
+	p := s.newest[bucketOf(k)].Load()
+	for p != 0 && s.postings[p].key != k {
+		p = s.postings[p].older
+	}
+	if p == 0 {
+		return nil
+	}
+	// The array goes to the heap, so it is made only for a term the slab holds.
 	var bits [hotSlabEvents / 64]uint64
-	found := false
-	for p := s.newest[bucketOf(k)].Load(); p != 0; p = s.postings[p].older {
+	for ; p != 0; p = s.postings[p].older {
 		if e := &s.postings[p]; e.key == k {
 			bits[e.id>>6] |= 1 << (e.id & 63)
-			found = true
 		}
-	}
-	if !found {
-		return nil
 	}
 	bm := roaring.New()
 	bm.FromDense(bits[:], true)
