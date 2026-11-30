@@ -121,7 +121,9 @@ func Open(dirs geometry.HotDirs, chunkID chunk.ID, secrets SecretSource, logger 
 // A missing or gutted DB fails the open instead of silently fabricating a fresh
 // empty one (the "never auto-heal" rule); the caller treats that failure as an
 // ordinary run-failing error.
-func OpenExisting(dirs geometry.HotDirs, chunkID chunk.ID, secrets SecretSource, logger *supportlog.Entry) (*DB, error) {
+func OpenExisting(
+	dirs geometry.HotDirs, chunkID chunk.ID, secrets SecretSource, logger *supportlog.Entry,
+) (*DB, error) {
 	return open(dirs, chunkID, secrets, logger, false, true)
 }
 
@@ -140,7 +142,9 @@ func OpenExisting(dirs geometry.HotDirs, chunkID chunk.ID, secrets SecretSource,
 // Close (#834). The skip is enforced structurally: a read-only
 // DB has neither facade, so Events() and Txhash() panic and IngestLedger errors
 // rather than serving a cold, unwarmed surface.
-func OpenReadOnly(dirs geometry.HotDirs, chunkID chunk.ID, secrets SecretSource, logger *supportlog.Entry) (*DB, error) {
+func OpenReadOnly(
+	dirs geometry.HotDirs, chunkID chunk.ID, secrets SecretSource, logger *supportlog.Entry,
+) (*DB, error) {
 	return open(dirs, chunkID, secrets, logger, true, false)
 }
 
