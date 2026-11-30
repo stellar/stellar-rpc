@@ -87,17 +87,17 @@ func TestBinaryHelp(t *testing.T) {
 	assert.Equal(t, 0, code, out)
 	assert.Contains(t, out, "--stellar-core-url")
 	assert.Contains(t, out, "--enable-rpcv2")
-	assert.NotContains(t, out, "--storage.default_data_dir")
+	assert.NotContains(t, out, "--storage.data_path")
 
 	code, out = runBinary(t, nil, "--enable-rpcv2", "--help")
 	assert.Equal(t, 0, code, out)
-	assert.Contains(t, out, "--storage.default_data_dir")
+	assert.Contains(t, out, "--storage.data_path")
 	assert.Contains(t, out, "--config-path")
 	assert.NotContains(t, out, "--stellar-core-url")
 }
 
 func TestBinaryRefusesRPCv2ConfigInRPCv1Mode(t *testing.T) {
-	path := writeFile(t, "v2.toml", "[storage]\ndefault_data_dir = \"/tmp/x\"\n")
+	path := writeFile(t, "v2.toml", "[storage]\ndata_path = \"/tmp/x\"\n")
 
 	code, out := runBinary(t, nil, "--config-path", path)
 	assert.Equal(t, 1, code, out)
