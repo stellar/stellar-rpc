@@ -97,8 +97,8 @@ func buildHandlerSpecs(cfg config.Config, p handlerParams) []jsonrpc.HandlerSpec
 			FeeStats:          p.feeWindows,
 
 			GetEventsHandler: eventsapi.NewV1Handler(eventsapi.Limits{
-				MaxLimit:         deref(m.GetEvents.MaxItemsPerResponse),
-				DefaultLimit:     deref(m.GetEvents.DefaultItemsPerResponse),
+				MaxLimit:         deref(m.GetEvents.MaxLimit),
+				DefaultLimit:     deref(m.GetEvents.DefaultLimit),
 				MaxResponseBytes: deref(cfg.Service.MaxResponseBytes),
 			}, p.logger),
 			VersionInfo: methods.VersionInfoReport{
@@ -116,10 +116,10 @@ func buildHandlerSpecs(cfg config.Config, p handlerParams) []jsonrpc.HandlerSpec
 			RetentionWindow:         p.retention.RetentionWindow(),
 			MaxHealthyLedgerLatency: deref(m.GetHealth.MaxHealthyLedgerLatency),
 
-			MaxLedgersLimit:          deref(m.GetLedgers.MaxItemsPerResponse),
-			DefaultLedgersLimit:      deref(m.GetLedgers.DefaultItemsPerResponse),
-			MaxTransactionsLimit:     deref(m.GetTransactions.MaxItemsPerResponse),
-			DefaultTransactionsLimit: deref(m.GetTransactions.DefaultItemsPerResponse),
+			MaxLedgersLimit:          deref(m.GetLedgers.MaxLimit),
+			DefaultLedgersLimit:      deref(m.GetLedgers.DefaultLimit),
+			MaxTransactionsLimit:     deref(m.GetTransactions.MaxLimit),
+			DefaultTransactionsLimit: deref(m.GetTransactions.DefaultLimit),
 			MaxResponseBytes:         deref(cfg.Service.MaxResponseBytes),
 		})
 	specs = append(specs, jsonrpc.HandlerSpec{
@@ -139,8 +139,8 @@ func queryEventsLimits(cfg config.Config) eventsapi.QueryEventsLimits {
 	m := cfg.Service.Methods.QueryEvents
 	return eventsapi.QueryEventsLimits{
 		Limits: eventsapi.Limits{
-			MaxLimit:         deref(m.MaxItemsPerResponse),
-			DefaultLimit:     deref(m.DefaultItemsPerResponse),
+			MaxLimit:         deref(m.MaxLimit),
+			DefaultLimit:     deref(m.DefaultLimit),
 			MaxResponseBytes: deref(cfg.Service.MaxResponseBytes),
 		},
 		TermBudget: uint32(min(deref(m.TermBudget), math.MaxUint32)), //nolint:gosec // min clamps it
@@ -165,9 +165,9 @@ func versionInfoLimits(cfg config.Config) *protocol.VersionInfoLimits {
 	queryEvents := queryEventsLimits(cfg)
 	return &protocol.VersionInfoLimits{
 		MaxBatchSize:    deref(cfg.Service.MaxRequestBatchSize),
-		GetEvents:       &protocol.PageLimits{MaxLimit: deref(m.GetEvents.MaxItemsPerResponse)},
-		GetLedgers:      &protocol.PageLimits{MaxLimit: deref(m.GetLedgers.MaxItemsPerResponse)},
-		GetTransactions: &protocol.PageLimits{MaxLimit: deref(m.GetTransactions.MaxItemsPerResponse)},
+		GetEvents:       &protocol.PageLimits{MaxLimit: deref(m.GetEvents.MaxLimit)},
+		GetLedgers:      &protocol.PageLimits{MaxLimit: deref(m.GetLedgers.MaxLimit)},
+		GetTransactions: &protocol.PageLimits{MaxLimit: deref(m.GetTransactions.MaxLimit)},
 		QueryEvents: &protocol.QueryEventsLimits{
 			TermBudget: queryEvents.TermBudget,
 			MaxFilters: protocol.QueryEventsDefaultMaxFilters,

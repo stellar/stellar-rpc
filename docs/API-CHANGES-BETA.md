@@ -27,12 +27,12 @@ The response has all the fields of the current RPC, and three new fields:
 | Field | Type | Description | Configuration |
 |---|---|---|---|
 | `maxBatchSize` | number | The maximum number of calls in one JSON-RPC batch. | `[service].max_request_batch_size` |
-| `getEvents.maxLimit` | number | The maximum `limit` in one request. | `[service.methods.getEvents].max_items_per_response` |
-| `getLedgers.maxLimit` | number | The maximum `limit` in one request. | `[service.methods.getLedgers].max_items_per_response` |
-| `getTransactions.maxLimit` | number | The maximum `limit` in one request. | `[service.methods.getTransactions].max_items_per_response` |
+| `getEvents.maxLimit` | number | The maximum `limit` in one request. | `[service.methods.getEvents].max_limit` |
+| `getLedgers.maxLimit` | number | The maximum `limit` in one request. | `[service.methods.getLedgers].max_limit` |
+| `getTransactions.maxLimit` | number | The maximum `limit` in one request. | `[service.methods.getTransactions].max_limit` |
 | `queryEvents.termBudget` | number | The maximum number of distinct filter terms in one query. See [Term budget](#term-budget). | `[service.methods.queryEvents].term_budget` |
 | `queryEvents.maxFilters` | number | The maximum number of filters in one query. | None. The value is always 256. |
-| `queryEvents.maxLimit` | number | The maximum `limit` in one request. | `[service.methods.queryEvents].max_items_per_response` |
+| `queryEvents.maxLimit` | number | The maximum `limit` in one request. | `[service.methods.queryEvents].max_limit` |
 
 ```json
 "methods": ["getEvents", "getFeeStats", "getHealth", "...", "queryEvents", "sendTransaction", "simulateTransaction"],
