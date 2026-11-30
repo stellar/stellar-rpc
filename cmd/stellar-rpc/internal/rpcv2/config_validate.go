@@ -318,7 +318,7 @@ func validateService(svc config.ServiceConfig) error {
 	if err := validateQueryEvents(m.QueryEvents); err != nil {
 		return err
 	}
-	return validateFeeWindows(svc.FeeStats)
+	return validateFeeWindows(svc.Methods.GetFeeStats)
 }
 
 // validateSimulation form-validates [simulation]. Zero workers means
@@ -375,13 +375,13 @@ func validateQueryEvents(e config.QueryEventsMethodConfig) error {
 	return nil
 }
 
-func validateFeeWindows(fs config.FeeStatsConfig) error {
+func validateFeeWindows(fs config.FeeStatsMethodConfig) error {
 	feeWindows := []struct {
 		name string
 		v    uint32
 	}{
-		{"[service.fee_stats].classic_retention_window", *fs.ClassicRetentionWindow},
-		{"[service.fee_stats].soroban_retention_window", *fs.SorobanRetentionWindow},
+		{"[service.methods.getFeeStats].classic_retention_window", *fs.ClassicRetentionWindow},
+		{"[service.methods.getFeeStats].soroban_retention_window", *fs.SorobanRetentionWindow},
 	}
 	for _, fw := range feeWindows {
 		if fw.v < 1 {

@@ -231,7 +231,7 @@ func runDaemonWith(ctx context.Context, configPath string, opts daemonOptions) e
 	// validateConfig's return — pinned and chunk-aligned.
 	retention := geometry.NewRetention(deref(cfg.Retention.RetentionChunks), chunk.IDFromLedger(earliest))
 
-	// The getFeeStats windows, sized by [service.fee_stats] (validated 1..1000
+	// The getFeeStats windows, sized by [service.methods.getFeeStats] (validated 1..1000
 	// by validateConfig just above). Owned here at daemon level: live ingestion
 	// feeds them per committed ledger, the startup replay (#888) refills them
 	// from committed history, and the hot loop's per-boundary HotService
@@ -239,8 +239,8 @@ func runDaemonWith(ctx context.Context, configPath string, opts daemonOptions) e
 	// both the serve deps and the ingestion loop below.
 	// The method table serves them as the store.FeeStats behind getFeeStats.
 	feeWindows := feewindow.NewFeeWindows(
-		deref(cfg.Service.FeeStats.ClassicRetentionWindow),
-		deref(cfg.Service.FeeStats.SorobanRetentionWindow),
+		deref(cfg.Service.Methods.GetFeeStats.ClassicRetentionWindow),
+		deref(cfg.Service.Methods.GetFeeStats.SorobanRetentionWindow),
 	)
 
 	// Control-plane Metrics, the ingest sink, and the serving collectors share

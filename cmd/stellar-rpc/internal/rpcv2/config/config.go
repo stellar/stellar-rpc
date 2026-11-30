@@ -48,7 +48,8 @@ type Config struct {
 // ServiceConfig is [service] — the JSON-RPC read-serving policy (issue #882).
 // Everything here is live: the read server listens on endpoint, the admin
 // server on admin_endpoint, the method table enforces the per-method limits,
-// and ingestion feeds the fee windows sized by [service.fee_stats] (#881). The
+// and ingestion feeds the fee windows sized in [service.methods.getFeeStats]
+// (#881). The
 // whole section is optional: absent keys get v1's defaults in WithDefaults.
 //
 // Key naming rule: camelCase table keys ONLY where the key is a wire identifier
@@ -87,8 +88,7 @@ type ServiceConfig struct {
 	// means no limit.
 	MaxTotalResponseBytes *uint `toml:"max_total_response_bytes"`
 
-	FeeStats FeeStatsConfig `toml:"fee_stats"`
-	Methods  MethodsConfig  `toml:"methods"`
+	Methods MethodsConfig `toml:"methods"`
 }
 
 // SimulationConfig is [simulation] — the pool of worker processes that runs
@@ -114,13 +114,18 @@ type SimulationConfig struct {
 	MemoryLimit *uint `toml:"memory_limit"`
 }
 
-// FeeStatsConfig is [service.fee_stats] — the sizes, in ledgers, of the two
-// in-memory fee windows behind getFeeStats. Live ingestion feeds them per
-// committed ledger, and the restart replay refills them on boot (#881/#888).
-// They live here and NOT in the getFeeStats method table because they size
-// ingestion-time memory, not request handling. Both must be positive and are
-// capped at limits.MaxFeeStatsRetentionWindow.
-type FeeStatsConfig struct {
+// FeeStatsMethodConfig extends MethodConfig for getFeeStats with the sizes, in
+// ledgers, of its two in-memory fee windows (v1's
+// classic-fee-stats-retention-window and soroban-fee-stats-retention-window).
+// Live ingestion feeds them per committed ledger, and the restart replay
+// refills them on boot (#881/#888), so they size ingestion-time memory, not
+// request handling. Both must be positive and are capped at
+// limits.MaxFeeStatsRetentionWindow. Like the other method-specific keys, they
+// have no methods-wide default tier.
+type FeeStatsMethodConfig struct {
+	QueueLimit           *uint          `toml:"queue_limit"`
+	MaxExecutionDuration *time.Duration `toml:"max_execution_duration"`
+
 	ClassicRetentionWindow *uint32 `toml:"classic_retention_window"`
 	SorobanRetentionWindow *uint32 `toml:"soroban_retention_window"`
 }
@@ -151,7 +156,7 @@ type MethodsConfig struct {
 	GetLedgers      PaginatedMethodConfig   `toml:"getLedgers"`
 	GetEvents       PaginatedMethodConfig   `toml:"getEvents"`
 	QueryEvents     QueryEventsMethodConfig `toml:"queryEvents"`
-	GetFeeStats     MethodConfig            `toml:"getFeeStats"`
+	GetFeeStats     FeeStatsMethodConfig    `toml:"getFeeStats"`
 
 	// The three methods that read current ledger state through captive core
 	// rather than this daemon's stores (#884). Their serving knobs belong here;
@@ -644,8 +649,8 @@ func (cfg Config) WithDefaults() Config {
 	fillUint(&svc.MaxJSONConversionBytes, DefaultMaxJSONConversionBytes)
 	fillUint(&svc.MaxResponseBytes, DefaultMaxResponseBytes)
 	fillUint(&svc.MaxTotalResponseBytes, DefaultMaxTotalResponseBytes)
-	fillUint32(&svc.FeeStats.ClassicRetentionWindow, DefaultClassicRetentionWindow)
-	fillUint32(&svc.FeeStats.SorobanRetentionWindow, DefaultSorobanRetentionWindow)
+	fillUint32(&svc.Methods.GetFeeStats.ClassicRetentionWindow, DefaultClassicRetentionWindow)
+	fillUint32(&svc.Methods.GetFeeStats.SorobanRetentionWindow, DefaultSorobanRetentionWindow)
 	fillUint(&cfg.Simulation.WorkerCount, UsableCPUs())
 	fillUint(&cfg.Simulation.WorkerQueueSize, max(UsableCPUs(), *svc.MaxRequestBatchSize))
 	fillBool(&cfg.Simulation.EnableDebug, DefaultSimulationEnableDebug)

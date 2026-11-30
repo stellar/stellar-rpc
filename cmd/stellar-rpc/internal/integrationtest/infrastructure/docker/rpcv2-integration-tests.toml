@@ -19,7 +19,7 @@ max_request_execution_duration = "25s"
 request_execution_warning_threshold = "5s"
 max_request_batch_size = 10
 
-[service.fee_stats]
+[service.methods.getFeeStats]
 classic_retention_window = 10
 soroban_retention_window = 50
 
