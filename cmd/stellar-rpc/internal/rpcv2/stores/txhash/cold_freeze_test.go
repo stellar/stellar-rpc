@@ -83,6 +83,35 @@ func TestFreezeColdFromStore_MatchesASortOfTheEntries(t *testing.T) {
 	require.True(t, bytes.Equal(wantBytes, gotBytes))
 }
 
+// A seal that lands after the freeze reads its marker changes nothing: the
+// scan reads the snapshot the marker came from, so the rows that seal holds
+// come once, from the tail.
+func TestFreezeColdFromStore_IgnoresASealDuringTheFreeze(t *testing.T) {
+	hot, ledgers := openFreezable(t)
+	hashes := make([][][32]byte, chunk.LedgersPerChunk)
+	for i := range hashes {
+		hashes[i] = randomHashes(i % 3)
+	}
+	commitLedgers(t, hot, ledgers, hashes)
+	want, _, err := freeze(t, hot, ledgers)
+	require.NoError(t, err)
+
+	live := hot.index.unsealed.Load().Live
+	require.NotZero(t, live.keys)
+	sealMidFreeze := func(from uint32) ([][]byte, error) {
+		require.NoError(t, hot.index.seal(live, hot.index.sealedKeys+uint64(live.keys)))
+		return ledgers.rowsFrom(from)
+	}
+	got := filepath.Join(t.TempDir(), "sealed-mid-freeze.bin")
+	_, err = FreezeColdFromStore(context.Background(), hot.store, sealMidFreeze, got, freezeBin, 0)
+	require.NoError(t, err)
+	wantBytes, err := os.ReadFile(want)
+	require.NoError(t, err)
+	gotBytes, err := os.ReadFile(got)
+	require.NoError(t, err)
+	require.True(t, bytes.Equal(wantBytes, gotBytes))
+}
+
 // A key two seals hold reads once in the scan, so the freeze fails rather
 // than drop the older entry.
 func TestFreezeColdFromStore_RefusesAKeyTwoSealsHold(t *testing.T) {
