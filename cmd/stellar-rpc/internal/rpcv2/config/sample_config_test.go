@@ -23,7 +23,7 @@ func TestSampleConfig_ParsesStrict(t *testing.T) {
 	assert.Equal(t, "/var/stellar/rpc-v2", cfg.Storage.DefaultDataDir)
 	assert.Equal(t, config.DefaultEndpoint, cfg.Service.Endpoint)
 	assert.Equal(t, "GCS", cfg.Backfill.DataStore.Type)
-	assert.Equal(t, "/etc/stellar/captive-core.toml", cfg.Ingestion.CaptiveCoreConfig)
+	assert.Equal(t, "/etc/stellar/captive-core.toml", cfg.CaptiveCore.ConfigPath)
 	assert.False(t, *cfg.Preflight.EnableDebug,
 		"the sample deliberately departs from the true default: it is a production starting point")
 }
@@ -42,10 +42,10 @@ func TestSampleConfig_ShownValuesAreDefaults(t *testing.T) {
 	cfg.Preflight = config.PreflightConfig{}
 	cfg.Backfill.Workers = nil
 	cfg.Backfill.DataStore = config.DataStoreConfig{}
-	cfg.Ingestion.CaptiveCoreConfig = ""
-	cfg.Ingestion.HistoryArchiveURLs = nil
-	cfg.Ingestion.StellarCoreBinaryPath = ""
-	cfg.Ingestion.CoreHTTPQueryThreadPoolSize = nil
+	cfg.CaptiveCore.ConfigPath = ""
+	cfg.CaptiveCore.HistoryArchiveURLs = nil
+	cfg.CaptiveCore.BinaryPath = ""
+	cfg.CaptiveCore.HTTPQueryThreadPoolSize = nil
 
 	assert.Equal(t, config.Config{}.WithDefaults(), cfg.WithDefaults())
 }

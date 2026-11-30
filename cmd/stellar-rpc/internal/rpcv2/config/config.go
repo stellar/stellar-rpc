@@ -36,13 +36,13 @@ import (
 // see BindFlags/ApplyFlags in flags.go. Flags override the file; the file stays
 // the single source of truth and --config-path stays required.
 type Config struct {
-	Service   ServiceConfig   `toml:"service"`
-	Preflight PreflightConfig `toml:"preflight"`
-	Retention RetentionConfig `toml:"retention"`
-	Storage   StorageConfig   `toml:"storage"`
-	Backfill  BackfillConfig  `toml:"backfill"`
-	Ingestion IngestionConfig `toml:"ingestion"`
-	Logging   LoggingConfig   `toml:"logging"`
+	Service     ServiceConfig     `toml:"service"`
+	Preflight   PreflightConfig   `toml:"preflight"`
+	Retention   RetentionConfig   `toml:"retention"`
+	Storage     StorageConfig     `toml:"storage"`
+	Backfill    BackfillConfig    `toml:"backfill"`
+	CaptiveCore CaptiveCoreConfig `toml:"captive_core"`
+	Logging     LoggingConfig     `toml:"logging"`
 }
 
 // ServiceConfig is [service] — the JSON-RPC read-serving policy (issue #882).
@@ -154,7 +154,7 @@ type MethodsConfig struct {
 
 	// The three methods that read current ledger state through captive core
 	// rather than this daemon's stores (#884). Their serving knobs belong here;
-	// the core ports they reach over live in [ingestion].
+	// the core ports they reach over live in [captive_core].
 	SendTransaction     MethodConfig `toml:"sendTransaction"`
 	SimulateTransaction MethodConfig `toml:"simulateTransaction"`
 	GetLedgerEntries    MethodConfig `toml:"getLedgerEntries"`
@@ -361,27 +361,31 @@ func (b BSBConfig) SDKConfig() ledgerbackend.BufferedStorageBackendConfig {
 	}
 }
 
-// IngestionConfig is [ingestion] — the live-network ingestion (captive-core)
-// settings. The captive-core config FILE is the single source of truth for what
-// it can hold (notably NETWORK_PASSPHRASE, read back at startup); the remaining
-// keys are the things that don't live in that file — the plain history-archive
-// URLs (the file's [HISTORY.*] entries are shell commands, not the URLs the SDK's
-// archive client needs), and, optionally, the stellar-core binary path and the
-// captive-core storage directory.
-type IngestionConfig struct {
-	// CaptiveCoreConfig is the path to the CaptiveStellarCore (stellar-core) config
+// CaptiveCoreConfig is [captive_core]: every setting for the captive
+// stellar-core process the daemon runs, for live ingestion and for no-lake
+// backfill. v1 spreads these across captive-core-*, stellar-core-* and
+// stellar-captive-core-* flags; here they share one table, and each key keeps
+// the end of its v1 name (--captive_core.config_path is v1's
+// --captive-core-config-path).
+//
+// The captive-core config FILE is the single source of truth for what it can
+// hold (notably NETWORK_PASSPHRASE, read back at startup); the keys here are
+// the things that don't live in that file.
+type CaptiveCoreConfig struct {
+	// ConfigPath is the path to the CaptiveStellarCore (stellar-core) config
 	// file. Required for live ingestion. Must define NETWORK_PASSPHRASE.
-	CaptiveCoreConfig string `toml:"captive_core_config"`
+	ConfigPath string `toml:"config_path"`
 	// HistoryArchiveURLs are the plain history-archive URLs the SDK reads
 	// checkpoints from. Required for live ingestion (not derivable from the
-	// captive-core file's [HISTORY.*] get-commands).
+	// captive-core file's [HISTORY.*] get-commands), and the backfill
+	// source when there is no lake.
 	HistoryArchiveURLs []string `toml:"history_archive_urls"`
-	// StellarCoreBinaryPath is the path to the stellar-core binary. Optional —
+	// BinaryPath is the path to the stellar-core binary. Optional —
 	// defaults to the "stellar-core" found on PATH.
-	StellarCoreBinaryPath string `toml:"stellar_core_binary_path"`
-	// CaptiveCoreStoragePath is captive core's BUCKET_DIR_PATH base; optional,
+	BinaryPath string `toml:"binary_path"`
+	// StoragePath is captive core's BUCKET_DIR_PATH base; optional,
 	// defaults to {default_data_dir}/captive-core.
-	CaptiveCoreStoragePath string `toml:"captive_core_storage_path"`
+	StoragePath string `toml:"storage_path"`
 
 	// The six keys below configure the two HTTP servers of the same captive-core
 	// process the keys above describe, which is why they live here even though
@@ -392,27 +396,27 @@ type IngestionConfig struct {
 	// They are set on the LIVE core's toml only — the backfill cores of a no-lake
 	// deployment run in parallel, so fixed ports there would collide.
 
-	// CoreHTTPPort is core's admin HTTP port (v1's stellar-captive-core-http-port).
-	// Default 11626. Also the base for the default CoreURL.
-	CoreHTTPPort *uint `toml:"core_http_port"`
-	// CoreURL is where transactions are submitted (v1's stellar-core-url). Default
-	// "http://localhost:{core_http_port}"; set it only when core's admin server is
+	// HTTPPort is core's admin HTTP port (v1's stellar-captive-core-http-port).
+	// Default 11626. Also the base for the default URL.
+	HTTPPort *uint `toml:"http_port"`
+	// URL is where transactions are submitted (v1's stellar-core-url). Default
+	// "http://localhost:{http_port}"; set it only when core's admin server is
 	// not on localhost.
-	CoreURL string `toml:"core_url"`
-	// CoreRequestTimeout is the HTTP timeout for every request to either core
+	URL string `toml:"url"`
+	// Timeout is the HTTP timeout for every request to either core
 	// server (v1's stellar-core-timeout). Default "2s"; >= 1ms.
-	CoreRequestTimeout *time.Duration `toml:"core_request_timeout"`
-	// CoreHTTPQueryPort is core's query port, serving /getledgerentry (v1's
+	Timeout *time.Duration `toml:"timeout"`
+	// HTTPQueryPort is core's query port, serving /getledgerentry (v1's
 	// stellar-captive-core-http-query-port). Default 11628, and must differ from
-	// CoreHTTPPort.
-	CoreHTTPQueryPort *uint `toml:"core_http_query_port"`
-	// CoreHTTPQueryThreadPoolSize is how many threads core's query server uses.
+	// HTTPPort.
+	HTTPQueryPort *uint `toml:"http_query_port"`
+	// HTTPQueryThreadPoolSize is how many threads core's query server uses.
 	// Default GOMAXPROCS.
-	CoreHTTPQueryThreadPoolSize *uint `toml:"core_http_query_thread_pool_size"`
-	// CoreHTTPQuerySnapshotLedgers is how many recent ledgers core's query server
+	HTTPQueryThreadPoolSize *uint `toml:"http_query_thread_pool_size"`
+	// HTTPQuerySnapshotLedgers is how many recent ledgers core's query server
 	// keeps snapshots for. Default 4; leave it alone unless you know what core
 	// does with it.
-	CoreHTTPQuerySnapshotLedgers *uint `toml:"core_http_query_snapshot_ledgers"`
+	HTTPQuerySnapshotLedgers *uint `toml:"http_query_snapshot_ledgers"`
 }
 
 // LoggingConfig is [logging].
@@ -510,7 +514,7 @@ const (
 	DefaultPreflightEnableDebug = true
 )
 
-// [ingestion] captive-core HTTP defaults — v1's values.
+// [captive_core] captive-core HTTP defaults — v1's values.
 const (
 	DefaultCoreHTTPPort                 uint          = 11626
 	DefaultCoreHTTPQueryPort            uint          = 11628
@@ -641,16 +645,16 @@ func (cfg Config) WithDefaults() Config {
 	fillBool(&cfg.Preflight.EnableDebug, DefaultPreflightEnableDebug)
 	fillUint(&cfg.Preflight.SimulationMemoryLimit, 0)
 
-	// The port fills FIRST, so setting only core_http_port moves core_url with it.
-	ing := &cfg.Ingestion
-	fillUint(&ing.CoreHTTPPort, DefaultCoreHTTPPort)
-	if ing.CoreURL == "" {
-		ing.CoreURL = fmt.Sprintf("http://localhost:%d", *ing.CoreHTTPPort)
+	// The port fills FIRST, so setting only http_port moves url with it.
+	ing := &cfg.CaptiveCore
+	fillUint(&ing.HTTPPort, DefaultCoreHTTPPort)
+	if ing.URL == "" {
+		ing.URL = fmt.Sprintf("http://localhost:%d", *ing.HTTPPort)
 	}
-	fillDuration(&ing.CoreRequestTimeout, DefaultCoreRequestTimeout)
-	fillUint(&ing.CoreHTTPQueryPort, DefaultCoreHTTPQueryPort)
-	fillUint(&ing.CoreHTTPQueryThreadPoolSize, UsableCPUs())
-	fillUint(&ing.CoreHTTPQuerySnapshotLedgers, DefaultCoreHTTPQuerySnapshotLedgers)
+	fillDuration(&ing.Timeout, DefaultCoreRequestTimeout)
+	fillUint(&ing.HTTPQueryPort, DefaultCoreHTTPQueryPort)
+	fillUint(&ing.HTTPQueryThreadPoolSize, UsableCPUs())
+	fillUint(&ing.HTTPQuerySnapshotLedgers, DefaultCoreHTTPQuerySnapshotLedgers)
 
 	// The methods cascade. queue/dur fill one per-method field: an explicit
 	// per-method value stays; else the [service.methods] wide default applies;

@@ -88,7 +88,7 @@ func validateForm(cfg config.Config) error {
 	if err := validateEarliestForm(cfg.Retention.EarliestLedger); err != nil {
 		return err
 	}
-	if err := validateIngestion(cfg.Ingestion); err != nil {
+	if err := validateCaptiveCore(cfg.CaptiveCore); err != nil {
 		return err
 	}
 	if err := validatePreflight(cfg.Preflight); err != nil {
@@ -97,22 +97,22 @@ func validateForm(cfg config.Config) error {
 	return validateService(cfg.Service)
 }
 
-// The [ingestion] core-HTTP key names, spelled once: validateIngestion and
+// The [captive_core] core-HTTP key names, spelled once: validateCaptiveCore and
 // newCaptiveCoreOpeners both name them in errors. They mirror the toml tags on
-// config.IngestionConfig.
+// config.CaptiveCoreConfig.
 const (
-	keyCoreHTTPPort             = "core_http_port"
-	keyCoreHTTPQueryPort        = "core_http_query_port"
-	keyCoreQueryThreadPoolSize  = "core_http_query_thread_pool_size"
-	keyCoreQuerySnapshotLedgers = "core_http_query_snapshot_ledgers"
+	keyCoreHTTPPort             = "http_port"
+	keyCoreHTTPQueryPort        = "http_query_port"
+	keyCoreQueryThreadPoolSize  = "http_query_thread_pool_size"
+	keyCoreQuerySnapshotLedgers = "http_query_snapshot_ledgers"
 )
 
-// validateIngestion form-validates the [ingestion] captive-core HTTP settings.
+// validateCaptiveCore form-validates the [captive_core] captive-core HTTP settings.
 // It runs after WithDefaults, so every pointer is non-nil.
 //
 // The four counts are uint here but 16-bit fields in core's toml, so each is
 // range-checked to fail as a config error rather than inside core.
-func validateIngestion(ing config.IngestionConfig) error {
+func validateCaptiveCore(ing config.CaptiveCoreConfig) error {
 	// Both ports must be usable. v1 read port 0 as "don't run core's HTTP
 	// server"; v2 always serves sendTransaction off the admin port and
 	// getLedgerEntries off the query port, so 0 is a broken deployment, not a mode.
@@ -120,64 +120,64 @@ func validateIngestion(ing config.IngestionConfig) error {
 		name string
 		v    uint
 	}{
-		{keyCoreHTTPPort, *ing.CoreHTTPPort},
-		{keyCoreHTTPQueryPort, *ing.CoreHTTPQueryPort},
-		{keyCoreQueryThreadPoolSize, *ing.CoreHTTPQueryThreadPoolSize},
-		{keyCoreQuerySnapshotLedgers, *ing.CoreHTTPQuerySnapshotLedgers},
+		{keyCoreHTTPPort, *ing.HTTPPort},
+		{keyCoreHTTPQueryPort, *ing.HTTPQueryPort},
+		{keyCoreQueryThreadPoolSize, *ing.HTTPQueryThreadPoolSize},
+		{keyCoreQuerySnapshotLedgers, *ing.HTTPQuerySnapshotLedgers},
 	}
 	for _, p := range ports {
 		if p.v < 1 || p.v > config.MaxPort {
-			return fmt.Errorf("[ingestion].%s must be between 1 and %d (got %d)", p.name, config.MaxPort, p.v)
+			return fmt.Errorf("[captive_core].%s must be between 1 and %d (got %d)", p.name, config.MaxPort, p.v)
 		}
 	}
-	if *ing.CoreHTTPPort == *ing.CoreHTTPQueryPort {
-		return fmt.Errorf("[ingestion].core_http_port and core_http_query_port are both %d — "+
-			"core runs two servers and cannot bind one port twice", *ing.CoreHTTPPort)
+	if *ing.HTTPPort == *ing.HTTPQueryPort {
+		return fmt.Errorf("[captive_core].http_port and http_query_port are both %d — "+
+			"core runs two servers and cannot bind one port twice", *ing.HTTPPort)
 	}
-	if *ing.CoreRequestTimeout < minConfiguredDuration {
-		return fmt.Errorf("[ingestion].core_request_timeout is %v — durations below 1ms are rejected; "+
-			"a bare TOML integer parses as nanoseconds, write a string like \"2s\"", *ing.CoreRequestTimeout)
+	if *ing.Timeout < minConfiguredDuration {
+		return fmt.Errorf("[captive_core].timeout is %v — durations below 1ms are rejected; "+
+			"a bare TOML integer parses as nanoseconds, write a string like \"2s\"", *ing.Timeout)
 	}
-	return validateCoreURL(ing.CoreURL, *ing.CoreHTTPPort)
+	return validateCoreURL(ing.URL, *ing.HTTPPort)
 }
 
-// validateCoreURL form-validates [ingestion].core_url against the admin port the
-// captive core will bind. A bad core_url otherwise fails per request, while the
+// validateCoreURL form-validates [captive_core].url against the admin port the
+// captive core will bind. A bad [captive_core].url otherwise fails per request, while the
 // daemon reports healthy. The easy mistake is omitting the scheme
 // ("core.internal:11626").
 func validateCoreURL(coreURL string, adminPort uint) error {
 	u, err := url.Parse(coreURL)
 	switch {
 	case err != nil:
-		return fmt.Errorf("[ingestion].core_url %q is not a URL: %w", coreURL, err)
+		return fmt.Errorf("[captive_core].url %q is not a URL: %w", coreURL, err)
 	case u.Scheme != "http" && u.Scheme != "https":
-		return fmt.Errorf("[ingestion].core_url %q must start with http:// or https://", coreURL)
+		return fmt.Errorf("[captive_core].url %q must start with http:// or https://", coreURL)
 	case u.Host == "":
-		return fmt.Errorf("[ingestion].core_url %q names no host", coreURL)
+		return fmt.Errorf("[captive_core].url %q names no host", coreURL)
 	}
 	// url.Parse only checks that an explicit port is numeric, so a port past
 	// 65535 parses fine here and fails at dial time on every submission.
 	if p := u.Port(); p != "" {
 		if n, err := strconv.Atoi(p); err != nil || n < 1 || n > int(config.MaxPort) {
-			return fmt.Errorf("[ingestion].core_url %q has port %s — ports run 1 to %d",
+			return fmt.Errorf("[captive_core].url %q has port %s — ports run 1 to %d",
 				coreURL, p, config.MaxPort)
 		}
 	}
 	// This daemon starts the core it submits to, and that core binds
-	// core_http_port, so a local core_url on any other port reaches something
+	// http_port, so a local [captive_core].url on any other port reaches something
 	// else — often a second daemon's captive core, which would accept the
 	// transaction — with neither startup nor getHealth reporting a problem. A
-	// non-local core_url is left alone: that is the reason to set it at all.
+	// non-local [captive_core].url is left alone: that is the reason to set it at all.
 	if isLoopbackHost(u.Hostname()) {
 		if u.Scheme == "https" {
-			return fmt.Errorf("[ingestion].core_url %q is https to this host, but the captive core "+
+			return fmt.Errorf("[captive_core].url %q is https to this host, but the captive core "+
 				"this daemon starts serves plain HTTP — every submission would fail its TLS handshake. "+
 				"Use http://, or a non-local address if core's admin server really is elsewhere",
 				coreURL)
 		}
 		if u.Port() != strconv.FormatUint(uint64(adminPort), 10) {
-			return fmt.Errorf("[ingestion].core_url %q points at this host but not at %s (%d) — "+
-				"the captive core this daemon starts listens on that port. Leave core_url unset to "+
+			return fmt.Errorf("[captive_core].url %q points at this host but not at %s (%d) — "+
+				"the captive core this daemon starts listens on that port. Leave [captive_core].url unset to "+
 				"derive it, or give it a non-local address if core's admin server really is elsewhere",
 				coreURL, keyCoreHTTPPort, adminPort)
 		}

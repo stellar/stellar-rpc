@@ -56,8 +56,8 @@ default_data_dir = %q
 [retention]
 earliest_ledger = "genesis"
 
-[ingestion]
-captive_core_config = "/dev/null"
+[captive_core]
+config_path = "/dev/null"
 
 [logging]
 level = "debug"
@@ -370,7 +370,7 @@ func TestRunDaemon_NowFloorRequiresTip(t *testing.T) {
 	err := runDaemonWith(context.Background(), configPath, daemonOptions{
 		// A never-ready bulk source (sub-genesis tip ⇒ fast permanent failure) means
 		// the network tip can't resolve "now". Core injected: the opener now resolves
-		// up front and the stub captive_core_config would otherwise error first.
+		// up front and the stub [captive_core].config_path would otherwise error first.
 		Backend: &fakeBackend{tip: 0},
 		Core:    &fakeCore{},
 		Logger:  silentLogger(),
@@ -388,8 +388,8 @@ func writeTempConfigNow(t *testing.T) (string, string) {
 default_data_dir = %q
 [retention]
 earliest_ledger = "now"
-[ingestion]
-captive_core_config = "/dev/null"
+[captive_core]
+config_path = "/dev/null"
 `, dataDir)
 	require.NoError(t, os.WriteFile(configPath, []byte(body), 0o644))
 	return configPath, dataDir
@@ -401,8 +401,8 @@ func TestRunDaemon_RequiresDataDir(t *testing.T) {
 	require.NoError(t, os.WriteFile(configPath, []byte(`
 [retention]
 earliest_ledger = "genesis"
-[ingestion]
-captive_core_config = "/dev/null"
+[captive_core]
+config_path = "/dev/null"
 `), 0o644))
 	err := runDaemonWith(context.Background(), configPath, daemonOptions{Logger: silentLogger()})
 	require.Error(t, err)
@@ -485,25 +485,25 @@ ADDRESS = "core-testnet1.stellar.org"
 	return path
 }
 
-// coreFileIngestion is a defaulted [ingestion] section pointed at corePath. The
+// coreFileCaptiveCore is a defaulted [captive_core] section pointed at corePath. The
 // binary path does not exist, keeping these tests off whatever stellar-core is
 // on PATH; nothing execs it (the SDK's version probe ignores a failed lookup).
-func coreFileIngestion(t *testing.T, corePath string) config.IngestionConfig {
+func coreFileCaptiveCore(t *testing.T, corePath string) config.CaptiveCoreConfig {
 	t.Helper()
-	return config.Config{Ingestion: config.IngestionConfig{
-		CaptiveCoreConfig:     corePath,
-		HistoryArchiveURLs:    []string{"https://archive.example"},
-		StellarCoreBinaryPath: filepath.Join(t.TempDir(), "stellar-core"),
-	}}.WithDefaults().Ingestion
+	return config.Config{CaptiveCore: config.CaptiveCoreConfig{
+		ConfigPath:         corePath,
+		HistoryArchiveURLs: []string{"https://archive.example"},
+		BinaryPath:         filepath.Join(t.TempDir(), "stellar-core"),
+	}}.WithDefaults().CaptiveCore
 }
 
 func TestNewCaptiveCoreOpeners_PortsOnLiveCoreOnly(t *testing.T) {
 	uintPtr := func(v uint) *uint { return &v }
-	ing := coreFileIngestion(t, writeCaptiveCoreFile(t, ""))
-	ing.CoreHTTPPort = uintPtr(21626)
-	ing.CoreHTTPQueryPort = uintPtr(21628)
-	ing.CoreHTTPQueryThreadPoolSize = uintPtr(7)
-	ing.CoreHTTPQuerySnapshotLedgers = uintPtr(9)
+	ing := coreFileCaptiveCore(t, writeCaptiveCoreFile(t, ""))
+	ing.HTTPPort = uintPtr(21626)
+	ing.HTTPQueryPort = uintPtr(21628)
+	ing.HTTPQueryThreadPoolSize = uintPtr(7)
+	ing.HTTPQuerySnapshotLedgers = uintPtr(9)
 
 	core, err := newCaptiveCoreOpeners(ing, t.TempDir(), silentLogger())
 	require.NoError(t, err)
@@ -532,16 +532,16 @@ func TestNewCaptiveCoreOpeners_PortsOnLiveCoreOnly(t *testing.T) {
 
 	// Both openers describe the same core.
 	assert.Equal(t, network.TestNetworkPassphrase, core.networkPassphrase)
-	assert.Equal(t, ing.StellarCoreBinaryPath, core.binaryPath)
+	assert.Equal(t, ing.BinaryPath, core.binaryPath)
 	assert.Equal(t, live.config.NetworkPassphrase, backfill.config.NetworkPassphrase)
 	assert.Equal(t, live.config.StoragePath, backfill.config.StoragePath)
 }
 
 func TestNewCaptiveCoreOpeners_BackfillPortlessEvenWhenCoreFileDeclaresPorts(t *testing.T) {
 	extra := "HTTP_PORT = 11626\nHTTP_QUERY_PORT = 11628\nQUERY_THREAD_POOL_SIZE = 2\n"
-	ing := coreFileIngestion(t, writeCaptiveCoreFile(t, extra))
+	ing := coreFileCaptiveCore(t, writeCaptiveCoreFile(t, extra))
 	poolSize := uint(2)
-	ing.CoreHTTPQueryThreadPoolSize = &poolSize
+	ing.HTTPQueryThreadPoolSize = &poolSize
 
 	core, err := newCaptiveCoreOpeners(ing, t.TempDir(), silentLogger())
 	require.NoError(t, err)
@@ -597,7 +597,7 @@ func TestNewCaptiveCoreOpeners_OverridesCoreFileHTTPSettings(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			logger, logs := capturingLogger()
-			ing := coreFileIngestion(t, writeCaptiveCoreFile(t, tc.extra))
+			ing := coreFileCaptiveCore(t, writeCaptiveCoreFile(t, tc.extra))
 
 			core, err := newCaptiveCoreOpeners(ing, t.TempDir(), logger)
 			require.NoError(t, err)
@@ -612,7 +612,7 @@ func TestNewCaptiveCoreOpeners_OverridesCoreFileHTTPSettings(t *testing.T) {
 
 func TestNewCaptiveCoreOpeners_OverridesCoreFileThreadPoolSize(t *testing.T) {
 	logger, logs := capturingLogger()
-	ing := coreFileIngestion(t, writeCaptiveCoreFile(t, "QUERY_THREAD_POOL_SIZE = 999\n"))
+	ing := coreFileCaptiveCore(t, writeCaptiveCoreFile(t, "QUERY_THREAD_POOL_SIZE = 999\n"))
 
 	core, err := newCaptiveCoreOpeners(ing, t.TempDir(), logger)
 	require.NoError(t, err)
@@ -627,7 +627,7 @@ func TestNewCaptiveCoreOpeners_OverridesCoreFileThreadPoolSize(t *testing.T) {
 func TestNewCaptiveCoreOpeners_SilentWhenCoreFileAgrees(t *testing.T) {
 	logger, logs := capturingLogger()
 	extra := fmt.Sprintf("HTTP_PORT = %d\n", config.DefaultCoreHTTPPort)
-	ing := coreFileIngestion(t, writeCaptiveCoreFile(t, extra))
+	ing := coreFileCaptiveCore(t, writeCaptiveCoreFile(t, extra))
 
 	_, err := newCaptiveCoreOpeners(ing, t.TempDir(), logger)
 	require.NoError(t, err)
@@ -789,8 +789,8 @@ earliest_ledger = "genesis"
 [backfill]
 workers = 1
 
-[ingestion]
-captive_core_config = "/dev/null"
+[captive_core]
+config_path = "/dev/null"
 history_archive_urls = [%q]
 `, dataDir, archiveURL)
 	require.NoError(t, os.WriteFile(configPath, []byte(body), 0o644))

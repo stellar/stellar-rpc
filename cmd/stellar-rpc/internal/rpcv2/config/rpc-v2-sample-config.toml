@@ -156,7 +156,7 @@ soroban_retention_window = 50
 #queue_limit = 100
 #max_execution_duration = "5s"
 
-# These three depend on captive core, reached through the ports in [ingestion].
+# These three depend on captive core, reached through the ports in [captive_core].
 [service.methods.sendTransaction]
 #queue_limit = 500
 #max_execution_duration = "15s"
@@ -200,7 +200,7 @@ max_retries = 3
 # An example lake for backfill to download history from. type is "GCS", "S3"
 # or "Filesystem". Without this block (the default) or with type = "",
 # backfill replays history through captive core from
-# [ingestion].history_archive_urls, which is much slower. When the lake has a
+# [captive_core].history_archive_urls, which is much slower. When the lake has a
 # manifest (.config.json), startup checks that it is for the same network as
 # the captive-core file.
 [backfill.datastore]
@@ -232,36 +232,36 @@ max_retries = 3
 retry_wait = "5s"
 
 # -----------------------------------------------------------------------------
-# [ingestion]: live ingestion through captive stellar-core
+# [captive_core]: live ingestion through captive stellar-core
 # -----------------------------------------------------------------------------
-[ingestion]
+[captive_core]
 # Required. The captive-core config file. It must set NETWORK_PASSPHRASE and
 # a quorum set. The daemon takes the network passphrase from this file; v2 has
 # no network or network_passphrase key.
-captive_core_config = "/etc/stellar/captive-core.toml"
+config_path = "/etc/stellar/captive-core.toml"
 # Required. History archive URLs, also the backfill source when there is no
 # lake.
 history_archive_urls = ["https://history.stellar.org/prd/core-live/core_live_001"]
 # Default: stellar-core on PATH.
-#stellar_core_binary_path = "/usr/local/bin/stellar-core"
+#binary_path = "/usr/local/bin/stellar-core"
 # Captive core's working directory. Default: {default_data_dir}/captive-core.
-#captive_core_storage_path = ""
+#storage_path = ""
 # Captive core's two HTTP servers. sendTransaction submits through the admin
 # port, and getLedgerEntries and simulateTransaction read ledger entries
 # through the query port. The ports must be free and different. These keys
 # override HTTP_PORT, HTTP_QUERY_PORT, QUERY_THREAD_POOL_SIZE and
 # QUERY_SNAPSHOT_LEDGERS in the captive-core file, with a warning.
-core_http_port = 11626
-core_http_query_port = 11628
-# Where sendTransaction submits. Default: http://localhost:{core_http_port}.
+http_port = 11626
+http_query_port = 11628
+# Where sendTransaction submits. Default: http://localhost:{http_port}.
 # Set it only when core's admin server is on another host.
-#core_url = "http://localhost:11626"
+#url = "http://localhost:11626"
 # Timeout for each request to either server.
-core_request_timeout = "2s"
+timeout = "2s"
 # Query server threads (default: the number of CPUs the process may use), and
 # how many recent ledgers it keeps snapshots of.
-#core_http_query_thread_pool_size = 8
-core_http_query_snapshot_ledgers = 4
+#http_query_thread_pool_size = 8
+http_query_snapshot_ledgers = 4
 
 # -----------------------------------------------------------------------------
 # [logging]

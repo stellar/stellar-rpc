@@ -132,20 +132,20 @@ Every TOML leaf is also settable from the command line:
 | `max_retries` | uint32 | `3` | Retries of ONE object download after a transient error; `0` = fail on the first error. Distinct from `[backfill].max_retries`, which re-runs a whole chunk task. |
 | `retry_wait` | duration | `"5s"` | Pause between retries of one object download; >= 1ms. |
 
-**[ingestion]** — the live-network (captive core) settings:
+**[captive_core]** — the live-network (captive core) settings:
 
 | Key | Type | Default | Description |
 |---|---|---|---|
-| `captive_core_config` | string | **required** | Path to the CaptiveStellarCore config file. Must define `NETWORK_PASSPHRASE`. |
+| `config_path` | string | **required** | Path to the CaptiveStellarCore config file. Must define `NETWORK_PASSPHRASE`. |
 | `history_archive_urls` | []string | **required** | History-archive URLs for the SDK's archive client. Not derivable from the captive-core file, whose `[HISTORY.*]` entries are shell commands. |
-| `stellar_core_binary_path` | string | `stellar-core` on `PATH` | Path to the stellar-core binary. |
-| `captive_core_storage_path` | string | `{default_data_dir}/captive-core` | Captive core's working directory. |
-| `core_http_port` | uint | `11626` | Core's admin HTTP port, where sendTransaction submits. Base for `core_url`. |
-| `core_url` | string | `http://localhost:{core_http_port}` | Where transactions are submitted; set it only if core's admin server is not on localhost. |
-| `core_request_timeout` | duration | `"2s"` | Timeout for requests to either core server. |
-| `core_http_query_port` | uint | `11628` | Core's query port, serving ledger-entry reads for getLedgerEntries and preflight. |
-| `core_http_query_thread_pool_size` | uint | `GOMAXPROCS` | Threads core's query server uses. |
-| `core_http_query_snapshot_ledgers` | uint | `4` | Recent ledgers core's query server keeps snapshots of. |
+| `binary_path` | string | `stellar-core` on `PATH` | Path to the stellar-core binary. |
+| `storage_path` | string | `{default_data_dir}/captive-core` | Captive core's working directory. |
+| `http_port` | uint | `11626` | Core's admin HTTP port, where sendTransaction submits. Base for `url`. |
+| `url` | string | `http://localhost:{http_port}` | Where transactions are submitted; set it only if core's admin server is not on localhost. |
+| `timeout` | duration | `"2s"` | Timeout for requests to either core server. |
+| `http_query_port` | uint | `11628` | Core's query port, serving ledger-entry reads for getLedgerEntries and preflight. |
+| `http_query_thread_pool_size` | uint | `GOMAXPROCS` | Threads core's query server uses. |
+| `http_query_snapshot_ledgers` | uint | `4` | Recent ledgers core's query server keeps snapshots of. |
 
 - The `core_*` keys are written into the **live** ingestion core's config only. A no-lake backfill runs one bounded-replay core per chunk in parallel, so fixed ports there would collide; nothing queries a backfill core.
 

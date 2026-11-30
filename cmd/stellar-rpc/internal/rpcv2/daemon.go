@@ -92,7 +92,7 @@ type daemonOptions struct {
 
 	// Core starts captive core at the resume ledger and yields the live getter the
 	// ingestion loop polls. nil ⇒ runDaemonWith builds a captiveCoreOpener from
-	// [ingestion] (a complete production opener). Tests inject a fake getter.
+	// [captive_core] (a complete production opener). Tests inject a fake getter.
 	Core CoreOpener
 
 	// ServeReads overrides the read server (contract on StartConfig.ServeReads).
@@ -180,7 +180,7 @@ func runDaemonWith(ctx context.Context, configPath string, opts daemonOptions) e
 
 	// --- Resolve the captive-core opener up front: every daemon runs the live
 	// ingestion loop, and the no-lake backfill source is built from its stream. A
-	// bad [ingestion] config therefore surfaces before validateConfig's errors —
+	// bad [captive_core] config therefore surfaces before validateConfig's errors —
 	// cosmetic, both are fatal startup errors. ---
 	core, err := resolveCore(opts, cfg, logger)
 	if err != nil {
@@ -190,8 +190,8 @@ func runDaemonWith(ctx context.Context, configPath string, opts daemonOptions) e
 	// --- The history-archive pool: the no-lake backfill source's frontier. nil
 	// when a bulk lake is configured (unused there) or no URLs are set. ---
 	var pool rootHASGetter
-	if cfg.Backfill.DataStore.Type == "" && len(cfg.Ingestion.HistoryArchiveURLs) > 0 {
-		pool, err = newArchivePool(ctx, cfg.Ingestion.HistoryArchiveURLs, logger)
+	if cfg.Backfill.DataStore.Type == "" && len(cfg.CaptiveCore.HistoryArchiveURLs) > 0 {
+		pool, err = newArchivePool(ctx, cfg.CaptiveCore.HistoryArchiveURLs, logger)
 		if err != nil {
 			return err
 		}
@@ -218,7 +218,7 @@ func runDaemonWith(ctx context.Context, configPath string, opts daemonOptions) e
 		// In production newCaptiveCoreOpeners already rejects missing archive URLs;
 		// this config-shaped message covers an injected Core bypassing that gate.
 		return errors.New("no bulk ledger source configured: set [backfill.datastore] " +
-			"or [ingestion].history_archive_urls")
+			"or [captive_core].history_archive_urls")
 	}
 
 	// --- validateConfig: pin/confirm the layout, resolve the earliest floor. ---
@@ -255,9 +255,9 @@ func runDaemonWith(ctx context.Context, configPath string, opts daemonOptions) e
 	// the pool registers collectors on the registry above, and registering
 	// the same collector twice panics. The method table consumes both. ---
 	coreDaemon, err := corestate.New(ctx, corestate.Config{
-		CoreURL:               cfg.Ingestion.CoreURL,
-		QueryPort:             deref(cfg.Ingestion.CoreHTTPQueryPort),
-		RequestTimeout:        deref(cfg.Ingestion.CoreRequestTimeout),
+		CoreURL:               cfg.CaptiveCore.URL,
+		QueryPort:             deref(cfg.CaptiveCore.HTTPQueryPort),
+		RequestTimeout:        deref(cfg.CaptiveCore.Timeout),
 		StellarCoreBinaryPath: core.binaryPath,
 		Registry:              registry,
 		Namespace:             host.PrometheusNamespace,
@@ -269,8 +269,8 @@ func runDaemonWith(ctx context.Context, configPath string, opts daemonOptions) e
 	preflightPool := newPreflightPool(cfg, coreDaemon, core.networkPassphrase, logger)
 	defer preflightPool.Close()
 	logger.WithFields(supportlog.F{
-		"core_url":             cfg.Ingestion.CoreURL,
-		keyCoreHTTPQueryPort:   deref(cfg.Ingestion.CoreHTTPQueryPort),
+		"core_url":             cfg.CaptiveCore.URL,
+		keyCoreHTTPQueryPort:   deref(cfg.CaptiveCore.HTTPQueryPort),
 		"preflight_workers":    deref(cfg.Preflight.WorkerCount),
 		"stellar_core_version": coreDaemon.CoreVersion(),
 	}).Info("wired the captive-core-backed endpoints")
@@ -378,12 +378,12 @@ type resolvedCore struct {
 }
 
 // resolveCore returns the injected opener (tests use it for both roles) or the
-// production pair built from [ingestion].
+// production pair built from [captive_core].
 func resolveCore(opts daemonOptions, cfg config.Config, logger *supportlog.Entry) (resolvedCore, error) {
 	if opts.Core != nil {
 		return resolvedCore{live: opts.Core, backfill: opts.Core}, nil
 	}
-	return newCaptiveCoreOpeners(cfg.Ingestion, cfg.Storage.DefaultDataDir, logger)
+	return newCaptiveCoreOpeners(cfg.CaptiveCore, cfg.Storage.DefaultDataDir, logger)
 }
 
 // startConfig assembles the StartConfig run consumes. run() builds the
@@ -430,7 +430,7 @@ func newPreflightPool(
 		NetworkPassphrase:  networkPassphrase,
 		Logger:             logger,
 		CoreURL:            coreDaemon.QueryURL(),
-		CoreRequestTimeout: deref(cfg.Ingestion.CoreRequestTimeout),
+		CoreRequestTimeout: deref(cfg.CaptiveCore.Timeout),
 		MemoryLimit:        uint64(deref(p.SimulationMemoryLimit)),
 	})
 }
@@ -543,53 +543,53 @@ type captiveCoreOpener struct {
 }
 
 // newCaptiveCoreOpeners resolves the captive-core config. The
-// captive_core_config file is the source of truth for core-side settings:
+// [captive_core].config_path file is the source of truth for core-side settings:
 // NETWORK_PASSPHRASE is read back from it, and the binary defaults to the one on
-// PATH. Only the history-archive URLs come from [ingestion], since the file's
+// PATH. Only the history-archive URLs come from [captive_core], since the file's
 // [HISTORY.*] entries are shell commands, not URLs. The toml params mirror the
 // v1 daemon (strict, unified events, soroban diagnostic/meta enforcement) so the
 // ingested meta suits the events + txhash stores. Core's four HTTP-server
-// settings are the exception: [ingestion] owns those, see applyHTTPServers.
+// settings are the exception: [captive_core] owns those, see applyHTTPServers.
 //
 // It returns two openers over one read of the file, differing only in whether
 // core's HTTP servers are enabled — see resolvedCore.
 func newCaptiveCoreOpeners(
-	ing config.IngestionConfig, dataDir string, logger *supportlog.Entry,
+	ing config.CaptiveCoreConfig, dataDir string, logger *supportlog.Entry,
 ) (resolvedCore, error) {
-	if ing.CaptiveCoreConfig == "" {
-		return resolvedCore{}, errors.New("[ingestion].captive_core_config is required for live ingestion")
+	if ing.ConfigPath == "" {
+		return resolvedCore{}, errors.New("[captive_core].config_path is required for live ingestion")
 	}
 	if len(ing.HistoryArchiveURLs) == 0 {
-		return resolvedCore{}, errors.New("[ingestion].history_archive_urls is required for live ingestion")
+		return resolvedCore{}, errors.New("[captive_core].history_archive_urls is required for live ingestion")
 	}
 
 	// Read the file ONCE: both openers are built from these bytes, so they cannot
 	// describe two different networks if the file changes underneath us.
-	data, err := os.ReadFile(ing.CaptiveCoreConfig)
+	data, err := os.ReadFile(ing.ConfigPath)
 	if err != nil {
-		return resolvedCore{}, fmt.Errorf("read captive_core_config %q: %w", ing.CaptiveCoreConfig, err)
+		return resolvedCore{}, fmt.Errorf("read [captive_core].config_path %q: %w", ing.ConfigPath, err)
 	}
 	var peek coreFilePeek
 	if perr := toml.Unmarshal(data, &peek); perr != nil {
-		return resolvedCore{}, fmt.Errorf("parse captive_core_config %q: %w", ing.CaptiveCoreConfig, perr)
+		return resolvedCore{}, fmt.Errorf("parse [captive_core].config_path %q: %w", ing.ConfigPath, perr)
 	}
 	if peek.NetworkPassphrase == "" {
-		return resolvedCore{}, fmt.Errorf("captive_core_config %q must define NETWORK_PASSPHRASE", ing.CaptiveCoreConfig)
+		return resolvedCore{}, fmt.Errorf("[captive_core].config_path %q must define NETWORK_PASSPHRASE", ing.ConfigPath)
 	}
 	peek.warnHTTPSettingsOverridden(ing, logger)
 
 	// stellar-core binary: explicit path, else the one on PATH (RPC daemon default).
-	binaryPath := ing.StellarCoreBinaryPath
+	binaryPath := ing.BinaryPath
 	if binaryPath == "" {
 		found, lerr := exec.LookPath("stellar-core")
 		if lerr != nil {
 			return resolvedCore{}, fmt.Errorf(
-				"[ingestion].stellar_core_binary_path unset and stellar-core not found on PATH: %w", lerr)
+				"[captive_core].binary_path unset and stellar-core not found on PATH: %w", lerr)
 		}
 		binaryPath = found
 	}
 
-	storagePath := ing.CaptiveCoreStoragePath
+	storagePath := ing.StoragePath
 	if storagePath == "" {
 		storagePath = filepath.Join(dataDir, "captive-core")
 	}
@@ -643,7 +643,7 @@ func disableHTTPServers(coreToml *ledgerbackend.CaptiveCoreToml) {
 
 // coreFilePeek is the captive-core file keys the daemon reads itself before
 // handing the file to the SDK: the network, and the four HTTP-server settings
-// [ingestion] overrides. go-toml ignores every other key.
+// [captive_core] overrides. go-toml ignores every other key.
 type coreFilePeek struct {
 	NetworkPassphrase    string `toml:"NETWORK_PASSPHRASE"`
 	HTTPPort             *uint  `toml:"HTTP_PORT"`
@@ -656,35 +656,35 @@ type coreFilePeek struct {
 // file sets to something other than what core will run with. Overriding silently
 // would be the trap: an operator carrying a v1 file with HTTP_PORT = 11625 may
 // have firewall rules or a monitoring scrape pointed at 11625.
-func (p coreFilePeek) warnHTTPSettingsOverridden(ing config.IngestionConfig, logger *supportlog.Entry) {
+func (p coreFilePeek) warnHTTPSettingsOverridden(ing config.CaptiveCoreConfig, logger *supportlog.Entry) {
 	settings := []struct {
 		fileKey   string
 		configKey string
 		inFile    *uint
 		used      uint
 	}{
-		{"HTTP_PORT", keyCoreHTTPPort, p.HTTPPort, *ing.CoreHTTPPort},
-		{"HTTP_QUERY_PORT", keyCoreHTTPQueryPort, p.HTTPQueryPort, *ing.CoreHTTPQueryPort},
+		{"HTTP_PORT", keyCoreHTTPPort, p.HTTPPort, *ing.HTTPPort},
+		{"HTTP_QUERY_PORT", keyCoreHTTPQueryPort, p.HTTPQueryPort, *ing.HTTPQueryPort},
 		{
 			"QUERY_THREAD_POOL_SIZE", keyCoreQueryThreadPoolSize,
-			p.QueryThreadPoolSize, *ing.CoreHTTPQueryThreadPoolSize,
+			p.QueryThreadPoolSize, *ing.HTTPQueryThreadPoolSize,
 		},
 		{
 			"QUERY_SNAPSHOT_LEDGERS", keyCoreQuerySnapshotLedgers,
-			p.QuerySnapshotLedgers, *ing.CoreHTTPQuerySnapshotLedgers,
+			p.QuerySnapshotLedgers, *ing.HTTPQuerySnapshotLedgers,
 		},
 	}
 	for _, s := range settings {
 		if s.inFile == nil || *s.inFile == s.used {
 			continue
 		}
-		logger.Warnf("captive_core_config sets %s = %d, but [ingestion].%s owns core's HTTP "+
+		logger.Warnf("the captive-core config file sets %s = %d, but [captive_core].%s owns core's HTTP "+
 			"settings — running core with %d. Remove %s from the captive-core file to silence this.",
 			s.fileKey, *s.inFile, s.configKey, s.used, s.fileKey)
 	}
 }
 
-// applyHTTPServers points the live core's two HTTP servers at the [ingestion]
+// applyHTTPServers points the live core's two HTTP servers at the [captive_core]
 // settings, overriding whatever the captive-core file said.
 //
 // The values are written onto the generated toml instead of passed in
@@ -693,12 +693,12 @@ func (p coreFilePeek) warnHTTPSettingsOverridden(ing config.IngestionConfig, log
 // and its three query-server mismatch branches format that error with
 // params.PeerPort, which this daemon never sets, so they panic on a nil pointer.
 // Passing no HTTP params leaves those branches unreachable.
-func applyHTTPServers(coreToml *ledgerbackend.CaptiveCoreToml, ing config.IngestionConfig) {
-	queryPort := *ing.CoreHTTPQueryPort
-	threadPoolSize := *ing.CoreHTTPQueryThreadPoolSize
-	snapshotLedgers := *ing.CoreHTTPQuerySnapshotLedgers
+func applyHTTPServers(coreToml *ledgerbackend.CaptiveCoreToml, ing config.CaptiveCoreConfig) {
+	queryPort := *ing.HTTPQueryPort
+	threadPoolSize := *ing.HTTPQueryThreadPoolSize
+	snapshotLedgers := *ing.HTTPQuerySnapshotLedgers
 
-	coreToml.HTTPPort = *ing.CoreHTTPPort
+	coreToml.HTTPPort = *ing.HTTPPort
 	coreToml.HTTPQueryPort = &queryPort
 	coreToml.QueryThreadPoolSize = &threadPoolSize
 	coreToml.QuerySnapshotLedgers = &snapshotLedgers
@@ -711,12 +711,12 @@ func applyHTTPServers(coreToml *ledgerbackend.CaptiveCoreToml, ing config.Ingest
 // the file again and could see a different NETWORK_PASSPHRASE than the caller
 // peeked, surfacing as the SDK's confusing mismatch error.
 func newCaptiveCoreOpener(
-	ing config.IngestionConfig, data []byte, params ledgerbackend.CaptiveCoreTomlParams,
+	ing config.CaptiveCoreConfig, data []byte, params ledgerbackend.CaptiveCoreTomlParams,
 	binaryPath, storagePath, networkPassphrase string, logger *supportlog.Entry,
 ) (*captiveCoreOpener, error) {
 	coreToml, err := ledgerbackend.NewCaptiveCoreTomlFromData(data, params)
 	if err != nil {
-		return nil, fmt.Errorf("invalid captive-core toml %q: %w", ing.CaptiveCoreConfig, err)
+		return nil, fmt.Errorf("invalid captive-core toml %q: %w", ing.ConfigPath, err)
 	}
 	return &captiveCoreOpener{
 		config: ledgerbackend.CaptiveCoreConfig{
@@ -739,7 +739,7 @@ func (c *captiveCoreOpener) OpenCore(ctx context.Context) (ledgerbackend.LedgerS
 	return ledgerbackend.NewCaptiveCoreStream(cfg, c.config.Log), nil
 }
 
-// newArchivePool connects [ingestion].history_archive_urls — the same archives
+// newArchivePool connects [captive_core].history_archive_urls — the same archives
 // captive core reads; no new config. urls must be non-empty (the caller skips the
 // pool entirely when none are configured).
 func newArchivePool(ctx context.Context, urls []string, logger *supportlog.Entry) (rootHASGetter, error) {

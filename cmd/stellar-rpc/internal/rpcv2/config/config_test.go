@@ -68,8 +68,8 @@ destination_bucket_path = "my-bucket/ledgers"
 buffer_size = 2000
 num_workers = 40
 
-[ingestion]
-captive_core_config = "/etc/captive-core.toml"
+[captive_core]
+config_path = "/etc/captive-core.toml"
 
 [logging]
 level = "debug"
@@ -87,8 +87,8 @@ type = "GCS"
 [backfill.datastore.params]
 destination_bucket_path = "bucket/path"
 
-[ingestion]
-captive_core_config = "/etc/cc.toml"
+[captive_core]
+config_path = "/etc/cc.toml"
 `
 
 func TestParseConfig_FullDocument(t *testing.T) {
@@ -119,7 +119,7 @@ func TestParseConfig_FullDocument(t *testing.T) {
 	assert.Equal(t, "my-bucket/ledgers", cfg.Backfill.DataStore.Params["destination_bucket_path"])
 	assert.Equal(t, uint32(2000), *cfg.Backfill.BSB.BufferSize)
 	assert.Equal(t, uint32(40), *cfg.Backfill.BSB.NumWorkers)
-	assert.Equal(t, "/etc/captive-core.toml", cfg.Ingestion.CaptiveCoreConfig)
+	assert.Equal(t, "/etc/captive-core.toml", cfg.CaptiveCore.ConfigPath)
 	assert.Equal(t, "debug", cfg.Logging.Level)
 	assert.Equal(t, "json", cfg.Logging.Format)
 }
@@ -131,7 +131,7 @@ func TestParseConfig_MinimalAppliesDefaults(t *testing.T) {
 	// Required keys preserved.
 	assert.Equal(t, "/data", cfg.Storage.DefaultDataDir)
 	assert.Equal(t, "bucket/path", cfg.Backfill.DataStore.Params["destination_bucket_path"])
-	assert.Equal(t, "/etc/cc.toml", cfg.Ingestion.CaptiveCoreConfig)
+	assert.Equal(t, "/etc/cc.toml", cfg.CaptiveCore.ConfigPath)
 
 	// Documented defaults filled.
 	assert.Equal(t, runtime.GOMAXPROCS(0), *cfg.Backfill.Workers)
@@ -275,7 +275,7 @@ max_request_batch_size = 1
 
 	assert.Equal(t, uint(3), *cfg.Preflight.WorkerCount)
 	assert.Equal(t, uint(3), *cfg.Preflight.WorkerQueueSize)
-	assert.Equal(t, uint(3), *cfg.Ingestion.CoreHTTPQueryThreadPoolSize)
+	assert.Equal(t, uint(3), *cfg.CaptiveCore.HTTPQueryThreadPoolSize)
 }
 
 func TestParseConfig_PreflightExplicitValues(t *testing.T) {
@@ -297,32 +297,32 @@ func TestParseConfig_CoreHTTPDefaults(t *testing.T) {
 	cfg, err := ParseConfig([]byte(minimalValidConfig))
 	require.NoError(t, err)
 
-	ing := cfg.Ingestion
-	assert.Equal(t, DefaultCoreHTTPPort, *ing.CoreHTTPPort)
-	assert.Equal(t, "http://localhost:11626", ing.CoreURL)
-	assert.Equal(t, DefaultCoreRequestTimeout, *ing.CoreRequestTimeout)
-	assert.Equal(t, DefaultCoreHTTPQueryPort, *ing.CoreHTTPQueryPort)
-	assert.Equal(t, UsableCPUs(), *ing.CoreHTTPQueryThreadPoolSize)
-	assert.Equal(t, DefaultCoreHTTPQuerySnapshotLedgers, *ing.CoreHTTPQuerySnapshotLedgers)
+	ing := cfg.CaptiveCore
+	assert.Equal(t, DefaultCoreHTTPPort, *ing.HTTPPort)
+	assert.Equal(t, "http://localhost:11626", ing.URL)
+	assert.Equal(t, DefaultCoreRequestTimeout, *ing.Timeout)
+	assert.Equal(t, DefaultCoreHTTPQueryPort, *ing.HTTPQueryPort)
+	assert.Equal(t, UsableCPUs(), *ing.HTTPQueryThreadPoolSize)
+	assert.Equal(t, DefaultCoreHTTPQuerySnapshotLedgers, *ing.HTTPQuerySnapshotLedgers)
 }
 
 func TestParseConfig_CoreURLFollowsCoreHTTPPort(t *testing.T) {
-	cfg, err := ParseConfig([]byte(minimalValidConfig + "\ncore_http_port = 21626\n"))
+	cfg, err := ParseConfig([]byte(minimalValidConfig + "\nhttp_port = 21626\n"))
 	require.NoError(t, err)
 
-	assert.Equal(t, "http://localhost:21626", cfg.Ingestion.CoreURL,
+	assert.Equal(t, "http://localhost:21626", cfg.CaptiveCore.URL,
 		"moving the admin port alone must move the submission URL with it")
 }
 
 func TestParseConfig_ExplicitCoreURLWins(t *testing.T) {
 	cfg, err := ParseConfig([]byte(minimalValidConfig + `
-core_http_port = 21626
-core_url = "http://core.internal:8080"
+http_port = 21626
+url = "http://core.internal:8080"
 `))
 	require.NoError(t, err)
 
-	assert.Equal(t, "http://core.internal:8080", cfg.Ingestion.CoreURL)
-	assert.Equal(t, uint(21626), *cfg.Ingestion.CoreHTTPPort)
+	assert.Equal(t, "http://core.internal:8080", cfg.CaptiveCore.URL)
+	assert.Equal(t, uint(21626), *cfg.CaptiveCore.HTTPPort)
 }
 
 func TestParseConfig_MethodsCascade(t *testing.T) {
@@ -385,8 +385,8 @@ workers = 0
 max_retries = 0
 [service.methods.getLedgers]
 queue_limit = 0
-[ingestion]
-captive_core_config = "/cc"
+[captive_core]
+config_path = "/cc"
 `
 	cfg, err := ParseConfig([]byte(cfgText))
 	require.NoError(t, err)
@@ -419,8 +419,8 @@ func TestParseConfig_RejectsUnknownKeys(t *testing.T) {
 default_data_dir = "/d"
 [layout]
 chunks_per_txhash_index = 1000
-[ingestion]
-captive_core_config = "/cc"
+[captive_core]
+config_path = "/cc"
 `,
 		},
 		{
@@ -430,8 +430,8 @@ captive_core_config = "/cc"
 default_data_dir = "/d"
 [retention]
 earliest_ledgr = "now"
-[ingestion]
-captive_core_config = "/cc"
+[captive_core]
+config_path = "/cc"
 `,
 		},
 		{
@@ -440,8 +440,8 @@ captive_core_config = "/cc"
 default_data_dirr = "/d"
 [storage]
 default_data_dir = "/d"
-[ingestion]
-captive_core_config = "/cc"
+[captive_core]
+config_path = "/cc"
 `,
 		},
 		{
@@ -451,8 +451,8 @@ captive_core_config = "/cc"
 default_data_dir = "/d"
 [bogus_section]
 foo = "bar"
-[ingestion]
-captive_core_config = "/cc"
+[captive_core]
+config_path = "/cc"
 `,
 		},
 		{
@@ -463,8 +463,8 @@ default_data_dir = "/d"
 [backfill.bsb]
 bucket_path = "b/p"
 bufer_size = 10
-[ingestion]
-captive_core_config = "/cc"
+[captive_core]
+config_path = "/cc"
 `,
 		},
 		{
@@ -474,8 +474,8 @@ captive_core_config = "/cc"
 			text: `
 [service]
 default_data_dir = "/d"
-[ingestion]
-captive_core_config = "/cc"
+[captive_core]
+config_path = "/cc"
 `,
 		},
 		{
@@ -485,8 +485,8 @@ captive_core_config = "/cc"
 default_data_dir = "/d"
 [service.methods.getLegders]
 queue_limit = 5
-[ingestion]
-captive_core_config = "/cc"
+[captive_core]
+config_path = "/cc"
 `,
 		},
 	}

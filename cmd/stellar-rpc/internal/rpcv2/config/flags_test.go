@@ -41,8 +41,8 @@ func TestBindFlags_LockstepWithTOMLSchema(t *testing.T) {
 		"backfill.datastore.params",
 		"backfill.datastore.schema.ledgers_per_file",
 		"backfill.bsb.retry_wait",
-		"ingestion.captive_core_config",
-		"ingestion.history_archive_urls",
+		"captive_core.config_path",
+		"captive_core.history_archive_urls",
 		"logging.level",
 		"service.endpoint",
 		"service.request_backlog_global_queue_limit",
@@ -57,10 +57,10 @@ func TestBindFlags_LockstepWithTOMLSchema(t *testing.T) {
 		"service.methods.getLedgerEntries.queue_limit",
 		"preflight.worker_count",
 		"preflight.enable_debug",
-		"ingestion.core_http_port",
-		"ingestion.core_url",
-		"ingestion.core_request_timeout",
-		"ingestion.core_http_query_port",
+		"captive_core.http_port",
+		"captive_core.url",
+		"captive_core.timeout",
+		"captive_core.http_query_port",
 	} {
 		assert.NotNil(t, fs.Lookup(name), "expected flag --%s", name)
 	}
@@ -106,7 +106,7 @@ func TestApplyFlags_OverridesFileValues(t *testing.T) {
 		"--service.endpoint=0.0.0.0:7777",
 		"--service.fee_stats.classic_retention_window=33",
 		"--backfill.workers=3",
-		"--ingestion.history_archive_urls=https://a.example,https://b.example",
+		"--captive_core.history_archive_urls=https://a.example,https://b.example",
 		"--backfill.bsb.retry_wait=7s",
 		"--backfill.bsb.buffer_bytes=1024",
 	}))
@@ -120,7 +120,7 @@ func TestApplyFlags_OverridesFileValues(t *testing.T) {
 	assert.Equal(t, "0.0.0.0:7777", cfg.Service.Endpoint)
 	assert.Equal(t, uint32(33), *cfg.Service.FeeStats.ClassicRetentionWindow)
 	assert.Equal(t, 3, *cfg.Backfill.Workers)
-	assert.Equal(t, []string{"https://a.example", "https://b.example"}, cfg.Ingestion.HistoryArchiveURLs)
+	assert.Equal(t, []string{"https://a.example", "https://b.example"}, cfg.CaptiveCore.HistoryArchiveURLs)
 	assert.Equal(t, 7*time.Second, *cfg.Backfill.BSB.RetryWait)
 	assert.EqualValues(t, 1024, *cfg.Backfill.BSB.BufferBytes,
 		"an explicit budget must survive WithDefaults, not be replaced by the default")
@@ -157,15 +157,15 @@ func TestApplyFlags_BoolLeftAloneKeepsTheDefault(t *testing.T) {
 
 func TestApplyFlags_CoreHTTPPortMovesTheDerivedURL(t *testing.T) {
 	fs := newBoundFlagSet(t)
-	require.NoError(t, fs.Parse([]string{"--ingestion.core_http_port=31626"}))
+	require.NoError(t, fs.Parse([]string{"--captive_core.http_port=31626"}))
 
 	cfg, err := DecodeConfig([]byte(minimalValidConfig))
 	require.NoError(t, err)
 	require.NoError(t, ApplyFlags(&cfg, fs))
 	cfg = cfg.WithDefaults()
 
-	assert.Equal(t, uint(31626), *cfg.Ingestion.CoreHTTPPort)
-	assert.Equal(t, "http://localhost:31626", cfg.Ingestion.CoreURL,
+	assert.Equal(t, uint(31626), *cfg.CaptiveCore.HTTPPort)
+	assert.Equal(t, "http://localhost:31626", cfg.CaptiveCore.URL,
 		"the URL is derived after flags are overlaid, so a port flag moves it")
 }
 
@@ -202,8 +202,8 @@ func TestApplyFlags_MapFlagAllocatesAbsentMap(t *testing.T) {
 [storage]
 default_data_dir = "/d"
 
-[ingestion]
-captive_core_config = "/cc"
+[captive_core]
+config_path = "/cc"
 `))
 	require.NoError(t, err)
 	require.Nil(t, cfg.Backfill.DataStore.Params)
@@ -214,20 +214,20 @@ captive_core_config = "/cc"
 
 func TestApplyFlags_SliceFlagReplacesWholesale(t *testing.T) {
 	fs := newBoundFlagSet(t)
-	require.NoError(t, fs.Parse([]string{"--ingestion.history_archive_urls=https://c.example"}))
+	require.NoError(t, fs.Parse([]string{"--captive_core.history_archive_urls=https://c.example"}))
 
 	cfg, err := DecodeConfig([]byte(`
 [storage]
 default_data_dir = "/d"
 
-[ingestion]
-captive_core_config = "/cc"
+[captive_core]
+config_path = "/cc"
 history_archive_urls = ["https://a.example", "https://b.example"]
 `))
 	require.NoError(t, err)
 	require.NoError(t, ApplyFlags(&cfg, fs))
 
-	assert.Equal(t, []string{"https://c.example"}, cfg.Ingestion.HistoryArchiveURLs,
+	assert.Equal(t, []string{"https://c.example"}, cfg.CaptiveCore.HistoryArchiveURLs,
 		"a slice flag replaces the file's list; it does not append")
 }
 
@@ -239,8 +239,8 @@ default_data_dir = "/d"
 queue_limit = 10
 [service.methods.getLedgers]
 queue_limit = 5
-[ingestion]
-captive_core_config = "/cc"
+[captive_core]
+config_path = "/cc"
 `
 
 	load := func(t *testing.T, text string, args ...string) Config {
@@ -268,8 +268,8 @@ captive_core_config = "/cc"
 default_data_dir = "/d"
 [service.methods.getLedgers]
 queue_limit = 5
-[ingestion]
-captive_core_config = "/cc"
+[captive_core]
+config_path = "/cc"
 `, "--service.methods.getLedgers.queue_limit=50")
 		m := cfg.Service.Methods
 
@@ -284,8 +284,8 @@ captive_core_config = "/cc"
 default_data_dir = "/d"
 [service.methods.queryEvents]
 term_budget = 20
-[ingestion]
-captive_core_config = "/cc"
+[captive_core]
+config_path = "/cc"
 `, "--service.methods.queryEvents.term_budget=30")
 		assert.Equal(t, uint(30), *cfg.Service.Methods.QueryEvents.TermBudget, "CLI beats file")
 	})
@@ -296,8 +296,8 @@ captive_core_config = "/cc"
 default_data_dir = "/d"
 [service.methods]
 max_execution_duration = "8s"
-[ingestion]
-captive_core_config = "/cc"
+[captive_core]
+config_path = "/cc"
 `, "--service.methods.getEvents.max_execution_duration=20s")
 		m := cfg.Service.Methods
 

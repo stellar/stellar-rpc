@@ -26,10 +26,10 @@ const wantNanosecondHint = "nanoseconds"
 // post-WithDefaults config — every [service] pointer non-nil).
 func validCfg(workers, maxRetries int, earliest string) config.Config {
 	return config.Config{
-		Storage:   config.StorageConfig{DefaultDataDir: "/data"},
-		Retention: config.RetentionConfig{EarliestLedger: earliest},
-		Backfill:  config.BackfillConfig{Workers: &workers, MaxRetries: &maxRetries},
-		Ingestion: config.IngestionConfig{CaptiveCoreConfig: "/cc"},
+		Storage:     config.StorageConfig{DefaultDataDir: "/data"},
+		Retention:   config.RetentionConfig{EarliestLedger: earliest},
+		Backfill:    config.BackfillConfig{Workers: &workers, MaxRetries: &maxRetries},
+		CaptiveCore: config.CaptiveCoreConfig{ConfigPath: "/cc"},
 	}.WithDefaults()
 }
 
@@ -362,38 +362,38 @@ func TestValidateConfig_RejectsMalformedCoreHTTP(t *testing.T) {
 	}{
 		{
 			// v1 read 0 as "don't run core's HTTP server".
-			"zero core_http_port",
-			func(c *config.Config) { c.Ingestion.CoreHTTPPort = uintPtr(0) },
-			"[ingestion]." + keyCoreHTTPPort,
+			"zero http_port",
+			func(c *config.Config) { c.CaptiveCore.HTTPPort = uintPtr(0) },
+			"[captive_core]." + keyCoreHTTPPort,
 		},
 		{
 			// The captive-core toml carries these as uint16.
-			"core_http_query_port above 65535",
-			func(c *config.Config) { c.Ingestion.CoreHTTPQueryPort = uintPtr(70000) },
-			"[ingestion]." + keyCoreHTTPQueryPort,
+			"http_query_port above 65535",
+			func(c *config.Config) { c.CaptiveCore.HTTPQueryPort = uintPtr(70000) },
+			"[captive_core]." + keyCoreHTTPQueryPort,
 		},
 		{
 			"thread pool above 65535",
-			func(c *config.Config) { c.Ingestion.CoreHTTPQueryThreadPoolSize = uintPtr(65536) },
+			func(c *config.Config) { c.CaptiveCore.HTTPQueryThreadPoolSize = uintPtr(65536) },
 			keyCoreQueryThreadPoolSize,
 		},
 		{
 			"zero snapshot ledgers",
-			func(c *config.Config) { c.Ingestion.CoreHTTPQuerySnapshotLedgers = uintPtr(0) },
+			func(c *config.Config) { c.CaptiveCore.HTTPQuerySnapshotLedgers = uintPtr(0) },
 			keyCoreQuerySnapshotLedgers,
 		},
 		{
 			"both servers on one port",
 			func(c *config.Config) {
-				c.Ingestion.CoreHTTPPort = uintPtr(11626)
-				c.Ingestion.CoreHTTPQueryPort = uintPtr(11626)
+				c.CaptiveCore.HTTPPort = uintPtr(11626)
+				c.CaptiveCore.HTTPQueryPort = uintPtr(11626)
 			},
 			"cannot bind one port twice",
 		},
 		{
-			// The nanosecond trap once more: core_request_timeout = 2 is 2ns.
-			"sub-millisecond core_request_timeout",
-			func(c *config.Config) { c.Ingestion.CoreRequestTimeout = durPtr(2) },
+			// The nanosecond trap once more: [captive_core].timeout = 2 is 2ns.
+			"sub-millisecond [captive_core].timeout",
+			func(c *config.Config) { c.CaptiveCore.Timeout = durPtr(2) },
 			wantNanosecondHint,
 		},
 	}
@@ -409,7 +409,7 @@ func TestValidateConfig_RejectsMalformedCoreHTTP(t *testing.T) {
 	}
 }
 
-// A bad core_url otherwise fails per request, not at startup.
+// A bad [captive_core].url otherwise fails per request, not at startup.
 func TestValidateConfig_RejectsMisroutableCoreURLs(t *testing.T) {
 	tests := []struct {
 		name string
@@ -429,15 +429,15 @@ func TestValidateConfig_RejectsMisroutableCoreURLs(t *testing.T) {
 		{
 			"not a URL at all",
 			"http://[::1",
-			"core_url",
+			"[captive_core].url",
 		},
 		{
-			"this host but not core_http_port",
+			"this host but not http_port",
 			"http://localhost:21626",
 			"points at this host but not at " + keyCoreHTTPPort,
 		},
 		{
-			"a loopback address but not core_http_port",
+			"a loopback address but not http_port",
 			"http://127.0.0.1:8080",
 			"points at this host but not at " + keyCoreHTTPPort,
 		},
@@ -447,12 +447,12 @@ func TestValidateConfig_RejectsMisroutableCoreURLs(t *testing.T) {
 			"points at this host but not at " + keyCoreHTTPPort,
 		},
 		{
-			"this host in uppercase but not core_http_port",
+			"this host in uppercase but not http_port",
 			"http://LOCALHOST:21626",
 			"points at this host but not at " + keyCoreHTTPPort,
 		},
 		{
-			"this host with a trailing dot but not core_http_port",
+			"this host with a trailing dot but not http_port",
 			"http://localhost.:21626",
 			"points at this host but not at " + keyCoreHTTPPort,
 		},
@@ -472,7 +472,7 @@ func TestValidateConfig_RejectsMisroutableCoreURLs(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			cat, _ := testCatalog(t)
 			cfg := validCfg(4, 3, "genesis")
-			cfg.Ingestion.CoreURL = tc.url
+			cfg.CaptiveCore.URL = tc.url
 			_, err := callValidate(t, cfg, cat, downTip())
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), tc.want)
@@ -495,7 +495,7 @@ func TestValidateConfig_AcceptsCoreURLsThatCannotMisroute(t *testing.T) {
 		t.Run(u, func(t *testing.T) {
 			cat, _ := testCatalog(t)
 			cfg := validCfg(4, 3, "genesis")
-			cfg.Ingestion.CoreURL = u
+			cfg.CaptiveCore.URL = u
 			_, err := callValidate(t, cfg, cat, downTip())
 			require.NoError(t, err)
 		})

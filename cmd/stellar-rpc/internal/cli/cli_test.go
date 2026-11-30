@@ -358,9 +358,9 @@ func TestGenConfigFilePrintsTheModeDefaults(t *testing.T) {
 		require.NoError(t, err)
 		// The TOML round trip turns a nil map or slice into an empty one.
 		assert.Empty(t, cfg.Backfill.DataStore.Params)
-		assert.Empty(t, cfg.Ingestion.HistoryArchiveURLs)
+		assert.Empty(t, cfg.CaptiveCore.HistoryArchiveURLs)
 		cfg.Backfill.DataStore.Params = nil
-		cfg.Ingestion.HistoryArchiveURLs = nil
+		cfg.CaptiveCore.HistoryArchiveURLs = nil
 		assert.Equal(t, v2config.Config{}.WithDefaults(), cfg)
 		assert.NotContains(t, f.stdout.String(), "STELLAR_CORE_URL")
 	})
