@@ -709,7 +709,7 @@ func readLedgerRaw(r interface {
 // The phase names are metric label values: a rename breaks dashboards and
 // alerts, so the names are pinned here in run order.
 func TestPhaseString_MetricLabels(t *testing.T) {
-	want := [NumPhases]string{"extract", "ledger", "txhashes", "events", "commit", "apply"}
+	want := [NumPhases]string{"extract", "ledgers", "txhash", "events", "commit", "apply"}
 	for p := range NumPhases {
 		assert.Equal(t, want[p], p.String(), "phase %d", p)
 	}

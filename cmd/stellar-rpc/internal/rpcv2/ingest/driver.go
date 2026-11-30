@@ -69,12 +69,9 @@ type ColdDirs struct {
 // attempt is abandoned — leftover files are inert scratch (see the package doc's
 // artifact model) and a retry's overwrite is the cleanup.
 //
-// Source resolution (pack-stat, coverage wait) runs in the caller BEFORE this, so
-// a pack-missing or coverage-timeout failure never becomes a ColdChunkTotal
-// attempt here; it reaches only the scheduler's retry counter and its retry and
-// failure logs. The only pre-open failures reported to the sink here are a
-// canceled ctx (PrometheusSink records no status for it) and a cold-writer open
-// failure.
+// A failed attempt reports no ColdChunkTotal and no ColdIngest. It reaches only
+// the scheduler's logs and its retry counter, which does not count the last
+// failed attempt: no retry follows it, and the process stops.
 func WriteColdChunk(
 	ctx context.Context,
 	logger *supportlog.Entry,
@@ -89,14 +86,20 @@ func WriteColdChunk(
 	}
 	sink = orNop(sink)
 
-	// One deferred emit covers every return below exactly once — the invariant
-	// "exactly one ColdChunkTotal per chunk attempt, including pre-open
-	// failures" is a property of the control flow, not a runtime latch. It sits
-	// after validate, so a config error still emits nothing. The window is
-	// deliberately the whole attempt — open, the drain of the source stream,
-	// every ingest, finalize, and the deferred close (see coldBuckets).
+	// The window is the whole attempt: open, the drain of the source stream,
+	// every ingest, finalize, and the deferred close (see coldBuckets). Only a
+	// successful attempt reports. This defer runs after the deferred close
+	// below, so a close failure reports nothing either.
+	//
+	// Both defers test finalized, not err == nil alone: err is still nil while
+	// a panic unwinds.
 	start := time.Now()
-	defer func() { sink.ColdChunkTotal(time.Since(start), err) }()
+	finalized := false
+	defer func() {
+		if finalized && err == nil {
+			sink.ColdChunkTotal(time.Since(start))
+		}
+	}()
 
 	if cerr := ctx.Err(); cerr != nil {
 		return cerr
@@ -107,14 +110,14 @@ func WriteColdChunk(
 	}
 	defer func() {
 		err = errors.Join(err, cc.close())
-		if err != nil {
+		if err != nil || !finalized {
 			return
 		}
-		// Logged after close, so it never reports a file write that then fails.
-		// The caller's fsync barrier and catalog flip come later and can still
-		// fail the chunk.
-		// The exact item counts of this chunk: a log line can carry the chunk
-		// ID, a metric cannot.
+		cc.report()
+		// Logged after close, so it never reports a file write that then fails;
+		// the caller's fsync barrier and catalog flip can still fail the chunk.
+		// The line carries what a metric cannot: the chunk ID and its exact
+		// item counts.
 		logger.WithFields(cc.itemFields()).WithFields(supportlog.F{
 			"chunk":    chunkID.String(),
 			"duration": time.Since(start).Round(time.Millisecond).String(),
@@ -127,5 +130,9 @@ func WriteColdChunk(
 	}
 	// drain verified the full range was consumed, so finalize never commits a
 	// truncated artifact.
-	return cc.finalize(ctx)
+	if ferr := cc.finalize(ctx); ferr != nil {
+		return ferr
+	}
+	finalized = true
+	return nil
 }

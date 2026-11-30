@@ -287,17 +287,15 @@ const (
 	NumPhases
 )
 
-// String is the metric label for a phase. A phase runs once per ledger, so the
-// name counts what one ledger holds: one ledger, many tx hashes, many events.
-// (The data_type label counts across ledgers, so it says "ledgers".)
+// String is the metric label for a phase.
 func (p Phase) String() string {
 	switch p {
 	case PhaseExtract:
 		return "extract"
 	case PhaseLedgers:
-		return "ledger"
+		return "ledgers"
 	case PhaseTxhash:
-		return "txhashes"
+		return "txhash"
 	case PhaseEvents:
 		return "events"
 	case PhaseCommit:

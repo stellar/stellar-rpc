@@ -203,7 +203,7 @@ func runIngestionLoop(ctx context.Context, cfg ingestionLoopConfig) error {
 		cfg.Registry.SetLatestLedger(seq, query.CloseTimeAt(res.CloseTime))
 		// One line per ledger at network pace. A replay that commits many a
 		// second (catch-up after downtime, a bench) gets one a second instead;
-		// its txhashes and events counts are of the logged ledger only.
+		// its txhash and events counts are of the logged ledger only.
 		if now := time.Now(); now.Sub(lastLogged) >= time.Second {
 			lastLogged = now
 			c := chunk.IDFromLedger(seq)
@@ -211,7 +211,7 @@ func runIngestionLoop(ctx context.Context, cfg ingestionLoopConfig) error {
 				"ledger":          seq,
 				"chunk":           c.String(),
 				"ledger_in_chunk": seq - c.FirstLedger() + 1,
-				"txhashes":        res.Txhashes,
+				"txhash":          res.Txhashes,
 				"events":          res.Events,
 				"ingest_took":     now.Sub(start).Round(time.Millisecond).String(),
 				"behind":          now.Sub(time.Unix(res.CloseTime, 0)).Round(time.Second).String(),

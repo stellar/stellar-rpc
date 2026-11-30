@@ -328,6 +328,12 @@ func TestRunIngestionLoop_LedgerLinesThrottleUnderReplay(t *testing.T) {
 	assert.Less(t, len(lines), 4, "four ledgers within a second are not four lines")
 	assert.EqualValues(t, first, lines[0].Data["ledger"])
 	assert.EqualValues(t, 1, lines[0].Data["ledger_in_chunk"])
+	// The item counts of the logged ledger, under the data_type label values.
+	// The test ledgers have no transactions, so both counts are 0.
+	require.Contains(t, lines[0].Data, "txhash")
+	require.Contains(t, lines[0].Data, "events")
+	assert.EqualValues(t, 0, lines[0].Data["txhash"])
+	assert.EqualValues(t, 0, lines[0].Data["events"])
 }
 
 // TestRunIngestionLoop_AdvancesLatestLedger: when a registry is wired, the loop

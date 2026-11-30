@@ -66,11 +66,16 @@ sum of the items in the samples. The bench drops samples of 0 ns, except in
 
 | File | Rows |
 |---|---|
-| `ledgers.csv`, `txhashes.csv`, `events.csv` | Cold: one row for each freeze stage of the data type (`term_index`, `write`, `finalize`) |
-| `hot.csv` | Hot: one row for each phase of one ledger (`extract`, `ledger`, `txhashes`, `events`, `commit`, `apply`) |
-| `driver.csv` | Cold: `backfill_wall`, `index_rebuild`, `chunk_total`, `<type>_total`, `cold_extract`. Hot: `ingest_total` (sum of the phases of one ledger), `run_wall`, `pace_lag` |
+| `ledgers.csv`, `txhash.csv`, `events.csv` | Cold: one row for each freeze stage of the data type (`term_index`, `write`, `finalize`) |
+| `hot.csv` | Hot: one row for each phase of one ledger (`extract`, `ledgers`, `txhash`, `events`, `commit`, `apply`) |
+| `driver.csv` | Cold: `backfill_wall`, `index_rebuild`, `chunk_total`, `<type>_total`, `cold_extract`. Hot: `ingest_total` (one whole ledger: the phases plus the small time between them; a bench run has no fee update), `run_wall`, `pace_lag` |
 
 The row labels in `csvsink.go` say what each `driver.csv` row times.
+
+`ingest_total` is the wall-clock of one ledger, so it also includes the time the
+bench sink uses to record the six phase samples. Older builds wrote the sum of
+the phases in this row. Do not compare an `ingest_total` from this build with
+one from an older build.
 
 `bench ingest hot --close-interval D` gives ingestion one ledger each `D`.
 `pace_lag` is the time from the due time of a ledger to its commit. With the

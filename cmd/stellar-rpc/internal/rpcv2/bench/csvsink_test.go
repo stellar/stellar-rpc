@@ -1,7 +1,6 @@
 package bench
 
 import (
-	"errors"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -21,7 +20,7 @@ import (
 // the report. Covers both sink interfaces (ingest.MetricSink and the
 // observability.Metrics signals RunBackfill emits), the zero-duration
 // exclusion rule, row suppression, file suppression (no per-type txhash or
-// events stage signals → no txhashes.csv / events.csv), and the fixed row
+// events stage signals → no txhash.csv / events.csv), and the fixed row
 // orders.
 func TestCSVSinkExactOutput(t *testing.T) {
 	sink := newCSVSink()
@@ -30,25 +29,25 @@ func TestCSVSinkExactOutput(t *testing.T) {
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		sink.ColdExtract(10, 1, nil)
-		sink.ColdExtract(20, 2, nil)
-		sink.ColdExtract(0, 5, nil) // zero duration: excluded, items dropped
+		sink.ColdExtract(10, 1)
+		sink.ColdExtract(20, 2)
+		sink.ColdExtract(0, 5) // zero duration: excluded, items dropped
 		sink.IngestStage("ledgers", "write", 5, 1)
 		sink.IngestStage("ledgers", "finalize", 7, 0)
-		sink.ColdIngest("ledgers", 100, 10000, nil)
-		sink.HotPhase(hotchunk.PhaseExtract, 10, 0, nil)
+		sink.ColdIngest("ledgers", 100, 10000)
+		sink.HotPhase(hotchunk.PhaseExtract, 10, 0)
 		sink.Freeze(300)
 	}()
 	go func() {
 		defer wg.Done()
-		sink.ColdExtract(30, 3, nil)
-		sink.ColdExtract(40, 4, nil)
+		sink.ColdExtract(30, 3)
+		sink.ColdExtract(40, 4)
 		sink.IngestStage("ledgers", "write", 5, 1)
-		sink.ColdIngest("events", 50, 20, nil)
-		sink.ColdChunkTotal(200, nil)
+		sink.ColdIngest("events", 50, 20)
+		sink.ColdChunkTotal(200)
 		sink.Rebuild(40)
-		sink.HotPhase(hotchunk.PhaseCommit, 50, 0, nil)
-		sink.HotPhase(hotchunk.PhaseCommit, 60, 3, nil)
+		sink.HotPhase(hotchunk.PhaseCommit, 50, 0)
+		sink.HotPhase(hotchunk.PhaseCommit, 60, 3)
 	}()
 	wg.Wait()
 
@@ -77,47 +76,52 @@ func TestCSVSinkExactOutput(t *testing.T) {
 		require.NoError(t, rerr, name)
 		assert.Equal(t, content, string(got), name)
 	}
-	assert.NoFileExists(t, filepath.Join(outDir, "txhashes.csv"))
+	assert.NoFileExists(t, filepath.Join(outDir, "txhash.csv"))
 	assert.NoFileExists(t, filepath.Join(outDir, "events.csv"))
 }
 
-// TestCSVSinkHotIngestTotal drives the ingest_total reconstruction directly:
-// two complete per-ledger HotPhase bursts (extract→ledger→txhashes→events→
-// commit→apply) plus one FAILED burst (extract, then a phase carrying an error,
-// no apply). Only PhaseApply — the terminal, success-only phase — emits an
-// ingest_total sample, so the failed burst contributes nothing; each complete
-// burst contributes one sample (items=1) whose duration is the sum of that
-// burst's phases.
+// TestCSVSinkHotIngestTotal: each HotLedger call is one ingest_total sample
+// (items=1) with the duration the caller reports. A failed ledger sends its
+// phases but no HotLedger, so it contributes nothing.
 func TestCSVSinkHotIngestTotal(t *testing.T) {
 	sink := newCSVSink()
 
-	// burst plays one complete per-ledger phase burst, each phase 1ns longer
-	// than the last, so its six phases sum to base*6+21ns.
-	burst := func(base time.Duration) {
-		sink.HotPhase(hotchunk.PhaseExtract, base+1, 0, nil)
-		sink.HotPhase(hotchunk.PhaseLedgers, base+2, 1, nil)
-		sink.HotPhase(hotchunk.PhaseTxhash, base+3, 4, nil)
-		sink.HotPhase(hotchunk.PhaseEvents, base+4, 2, nil)
-		sink.HotPhase(hotchunk.PhaseCommit, base+5, 0, nil)
-		sink.HotPhase(hotchunk.PhaseApply, base+6, 0, nil)
+	// ledger plays one complete ledger: the six phases, then the whole-ledger
+	// total, which is more than the phase sum (base*6+21ns): it also has the
+	// time between the phases.
+	ledger := func(base, total time.Duration) {
+		sink.HotPhase(hotchunk.PhaseExtract, base+1, 0)
+		sink.HotPhase(hotchunk.PhaseLedgers, base+2, 1)
+		sink.HotPhase(hotchunk.PhaseTxhash, base+3, 4)
+		sink.HotPhase(hotchunk.PhaseEvents, base+4, 2)
+		sink.HotPhase(hotchunk.PhaseCommit, base+5, 0)
+		sink.HotPhase(hotchunk.PhaseApply, base+6, 0)
+		sink.HotLedger(total)
 	}
-	burst(100) // 6*100 + 21 = 621
-	burst(200) // 6*200 + 21 = 1221
+	ledger(100, 700)
+	ledger(200, 1300)
 
-	// A failed ledger: extract ran, then PhaseCommit failed — no apply, so no
-	// ingest_total sample.
-	sink.HotPhase(hotchunk.PhaseExtract, 10, 0, nil)
-	sink.HotPhase(hotchunk.PhaseCommit, 20, 0, errors.New("commit failed"))
+	// A failed ledger: extract ran, then PhaseCommit failed — no HotLedger, so
+	// no ingest_total sample.
+	sink.HotPhase(hotchunk.PhaseExtract, 10, 0)
+	sink.HotPhase(hotchunk.PhaseCommit, 20, 0)
 
 	outDir := t.TempDir()
 	_, err := sink.writeCSVs(outDir)
 	require.NoError(t, err)
 
+	// hot.csv has one row for each phase label.
+	hot := readCSV(t, filepath.Join(outDir, "hot.csv"))
+	for _, row := range []string{"extract", coldTypeLedgers, coldTypeTxhash, coldTypeEvents, "commit", "apply"} {
+		assert.Contains(t, hot, row)
+	}
+	assert.Len(t, hot, 6)
+
 	driver := readCSV(t, filepath.Join(outDir, "driver.csv"))
 	require.Contains(t, driver, "ingest_total")
 	assert.EqualValues(t, 2, driver["ingest_total"]["n"])
 	assert.EqualValues(t, 2, driver["ingest_total"]["n_items"])
-	assert.EqualValues(t, 621+1221, driver["ingest_total"]["total_ns"])
+	assert.EqualValues(t, 700+1300, driver["ingest_total"]["total_ns"])
 }
 
 // TestCSVSinkEmpty asserts a sink with no signals writes no files.

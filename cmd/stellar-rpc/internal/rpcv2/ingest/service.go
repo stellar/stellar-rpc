@@ -53,8 +53,8 @@ type LedgerResult struct {
 //   - Success: the time of every phase, the item counts of the three write
 //     phases, and then the total time. The total is more than the sum of the
 //     phases: it also includes the fee update, which is in no phase.
-//   - Failure: the phases up to the one that failed, with the error on that
-//     phase and zero items (nothing committed). No total.
+//   - Failure: the phases up to the one that failed, each with zero items
+//     (nothing committed). No total, and no error: Ingest returns it.
 //   - A failed fee update (see below) comes after the commit: every phase is
 //     reported, but no total.
 //
@@ -80,7 +80,7 @@ func (s *HotService) Ingest(seq uint32, lcmView xdr.LedgerCloseMetaView) (Ledger
 	if err != nil {
 		// The walk failed before any batch opened: the extract phase is the only
 		// one that ran, mirroring hotchunk's own pre-batch failures.
-		s.sink.HotPhase(hotchunk.PhaseExtract, walkDur, 0, err)
+		s.sink.HotPhase(hotchunk.PhaseExtract, walkDur, 0)
 		return LedgerResult{}, fmt.Errorf("extract ledger tx parts seq %d: %w", seq, err)
 	}
 
@@ -93,14 +93,10 @@ func (s *HotService) Ingest(seq uint32, lcmView xdr.LedgerCloseMetaView) (Ledger
 	}
 	for p := hotchunk.Phase(0); p <= last; p++ {
 		items := rep.Phases[p].Items
-		var perr error
 		if err != nil {
 			items = 0 // the failure path committed nothing durably
-			if p == rep.Failed {
-				perr = err
-			}
 		}
-		s.sink.HotPhase(p, rep.Phases[p].Dur, items, perr)
+		s.sink.HotPhase(p, rep.Phases[p].Dur, items)
 	}
 	if err != nil {
 		return LedgerResult{}, err

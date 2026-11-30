@@ -1,8 +1,6 @@
 package ingest
 
 import (
-	"context"
-	"errors"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -10,14 +8,12 @@ import (
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/stores/hotchunk"
 )
 
-// Data-type labels reported to a MetricSink: the data_type label values. They
-// name what is counted, so txhashes is plural like the phase label and is not
-// the on-disk "txhash" directory name. (The hot tier reports its per-ledger
-// phases by hotchunk.Phase — see MetricSink.HotPhase. PrometheusSink maps the
-// three write phases to these labels for its item counter.)
+// The data_type label values. They match the per-type subdirectory names on
+// disk. The hot tier reports by hotchunk.Phase; PrometheusSink maps its three
+// write phases to these labels for the item counter.
 const (
 	dataTypeLedgers = "ledgers"
-	dataTypeTxhash  = "txhashes"
+	dataTypeTxhash  = "txhash"
 	dataTypeEvents  = "events"
 )
 
@@ -51,7 +47,7 @@ var coldStagePairs = []struct{ dataType, stage string }{
 }
 
 // MetricSink receives ingest timing and volume signals. Ingesters report their
-// own per-call latency / item counts / errors (they know the item count); the
+// own per-call latency / item counts (they know the item count); the
 // per-tier services report aggregate per-ledger (hot) and per-chunk (cold)
 // wall-clock. A sink lets the same ingesters/services feed Prometheus in prod,
 // a CSV recorder in benchmarks, or a test recorder — interchangeably.
@@ -62,39 +58,36 @@ var coldStagePairs = []struct{ dataType, stage string }{
 // cold methods (ColdIngest, ColdChunkTotal, IngestStage) can likewise be called
 // from several goroutines at once.
 type MetricSink interface {
-	// HotPhase reports ONE phase of one hot ledger ingest. It carries that
-	// phase's wall-clock, its item count (0 for the extract/commit/apply
-	// phases, the per-type write volume for the write phases, on
-	// the success path), and its outcome (err is non-nil only on the phase that
-	// failed, so a decode failure lands on PhaseExtract and a commit failure on
-	// PhaseCommit by construction; the post-commit PhaseApply runs on success only, so
-	// it never carries an error). The caller emits phases [0, Failed] on error and
-	// all phases on success. The phases do not include the fee append:
-	// HotLedger is the per-ledger total.
-	HotPhase(phase hotchunk.Phase, d time.Duration, items int, err error)
+	// HotPhase reports ONE phase of one hot ledger ingest: its wall-clock and
+	// its item count (the write volume for the three write phases, 0 for
+	// extract/commit/apply). The caller emits phases [0, Failed] on error and
+	// all phases on success. The fee append is in no phase: see HotLedger.
+	HotPhase(phase hotchunk.Phase, d time.Duration, items int)
 	// HotLedger reports the whole wall-clock of one hot ledger that Ingest
 	// completed: the phases plus the fee append. A ledger that committed but
 	// failed its fee append gets none.
 	HotLedger(d time.Duration)
 	// ColdIngest reports one cold ingester's per-chunk total: the summed Ingest
-	// wall-clock plus its Finalize, items the total items written for the chunk,
-	// err the first error (nil on success).
-	ColdIngest(dataType string, d time.Duration, items int, err error)
+	// wall-clock plus its Finalize, items the total items written for the chunk.
+	// It comes once for each enabled writer, and only for a successful chunk
+	// attempt.
+	ColdIngest(dataType string, d time.Duration, items int)
 	// ColdChunkTotal reports the per-chunk aggregate wall-clock: the whole
 	// WriteColdChunk attempt, from just after config validation through open,
 	// the drain of the source stream, every ingest and finalize, to the
-	// deferred close. err is the attempt's outcome (nil on success).
-	ColdChunkTotal(d time.Duration, err error)
+	// deferred close. Only a successful attempt reports.
+	ColdChunkTotal(d time.Duration)
 	// ColdExtract reports the ONE shared per-ledger ExtractLedgerTxParts walk the
 	// cold chunk runs and both txhash and events read (issue #836) — ledger-scoped,
 	// not per data type, mirroring the hot path's type-less extract phase. items
-	// is the walk's transaction count (0 on failure); err is non-nil when the
-	// walk itself failed, which aborts the ledger before any writer runs — the
-	// duration then covers the partial walk, mirroring hot's PhaseExtract error
-	// signal. Since the walk left the per-type writers, their ColdIngest totals
-	// are post-extraction figures and the per-type stages a partial breakdown of
-	// them.
-	ColdExtract(d time.Duration, items int, err error)
+	// is the walk's transaction count (0 on failure). A failed walk aborts the
+	// ledger before any writer runs and reports too — the duration then covers
+	// the partial walk, mirroring hot's PhaseExtract on a failure. Since the
+	// walk left the per-type writers, their ColdIngest totals are
+	// post-extraction figures and the per-type stages a partial breakdown of
+	// them. Unlike ColdIngest, ColdExtract and IngestStage also come for an
+	// attempt that fails later.
+	ColdExtract(d time.Duration, items int)
 	// IngestStage reports one COLD writer's per-stage wall-clock inside an
 	// ingest/finalize call: stage is one of the stage* constants (term_index,
 	// write, finalize), items the stage's natural item count (0 where none
@@ -108,12 +101,12 @@ type MetricSink interface {
 // caller passes a nil sink to a service or ingester.
 type NopSink struct{}
 
-func (NopSink) HotPhase(hotchunk.Phase, time.Duration, int, error) {}
-func (NopSink) HotLedger(time.Duration)                            {}
-func (NopSink) ColdIngest(string, time.Duration, int, error)       {}
-func (NopSink) ColdChunkTotal(time.Duration, error)                {}
-func (NopSink) ColdExtract(time.Duration, int, error)              {}
-func (NopSink) IngestStage(string, string, time.Duration, int)     {}
+func (NopSink) HotPhase(hotchunk.Phase, time.Duration, int)    {}
+func (NopSink) HotLedger(time.Duration)                        {}
+func (NopSink) ColdIngest(string, time.Duration, int)          {}
+func (NopSink) ColdChunkTotal(time.Duration)                   {}
+func (NopSink) ColdExtract(time.Duration, int)                 {}
+func (NopSink) IngestStage(string, string, time.Duration, int) {}
 
 // orNop returns sink, or NopSink{} when sink is nil, so call sites never
 // nil-check before reporting.
@@ -124,69 +117,32 @@ func orNop(sink MetricSink) MetricSink {
 	return sink
 }
 
-// errOrFirst returns prev if it is non-nil, else cur. Used to retain the FIRST
-// error a cold writer saw across its ingest/finalize lifetime for the sink's
-// per-chunk err report.
-func errOrFirst(prev, cur error) error {
-	if prev != nil {
-		return prev
-	}
-	return cur
-}
-
-// coldMetrics is the per-chunk metric accumulator shared by all three cold
-// writers. Each ingester accumulates Ingest wall-clock (accum), item count
-// (items), and the FIRST error it saw (firstErr) across the chunk, then emits a
-// single ColdIngest signal on a TERMINAL step only: Finalize (success or error),
-// or an Ingest error (which abandons the chunk). Close NEVER emits — an ingester
-// that was built but never ingested/finalized (e.g. a sibling constructor failed
-// and the build rolled back) produces NO phantom sample. The emitted flag guards
-// against a double-emit so the guarantee holds even if a defensive caller drives
-// the terminal steps redundantly.
-//
-// This guarantees: a chunk that ingested and then failed/finalized → exactly one
-// ColdIngest (error recorded on failure); a rolled-back ingester → none.
+// coldMetrics holds one cold writer's totals for one chunk attempt: the time of
+// its writes and finalize (accum) and its item count (items). WriteColdChunk
+// reports them only when the whole attempt succeeds (see coldChunk.report), so
+// a retry does not count a failed attempt's items a second time. A chunk that
+// is written again after the caller's fsync barrier or catalog flip fails is
+// reported again.
 type coldMetrics struct {
 	sink     MetricSink
 	dataType string
 	accum    time.Duration
 	items    int
-	firstErr error
-	emitted  bool
 }
 
 func newColdMetrics(sink MetricSink, dataType string) coldMetrics {
 	return coldMetrics{sink: orNop(sink), dataType: dataType}
 }
 
-// observe records one Ingest's wall-clock and (on error) the first error. An
-// write error is TERMINAL by the coldChunk contract (the chunk is abandoned
-// and the ingester is never reused), so observe emits the single per-ingester
-// ColdIngest itself here — callers just observe-and-return, no hand-paired emit.
-func (m *coldMetrics) observe(d time.Duration, items int, err error) {
+// observe adds the time and the item count of one write or finalize call.
+func (m *coldMetrics) observe(d time.Duration, items int) {
 	m.accum += d
 	m.items += items
-	if err != nil {
-		m.firstErr = errOrFirst(m.firstErr, err)
-		m.emit(0, nil)
-	}
 }
 
-// emit reports the single ColdIngest signal for this ingester, adding extra to
-// the accumulated Ingest time (e.g. the Finalize wall-clock) and folding err
-// (if non-nil) into firstErr before reporting. It is a no-op after the first
-// call, so a redundant terminal-step call emits exactly once. Pass a nil err
-// when the error is already recorded (an Ingest failure observes it) or there is
-// none.
-func (m *coldMetrics) emit(extra time.Duration, err error) {
-	if err != nil {
-		m.firstErr = errOrFirst(m.firstErr, err)
-	}
-	if m.emitted {
-		return
-	}
-	m.emitted = true
-	m.sink.ColdIngest(m.dataType, m.accum+extra, m.items, m.firstErr)
+// report sends the writer's totals to the sink as its one ColdIngest signal.
+func (m *coldMetrics) report() {
+	m.sink.ColdIngest(m.dataType, m.accum, m.items)
 }
 
 // metricsSubsystem is the Prometheus subsystem for all ingest metrics, under
@@ -194,14 +150,7 @@ func (m *coldMetrics) emit(extra time.Duration, err error) {
 // have no prefix; the cold chunk write metrics start with chunk_.
 const metricsSubsystem = "ingest"
 
-// labelDataType is the label name of the per-data-type metrics.
 const labelDataType = "data_type"
-
-// status label values of chunk_duration_seconds.
-const (
-	statusOK    = "ok"
-	statusError = "error"
-)
 
 // Histogram buckets per tier. Hot observations are per-ledger: a ledger takes
 // about 10ms on pubnet and most phases 1–5ms, so the Prometheus defaults
@@ -247,9 +196,8 @@ type PrometheusSink struct {
 	// Per-cold-stage durations, pre-resolved for the six real (data_type, stage)
 	// pairs only (coldStagePairs), keyed "dataType/stage".
 	coldStage map[string]prometheus.Observer
-	// Aggregate per-chunk cold wall-clock (the WriteColdChunk attempt), one
-	// child per status.
-	coldChunkOK, coldChunkError prometheus.Observer
+	// Aggregate per-chunk cold wall-clock (one successful WriteColdChunk attempt).
+	coldChunkTotal prometheus.Observer
 	// The shared per-ledger extract walk — ledger-scoped, label-less.
 	coldExtract prometheus.Observer
 }
@@ -268,7 +216,7 @@ func NewPrometheusSink(registry *prometheus.Registry, namespace string) *Prometh
 	hotPhaseDurVec := prometheus.NewHistogramVec(prometheus.HistogramOpts{
 		Namespace: namespace, Subsystem: metricsSubsystem,
 		Name:    "phase_duration_seconds",
-		Help:    "live ingestion per-ledger phase wall-clock (extract/ledger/txhashes/events/commit/apply)",
+		Help:    "live ingestion per-ledger phase wall-clock (extract/ledgers/txhash/events/commit/apply)",
 		Buckets: hotBuckets,
 	}, []string{"phase"})
 
@@ -276,40 +224,41 @@ func NewPrometheusSink(registry *prometheus.Registry, namespace string) *Prometh
 		Namespace: namespace, Subsystem: metricsSubsystem,
 		Name: "items_total",
 		Help: "items live ingestion committed to the hot chunk, by data type " +
-			"(txhashes counts hash entries: a fee-bump transaction adds two)",
+			"(txhash counts hash entries: a fee-bump transaction adds two)",
 	}, []string{labelDataType})
 
 	coldDuration := prometheus.NewHistogramVec(prometheus.HistogramOpts{
 		Namespace: namespace, Subsystem: metricsSubsystem,
 		Name: "chunk_writer_duration_seconds",
-		Help: "wall-clock one data type's writer spent on one chunk (all its ledger writes plus " +
-			"finalize; excludes the ledger read and chunk_extract_duration_seconds)",
+		Help: "wall-clock one data type's writer spent on one successfully written chunk (all its " +
+			"ledger writes plus finalize; excludes the ledger read and chunk_extract_duration_seconds); " +
+			"a failed attempt is not recorded",
 		Buckets: coldBuckets,
 	}, []string{labelDataType})
 
 	coldItemsVec := prometheus.NewCounterVec(prometheus.CounterOpts{
 		Namespace: namespace, Subsystem: metricsSubsystem,
 		Name: "chunk_items_total",
-		Help: "items reported by the chunk writers, by data type (a writer reports when it finalizes " +
-			"or its own write fails, so a failed attempt adds the items of each writer that got that far " +
-			"and the retry adds them again; a canceled attempt can count though " +
-			"chunk_duration_seconds does not record it)",
+		Help: "items the chunk writers wrote, by data type, counted for each successful chunk write; " +
+			"a failed write is not counted, but a chunk written again after a failed fsync or " +
+			"catalog update counts again",
 	}, []string{labelDataType})
 
-	coldChunkTotal := prometheus.NewHistogramVec(prometheus.HistogramOpts{
+	coldChunkTotal := prometheus.NewHistogram(prometheus.HistogramOpts{
 		Namespace: namespace, Subsystem: metricsSubsystem,
 		Name: "chunk_duration_seconds",
-		Help: "wall-clock of one attempt to write the immutable files of one chunk, during " +
-			"backfill or freeze (ledger read, extract, all writers; not the fsync and catalog " +
-			"update that follow), by status (ok, error; a canceled attempt is not recorded)",
+		Help: "wall-clock of one successful attempt to write the immutable files of one chunk, " +
+			"during backfill or freeze (ledger read, extract, all writers; not the fsync and " +
+			"catalog update that follow); a failed attempt is not recorded",
 		Buckets: coldBuckets,
-	}, []string{"status"})
+	})
 
 	coldStageVec := prometheus.NewHistogramVec(prometheus.HistogramOpts{
 		Namespace: namespace, Subsystem: metricsSubsystem,
 		Name: "chunk_stage_duration_seconds",
 		Help: "wall-clock of one stage of a chunk writer (write and term_index: one sample per " +
-			"ledger; finalize: one per chunk; a partial breakdown of chunk_writer_duration_seconds)",
+			"ledger; finalize: one per chunk); samples are recorded as the write runs, so they include " +
+			"failed attempts, which chunk_writer_duration_seconds does not",
 		Buckets: coldStageBuckets,
 	}, []string{labelDataType, "stage"})
 
@@ -317,7 +266,8 @@ func NewPrometheusSink(registry *prometheus.Registry, namespace string) *Prometh
 		Namespace: namespace, Subsystem: metricsSubsystem,
 		Name: "chunk_extract_duration_seconds",
 		Help: "wall-clock to read the transaction parts out of one ledger during a chunk write " +
-			"(one sample per ledger; shared by the txhash and events writers)",
+			"(one sample per ledger; shared by the txhash and events writers); samples are recorded " +
+			"as the write runs, so they include failed attempts",
 		Buckets: coldStageBuckets,
 	})
 
@@ -325,13 +275,10 @@ func NewPrometheusSink(registry *prometheus.Registry, namespace string) *Prometh
 		coldDuration, coldItemsVec, coldChunkTotal, coldStageVec, coldExtract)
 
 	sink := &PrometheusSink{
-		cold:      make(map[string]prometheus.Observer, 3),
-		coldItems: make(map[string]prometheus.Counter, 3),
-		coldStage: make(map[string]prometheus.Observer, len(coldStagePairs)),
-		// Both status series exist from startup, so the error series reads 0
-		// before the first failure.
-		coldChunkOK:    coldChunkTotal.WithLabelValues(statusOK),
-		coldChunkError: coldChunkTotal.WithLabelValues(statusError),
+		cold:           make(map[string]prometheus.Observer, 3),
+		coldItems:      make(map[string]prometheus.Counter, 3),
+		coldStage:      make(map[string]prometheus.Observer, len(coldStagePairs)),
+		coldChunkTotal: coldChunkTotal,
 		coldExtract:    coldExtract,
 		hotLedger:      hotLedger,
 	}
@@ -356,7 +303,7 @@ func NewPrometheusSink(registry *prometheus.Registry, namespace string) *Prometh
 // HotPhase records the phase duration and the write phases' item volume. It
 // counts no errors: a failed hot ledger stops the daemon, so the error is in
 // the exit log and no scrape would see a counter.
-func (p *PrometheusSink) HotPhase(phase hotchunk.Phase, d time.Duration, items int, _ error) {
+func (p *PrometheusSink) HotPhase(phase hotchunk.Phase, d time.Duration, items int) {
 	p.hotPhaseDur[phase].Observe(d.Seconds())
 	if c := p.hotItems[phase]; c != nil && items > 0 {
 		c.Add(float64(items))
@@ -365,39 +312,25 @@ func (p *PrometheusSink) HotPhase(phase hotchunk.Phase, d time.Duration, items i
 
 func (p *PrometheusSink) HotLedger(d time.Duration) { p.hotLedger.Observe(d.Seconds()) }
 
-// ColdIngest records the writer's duration and the items it wrote. A failed
-// writer's items count, and the chunk's retry counts them again; a writer that
-// never reached a terminal step (the attempt failed elsewhere) reports nothing.
-// The error itself is not exported: a failed file write shows in
-// chunk_duration_seconds{status="error"} and in the retry log. A failure of
-// the caller's later fsync or catalog flip shows only in the retry counter and
-// log.
-func (p *PrometheusSink) ColdIngest(dataType string, d time.Duration, items int, _ error) {
+// ColdIngest records the writer's duration and the items it wrote, for a
+// successful chunk attempt only (see coldMetrics).
+func (p *PrometheusSink) ColdIngest(dataType string, d time.Duration, items int) {
 	p.cold[dataType].Observe(d.Seconds())
 	if items > 0 {
 		p.coldItems[dataType].Add(float64(items))
 	}
 }
 
-// ColdChunkTotal records the attempt under its status. A canceled attempt is
-// not recorded: it is fallout from a shutdown or a sibling chunk's failure, not
-// a failure of this chunk (the same rule as backfill's chunkFailed log).
-func (p *PrometheusSink) ColdChunkTotal(d time.Duration, err error) {
-	if errors.Is(err, context.Canceled) {
-		return
-	}
-	if err != nil {
-		p.coldChunkError.Observe(d.Seconds())
-		return
-	}
-	p.coldChunkOK.Observe(d.Seconds())
+// ColdChunkTotal records one successful chunk attempt.
+func (p *PrometheusSink) ColdChunkTotal(d time.Duration) {
+	p.coldChunkTotal.Observe(d.Seconds())
 }
 
 // ColdExtract records the shared per-ledger walk's duration (the partial walk
-// on failure — a phase that blocked then failed is signal). The item count and
-// the error are not exported to Prometheus; they exist on the interface for the
-// CSV bench sink and tests.
-func (p *PrometheusSink) ColdExtract(d time.Duration, _ int, _ error) {
+// on failure — a phase that blocked then failed is signal). The item count is
+// not exported to Prometheus; it exists on the interface for the CSV bench sink
+// and tests.
+func (p *PrometheusSink) ColdExtract(d time.Duration, _ int) {
 	p.coldExtract.Observe(d.Seconds())
 }
 

@@ -47,30 +47,25 @@ func newLedgerCold(packPath string, chunkID chunk.ID, sink MetricSink) (*ledgerC
 func (c *ledgerCold) write(seq uint32, raw []byte) error {
 	start := time.Now()
 	if err := c.writer.AppendLedger(seq, raw); err != nil {
-		c.metrics.observe(time.Since(start), 0, err) // terminal: observe emits the per-writer signal
 		return fmt.Errorf("AppendLedger(seq=%d): %w", seq, err)
 	}
 	c.metrics.sink.IngestStage(dataTypeLedgers, stageWrite, time.Since(start), 1)
-	c.metrics.observe(time.Since(start), 1, nil)
+	c.metrics.observe(time.Since(start), 1)
 	return nil
 }
 
 func (c *ledgerCold) finalize(_ context.Context) error {
 	start := time.Now()
 	if err := c.writer.Commit(); err != nil {
-		err = fmt.Errorf("ledger ColdWriter.Commit: %w", err)
-		c.metrics.emit(time.Since(start), err)
-		return err
+		return fmt.Errorf("ledger ColdWriter.Commit: %w", err)
 	}
 	c.metrics.sink.IngestStage(dataTypeLedgers, stageFinalize, time.Since(start), 0)
-	c.metrics.emit(time.Since(start), nil)
+	c.metrics.observe(time.Since(start), 0)
 	return nil
 }
 
-// close drops the partial pack when finalize never ran. It does NOT emit the cold
-// metric: a terminal write error or finalize already emitted it, and a writer
-// that never got that far (a rolled-back build) must produce no phantom sample.
-// The writer.Close error is returned unchanged.
+// close drops the partial pack when finalize never ran. The writer.Close error
+// is returned unchanged.
 func (c *ledgerCold) close() error {
 	return c.writer.Close()
 }

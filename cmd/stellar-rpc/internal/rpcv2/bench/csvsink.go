@@ -28,10 +28,10 @@ const (
 const (
 	driverBackfillWall = "backfill_wall" // cold: RunBackfill's plan-and-execute wall
 	driverIndexRebuild = "index_rebuild" // cold: one txhash index build, including its eager sweep
-	driverChunkTotal   = "chunk_total"   // cold: per-chunk ColdService lifetime
+	driverChunkTotal   = "chunk_total"   // cold: one successful WriteColdChunk attempt
 	driverTotalSuffix  = "_total"        // cold: "<type>_total", per-chunk ingester total
 	driverColdExtract  = "cold_extract"  // cold: the per-ledger ExtractLedgerTxParts walk, shared by all types
-	driverIngestTotal  = "ingest_total"  // hot: per-ledger sum of the hot phases
+	driverIngestTotal  = "ingest_total"  // hot: one whole ledger, from HotLedger
 	driverRunWall      = "run_wall"      // hot: whole-run wall-clock
 	driverPaceLag      = "pace_lag"      // hot, paced runs: per-ledger lag behind the close schedule at commit
 )
@@ -41,7 +41,7 @@ const (
 // that drifts is still reported, after the known ones (see withUnknown).
 const (
 	coldTypeLedgers = "ledgers"
-	coldTypeTxhash  = "txhashes"
+	coldTypeTxhash  = "txhash"
 	coldTypeEvents  = "events"
 
 	coldStageTermIndex = "term_index"
@@ -125,9 +125,8 @@ type rowKey struct {
 // All methods are safe for concurrent use: the backfill scheduler runs several
 // chunk freezes against one sink.
 type csvSink struct {
-	mu       sync.Mutex
-	rows     map[rowKey]*series
-	hotBurst time.Duration // the current hot ledger's phase sum (see HotPhase)
+	mu   sync.Mutex
+	rows map[rowKey]*series
 
 	// lastSeq is the last Metrics.LastCommitted value. The hot driver uses it
 	// to check that the run reached its final ledger.
@@ -148,48 +147,33 @@ func newCSVSink() *csvSink {
 	return &csvSink{rows: make(map[rowKey]*series)}
 }
 
-// HotPhase records one hot ingest phase into hot.csv. It also sums each
-// ledger's phases into one driver.csv ingest_total sample, because per-phase
-// percentiles do not add up to a per-ledger total.
-//
-// The production hot loop is one goroutine, so phases arrive as one burst per
-// ledger in hotchunk.Phase order. PhaseExtract starts a burst. PhaseApply ends
-// it and is emitted only on success, so a failed ledger records no
-// ingest_total. Interleaved bursts from several goroutines are safe but sum
-// across ledgers.
-func (s *csvSink) HotPhase(phase hotchunk.Phase, d time.Duration, items int, _ error) {
+// HotPhase records one hot ingest phase into hot.csv.
+func (s *csvSink) HotPhase(phase hotchunk.Phase, d time.Duration, items int) {
 	s.observe(fileHot, phase.String(), d, items)
-
-	// Release mu before observe takes it again.
-	s.mu.Lock()
-	if phase == hotchunk.PhaseExtract {
-		s.hotBurst = 0
-	}
-	s.hotBurst += d
-	total := s.hotBurst
-	s.mu.Unlock()
-
-	if phase == hotchunk.PhaseApply {
-		s.observe(fileDriver, driverIngestTotal, total, 1)
-	}
 }
 
-// HotLedger is dropped: HotPhase already derives the per-ledger ingest_total.
-func (*csvSink) HotLedger(time.Duration) {}
+// HotLedger records one whole ledger as a driver.csv ingest_total sample, the
+// value the ledger_duration_seconds metric gets. It is more than the sum of
+// the phase rows by the time between the phases, which includes this sink's
+// own HotPhase calls. A bench run has no fee update. A failed ledger reports
+// none.
+func (s *csvSink) HotLedger(d time.Duration) {
+	s.observe(fileDriver, driverIngestTotal, d, 1)
+}
 
 // ColdIngest records one cold ingester's per-chunk total.
-func (s *csvSink) ColdIngest(dataType string, d time.Duration, items int, _ error) {
+func (s *csvSink) ColdIngest(dataType string, d time.Duration, items int) {
 	s.observe(fileDriver, dataType+driverTotalSuffix, d, items)
 }
 
 // ColdChunkTotal records the per-chunk aggregate wall-clock.
-func (s *csvSink) ColdChunkTotal(d time.Duration, _ error) {
+func (s *csvSink) ColdChunkTotal(d time.Duration) {
 	s.observe(fileDriver, driverChunkTotal, d, 0)
 }
 
 // ColdExtract records the per-ledger ExtractLedgerTxParts walk that all data
 // types share.
-func (s *csvSink) ColdExtract(d time.Duration, items int, _ error) {
+func (s *csvSink) ColdExtract(d time.Duration, items int) {
 	s.observe(fileDriver, driverColdExtract, d, items)
 }
 
