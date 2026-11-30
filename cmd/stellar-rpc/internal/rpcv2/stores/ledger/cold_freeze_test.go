@@ -32,8 +32,8 @@ func TestFreezeColdFromStore_RefusesAGapAndAShortChunk(t *testing.T) {
 	}
 }
 
-// A freeze cancelled while it waits on its copy limit stops and leaves no pack.
-func TestFreezeColdFromStore_CancelledWhileLimited(t *testing.T) {
+// A freeze canceled while it waits on its copy limit stops and leaves no pack.
+func TestFreezeColdFromStore_CanceledWhileLimited(t *testing.T) {
 	chunkID := chunk.ID(0)
 	hot, store := openTestHotStoreAt(t, t.TempDir())
 	require.NoError(t, addLedgers(hot, Entry{Seq: chunkID.FirstLedger(), Bytes: []byte("ledger")}))
@@ -46,7 +46,7 @@ func TestFreezeColdFromStore_CancelledWhileLimited(t *testing.T) {
 }
 
 // A ledger bigger than the limit's burst is waited for in burst-sized steps,
-// and a cancelled context ends the wait.
+// and a canceled context ends the wait.
 func TestWaitCopyLimit(t *testing.T) {
 	require.NoError(t, waitCopyLimit(context.Background(), rate.NewLimiter(1e9, 4), 10))
 

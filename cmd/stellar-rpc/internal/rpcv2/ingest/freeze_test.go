@@ -85,7 +85,8 @@ func TestFreezeColdChunk_ByteIdenticalToWalk(t *testing.T) {
 	// covers only their tails.
 	require.NoError(t, db.Close())
 	raw, err := rocksdb.New(rocksdb.Config{
-		Path: dbDirs.DB, SSTDir: dbDirs.SST, ColumnFamilies: hotchunk.ColumnFamilies(), Logger: hotTestLogger(), ReadOnly: true,
+		Path: dbDirs.DB, SSTDir: dbDirs.SST, ColumnFamilies: hotchunk.ColumnFamilies(),
+		Logger: hotTestLogger(), ReadOnly: true,
 	})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = raw.Close() })

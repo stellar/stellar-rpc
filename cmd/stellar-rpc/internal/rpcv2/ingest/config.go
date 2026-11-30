@@ -60,12 +60,17 @@ func (c Config) validate(dirs ColdDirs) error {
 	if c.Events && isZeroSecret(c.EventsSecret) {
 		return errors.New("ingest: EventsSecret is all zero (blinding disabled — derive a per-index secret)")
 	}
+	return dirs.check(c)
+}
+
+// check refuses a data type cfg enables whose path dirs leaves empty.
+func (dirs ColdDirs) check(cfg Config) error {
 	switch {
-	case c.Ledgers && dirs.LedgerPack == "":
+	case cfg.Ledgers && dirs.LedgerPack == "":
 		return errors.New("ingest: ledgers enabled but its ColdDirs path is empty")
-	case c.Txhash && (dirs.TxhashBin == "" || dirs.TxhashRuns == ""):
+	case cfg.Txhash && (dirs.TxhashBin == "" || dirs.TxhashRuns == ""):
 		return errors.New("ingest: txhash enabled but its ColdDirs path is empty")
-	case c.Events && (dirs.Events.Data == "" || dirs.Events.Index == "" || dirs.Events.Scratch == ""):
+	case cfg.Events && (dirs.Events.Data == "" || dirs.Events.Index == "" || dirs.Events.Scratch == ""):
 		return errors.New("ingest: events enabled but its ColdDirs path is empty")
 	}
 	return nil

@@ -146,7 +146,9 @@ func processChunk(ctx context.Context, chunkID chunk.ID, artifacts catalog.Artif
 	}
 	ic := ingestConfigFor(artifacts, chunkID, cfg)
 	if hot != nil {
-		if ferr := ingest.FreezeColdChunk(ctx, cfg.Logger, chunkID, hot, dirs, cfg.Sink, ic, cfg.FreezeCopyLimit); ferr != nil {
+		if ferr := ingest.FreezeColdChunk(
+			ctx, cfg.Logger, chunkID, hot, dirs, cfg.Sink, ic, cfg.FreezeCopyLimit,
+		); ferr != nil {
 			return fmt.Errorf("freeze chunk %s %s: %w", chunkID, artifacts, ferr)
 		}
 	} else {
