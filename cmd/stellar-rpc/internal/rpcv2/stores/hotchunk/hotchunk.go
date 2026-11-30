@@ -1,9 +1,11 @@
 // Package hotchunk implements decision (a): the per-chunk hot tier is ONE
 // RocksDB holding the union of every hot data type's CFs (ledger + 3 events + 1
 // txhash), and each ledger commits as ONE atomic synced WriteBatch
-// across ALL of them — so a ledger is fully present or fully absent, with a
+// across all of them but the events index — so a ledger is fully present or fully absent, with a
 // SINGLE per-chunk last-committed ledger (max committed seq, from the ledgers CF's last key)
-// and no per-store frontiers / min-of-three. The three typed facades
+// and no per-store frontiers / min-of-three. The events index is sealed into its CF a slab
+// at a time, and the events after the last sealed slab are indexed again when the DB opens.
+// The three typed facades
 // (ledger/txhash/the event store HotStore) are composed over the shared store via
 // NewWithStore; their write paths queue Puts into the one shared batch. A
 // read-only open composes a ledgers-only view without the events facade (see
@@ -340,10 +342,10 @@ type LedgerReport struct {
 	CloseTime int64
 }
 
-// IngestLedger commits ONE ledger as a SINGLE atomic synced WriteBatch across all
-// hot CFs (decision (a)): queue ledgers, txhash, and events rows into one
-// BatchWriter, commit once, and only then apply the events in-memory index/offsets
-// update.
+// IngestLedger commits ONE ledger as a SINGLE atomic synced WriteBatch across every
+// hot CF but the events index (decision (a)): queue ledgers, txhash, and events data
+// and offsets rows into one BatchWriter, commit once, and only then apply the events
+// in-memory index/offsets update.
 //
 // txParts is the caller's ExtractLedgerTxParts output for lcmView. The walk
 // lives one level up (HotService.Ingest) because its output feeds BOTH this

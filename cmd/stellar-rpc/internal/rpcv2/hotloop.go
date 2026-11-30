@@ -22,7 +22,7 @@ import (
 
 // The hot-DB ingestion loop (decision (a)). One goroutine consumes a single
 // sequence-validated ledger stream into the per-chunk shared multi-CF hot DB,
-// committing each ledger as one atomic synced WriteBatch across all CFs. It keeps
+// committing each ledger as one atomic synced WriteBatch across every CF but the events index. It keeps
 // NO progress variable — the last synced batch IS the last-committed ledger,
 // re-derived at startup. Its only coupling to the lifecycle is the boundary
 // signal: at each boundary it publishes the just-completed chunk id.
@@ -183,7 +183,7 @@ func runIngestionLoop(ctx context.Context, cfg ingestionLoopConfig) error {
 			return fmt.Errorf("ingestion stream: %w", verr)
 		}
 
-		// One atomic synced WriteBatch across all hot CFs (via hotDB.IngestLedger).
+		// One atomic synced WriteBatch across every hot CF but the events index (via hotDB.IngestLedger).
 		view := xdr.LedgerCloseMetaView(raw)
 		start := time.Now()
 		res, ierr := hotService.Ingest(seq, view)
