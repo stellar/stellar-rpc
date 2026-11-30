@@ -37,7 +37,6 @@ import (
 // the single source of truth and --config-path stays required.
 type Config struct {
 	Service     ServiceConfig     `toml:"service"`
-	Simulation  SimulationConfig  `toml:"simulation"`
 	Retention   RetentionConfig   `toml:"retention"`
 	Storage     StorageConfig     `toml:"storage"`
 	Backfill    BackfillConfig    `toml:"backfill"`
@@ -91,11 +90,15 @@ type ServiceConfig struct {
 	Methods MethodsConfig `toml:"methods"`
 }
 
-// SimulationConfig is [simulation] — the pool of worker processes that runs
-// simulateTransaction, sized once at startup. The table is new in v2 and named
-// after the method; its keys keep the ends of v1's preflight-* names
-// (--simulation.worker_count is v1's --preflight-worker-count).
-type SimulationConfig struct {
+// SimulateTransactionMethodConfig extends MethodConfig for simulateTransaction
+// with the pool of worker processes that runs its simulations, sized once at
+// startup. The pool keys keep the ends of v1's preflight-* names
+// (worker_count is v1's preflight-worker-count). Like the other
+// method-specific keys, they have no methods-wide default tier.
+type SimulateTransactionMethodConfig struct {
+	QueueLimit           *uint          `toml:"queue_limit"`
+	MaxExecutionDuration *time.Duration `toml:"max_execution_duration"`
+
 	// WorkerCount is how many worker processes run preflights concurrently; >= 1.
 	// Default GOMAXPROCS.
 	WorkerCount *uint `toml:"worker_count"`
@@ -161,9 +164,9 @@ type MethodsConfig struct {
 	// The three methods that read current ledger state through captive core
 	// rather than this daemon's stores (#884). Their serving knobs belong here;
 	// the core ports they reach over live in [captive_core].
-	SendTransaction     MethodConfig `toml:"sendTransaction"`
-	SimulateTransaction MethodConfig `toml:"simulateTransaction"`
-	GetLedgerEntries    MethodConfig `toml:"getLedgerEntries"`
+	SendTransaction     MethodConfig                    `toml:"sendTransaction"`
+	SimulateTransaction SimulateTransactionMethodConfig `toml:"simulateTransaction"`
+	GetLedgerEntries    MethodConfig                    `toml:"getLedgerEntries"`
 }
 
 // MethodConfig is one method's serving knobs: the per-method request backlog
@@ -266,7 +269,7 @@ type StorageConfig struct {
 // enclosing [backfill] table makes the _config suffix redundant.
 type BackfillConfig struct {
 	// Concurrent task-slot count for bulk backfill; >= 1. Default GOMAXPROCS.
-	// Named like [simulation].worker_count.
+	// Named like [service.methods.simulateTransaction].worker_count.
 	WorkerCount *int `toml:"worker_count"`
 
 	// Per-task retries before the daemon aborts; >= 0 (0 = run once). Default
@@ -653,10 +656,11 @@ func (cfg Config) WithDefaults() Config {
 	fillUint(&svc.MaxTotalResponseBytes, DefaultMaxTotalResponseBytes)
 	fillUint32(&svc.Methods.GetFeeStats.ClassicRetentionWindow, DefaultClassicRetentionWindow)
 	fillUint32(&svc.Methods.GetFeeStats.SorobanRetentionWindow, DefaultSorobanRetentionWindow)
-	fillUint(&cfg.Simulation.WorkerCount, UsableCPUs())
-	fillUint(&cfg.Simulation.WorkerQueueSize, max(UsableCPUs(), *svc.MaxRequestBatchSize))
-	fillBool(&cfg.Simulation.EnableDebug, DefaultSimulationEnableDebug)
-	fillUint(&cfg.Simulation.MemoryLimit, 0)
+	sim := &svc.Methods.SimulateTransaction
+	fillUint(&sim.WorkerCount, UsableCPUs())
+	fillUint(&sim.WorkerQueueSize, max(UsableCPUs(), *svc.MaxRequestBatchSize))
+	fillBool(&sim.EnableDebug, DefaultSimulationEnableDebug)
+	fillUint(&sim.MemoryLimit, 0)
 
 	// The port fills FIRST, so setting only http_port moves url with it.
 	ing := &cfg.CaptiveCore

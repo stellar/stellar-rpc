@@ -110,7 +110,7 @@ func TestValidateConfig_AcceptsTheMinimumSimulationMemoryLimit(t *testing.T) {
 	cat, _ := testCatalog(t)
 	cfg := validCfg(4, 3, "genesis")
 	minimum := uint(limits.MinSimulationMemoryLimit)
-	cfg.Simulation.MemoryLimit = &minimum
+	cfg.Service.Methods.SimulateTransaction.MemoryLimit = &minimum
 	_, err := callValidate(t, cfg, cat, downTip())
 	require.NoError(t, err)
 }
@@ -264,20 +264,20 @@ func TestValidateConfig_RejectsMalformedService(t *testing.T) {
 		},
 		{
 			"zero preflight worker_count",
-			func(c *config.Config) { c.Simulation.WorkerCount = uintPtr(0) },
-			"[simulation].worker_count",
+			func(c *config.Config) { c.Service.Methods.SimulateTransaction.WorkerCount = uintPtr(0) },
+			"[service.methods.simulateTransaction].worker_count",
 		},
 		{
 			"zero preflight worker_queue_size",
-			func(c *config.Config) { c.Simulation.WorkerQueueSize = uintPtr(0) },
-			"[simulation].worker_queue_size",
+			func(c *config.Config) { c.Service.Methods.SimulateTransaction.WorkerQueueSize = uintPtr(0) },
+			"[service.methods.simulateTransaction].worker_queue_size",
 		},
 		{
 			"memory_limit below the minimum",
 			func(c *config.Config) {
-				c.Simulation.MemoryLimit = uintPtr(limits.MinSimulationMemoryLimit - 1)
+				c.Service.Methods.SimulateTransaction.MemoryLimit = uintPtr(limits.MinSimulationMemoryLimit - 1)
 			},
-			"[simulation].memory_limit must be 0 or at least 16000000 bytes",
+			"[service.methods.simulateTransaction].memory_limit must be 0 or at least 16000000 bytes",
 		},
 	}
 	for _, tc := range tests {

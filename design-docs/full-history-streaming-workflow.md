@@ -72,18 +72,10 @@ Every TOML leaf is also settable from the command line:
 - Every method: `queue_limit` and `max_execution_duration`. v1's defaults: 1000 / 5s, except getFeeStats's queue is 100, getLedgers/getEvents get 10s, and sendTransaction (500) / simulateTransaction (100) get 15s.
 - The three paginated methods (getTransactions, getLedgers, getEvents) add `max_limit` / `default_limit`. Two deliberate breaks from v1's page sizes (TODO: revisit under the v2 benchmarking epic): getEvents max is 1000 (the v2 API's spec constant, not v1's 10000), and getLedgers is 20/5 (one item is a full ledger's meta — megabytes each — so v1's 200/50 could produce >100MB responses).
 - getHealth adds `max_healthy_ledger_latency` (default `"30s"`).
+- simulateTransaction adds its worker pool, sized once at startup. The keys keep the ends of v1's `preflight-*` names: `worker_count` (default `GOMAXPROCS`), `worker_queue_size` (default the larger of `GOMAXPROCS` and `max_request_batch_size`), `enable_debug` (default `true`), and `memory_limit` (default `0`, meaning 8 times the network's per-transaction memory limit; any other value must be at least 16000000).
 - getFeeStats adds `classic_retention_window` (default `10`) and `soroban_retention_window` (default `50`): the sizes, in ledgers (1..1000), of its in-memory fee windows. Live ingestion feeds them (#881), so they size ingestion-time memory rather than request handling.
 - Bare `queue_limit` / `max_execution_duration` keys directly on `[service.methods]` form an optional methods-wide default tier: per-method value → wide default → compiled default.
 - Not here: `friendbot_url`, which arrives with the getNetwork handler.
-
-**[simulation]** — simulateTransaction's worker pool, sized once at startup. The table is new in v2; the keys keep the ends of v1's `preflight-*` names:
-
-| Key | Type | Default | Description |
-|---|---|---|---|
-| `worker_count` | uint | `GOMAXPROCS` | Concurrent preflights; >= 1. |
-| `worker_queue_size` | uint | `GOMAXPROCS` | Requests that may wait for a free worker; >= 1. |
-| `memory_limit` | uint | `0` | Most heap memory, in bytes, the simulation library may hold in a worker; 0 means 8 times the network's per-transaction memory limit, and any other value must be at least 16000000. Plan for about this limit + 128 MiB per worker. |
-| `enable_debug` | bool | `true` | Diagnostic events in simulateTransaction responses. |
 
 **[retention]** — the two inputs to the retention floor; the effective floor is the higher of the two:
 

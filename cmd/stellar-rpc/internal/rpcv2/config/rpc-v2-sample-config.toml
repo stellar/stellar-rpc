@@ -166,19 +166,11 @@ soroban_retention_window = 50
 #queue_limit = 500
 #max_execution_duration = "15s"
 
+# simulateTransaction also has its worker pool.
 [service.methods.simulateTransaction]
 #queue_limit = 100
 #max_execution_duration = "15s"
-
-[service.methods.getLedgerEntries]
-#queue_limit = 1000
-#max_execution_duration = "5s"
-
-# -----------------------------------------------------------------------------
-# [simulation]: the simulateTransaction worker pool
-# -----------------------------------------------------------------------------
-[simulation]
-# Concurrent preflights, and how many more may wait for a worker before new
+# Concurrent simulations, and how many more may wait for a worker before new
 # requests are rejected. The worker count defaults to the number of CPUs the
 # process may use, and the queue to the larger of that and
 # [service].max_request_batch_size, since the calls of one batch start at once.
@@ -192,6 +184,10 @@ enable_debug = false
 # other value must be at least 16000000. Plan for about this limit + 128 MiB
 # per worker.
 #memory_limit = 0
+
+[service.methods.getLedgerEntries]
+#queue_limit = 1000
+#max_execution_duration = "5s"
 
 # -----------------------------------------------------------------------------
 # [backfill]: downloading history into local storage

@@ -91,7 +91,7 @@ func validateForm(cfg config.Config) error {
 	if err := validateCaptiveCore(cfg.CaptiveCore); err != nil {
 		return err
 	}
-	if err := validateSimulation(cfg.Simulation); err != nil {
+	if err := validateSimulation(cfg.Service.Methods.SimulateTransaction); err != nil {
 		return err
 	}
 	return validateService(cfg.Service)
@@ -321,18 +321,19 @@ func validateService(svc config.ServiceConfig) error {
 	return validateFeeWindows(svc.Methods.GetFeeStats)
 }
 
-// validateSimulation form-validates [simulation]. Zero workers means
-// nothing picks requests up; a zero queue means the pool is full from the start.
+// validateSimulation form-validates simulateTransaction's worker pool. Zero
+// workers means nothing picks requests up; a zero queue means the pool is full
+// from the start.
 // Either rejects every simulateTransaction.
-func validateSimulation(p config.SimulationConfig) error {
+func validateSimulation(p config.SimulateTransactionMethodConfig) error {
 	if *p.WorkerCount < 1 {
-		return errors.New("[simulation].worker_count must be >= 1")
+		return errors.New("[service.methods.simulateTransaction].worker_count must be >= 1")
 	}
 	if *p.WorkerQueueSize < 1 {
-		return errors.New("[simulation].worker_queue_size must be >= 1")
+		return errors.New("[service.methods.simulateTransaction].worker_queue_size must be >= 1")
 	}
 	return limits.ValidateSimulationMemoryLimit(
-		"[simulation].memory_limit", uint64(*p.MemoryLimit))
+		"[service.methods.simulateTransaction].memory_limit", uint64(*p.MemoryLimit))
 }
 
 func validatePaginatedMethods(m config.MethodsConfig) error {

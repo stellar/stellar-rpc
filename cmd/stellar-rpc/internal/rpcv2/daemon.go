@@ -271,7 +271,7 @@ func runDaemonWith(ctx context.Context, configPath string, opts daemonOptions) e
 	logger.WithFields(supportlog.F{
 		"core_url":             cfg.CaptiveCore.URL,
 		keyCoreHTTPQueryPort:   deref(cfg.CaptiveCore.HTTPQueryPort),
-		"preflight_workers":    deref(cfg.Simulation.WorkerCount),
+		"preflight_workers":    deref(cfg.Service.Methods.SimulateTransaction.WorkerCount),
 		"stellar_core_version": coreDaemon.CoreVersion(),
 	}).Info("wired the captive-core-backed endpoints")
 
@@ -416,12 +416,12 @@ func startConfig(
 }
 
 // newPreflightPool starts simulateTransaction's worker pool, sized by
-// [simulation]. The caller owns Close. networkPassphrase is empty only
+// [service.methods.simulateTransaction]. The caller owns Close. networkPassphrase is empty only
 // for an injected (test) opener, where nothing reaches the pool anyway.
 func newPreflightPool(
 	cfg config.Config, coreDaemon *corestate.Daemon, networkPassphrase string, logger *supportlog.Entry,
 ) *preflight.WorkerPool {
-	p := cfg.Simulation
+	p := cfg.Service.Methods.SimulateTransaction
 	return preflight.NewPreflightWorkerPool(preflight.WorkerPoolConfig{
 		Daemon:             coreDaemon,
 		WorkerCount:        deref(p.WorkerCount),
