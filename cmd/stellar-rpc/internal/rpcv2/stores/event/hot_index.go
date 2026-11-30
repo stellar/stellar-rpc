@@ -195,6 +195,9 @@ func (x *hotIndex) lookup(ctx context.Context, terms []Term, window IDRange) ([]
 	if err := x.orSealed(ctx, keys, first, min(last+1, inMemory[0].slab), out); err != nil {
 		return nil, IDRange{}, err
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, IDRange{}, err
+	}
 	for _, slab := range inMemory {
 		if slab.slab < first || slab.slab > last {
 			continue
