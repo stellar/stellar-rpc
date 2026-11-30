@@ -260,8 +260,10 @@ type StorageConfig struct {
 	Hot         string `toml:"hot"`          // per-chunk hot RocksDB root
 }
 
-// BackfillConfig is [backfill] plus the nested [backfill.datastore_config] and
-// [backfill.buffered_storage_backend_config], which keep v1's table names.
+// BackfillConfig is [backfill] plus the nested [backfill.datastore] and
+// [backfill.buffered_storage_backend]. Those two hold v1's
+// [datastore_config] and [buffered_storage_backend_config] keys; the
+// enclosing [backfill] table makes the _config suffix redundant.
 type BackfillConfig struct {
 	// Concurrent task-slot count for bulk backfill; >= 1. Default GOMAXPROCS.
 	// Named like [simulation].worker_count.
@@ -274,15 +276,15 @@ type BackfillConfig struct {
 	// DataStore is the bulk ledger source. An empty Type means no lake — backfill
 	// then replays through captive core from the history archives; otherwise any
 	// SDK datastore type is accepted.
-	DataStore DataStoreConfig `toml:"datastore_config"`
+	DataStore DataStoreConfig `toml:"datastore"`
 
 	// BufferedStorageBackend tunes the buffered-storage stream over DataStore.
-	BufferedStorageBackend BufferedStorageBackendConfig `toml:"buffered_storage_backend_config"`
+	BufferedStorageBackend BufferedStorageBackendConfig `toml:"buffered_storage_backend"`
 }
 
-// DataStoreConfig is [backfill.datastore_config] — the bulk ledger source. The
-// table and key names match v1's [datastore_config] and the SDK's datastore.DataStoreConfig, but the struct is a mirror
-// rather than the SDK type itself: the SDK struct carries extra untagged fields
+// DataStoreConfig is [backfill.datastore] — the bulk ledger source. The key
+// names match v1's [datastore_config] and the SDK's datastore.DataStoreConfig,
+// but the struct is a mirror rather than the SDK type itself: the SDK struct carries extra untagged fields
 // (NetworkPassphrase, Compression), and go-toml matches untagged exported
 // fields by name, so embedding it would silently admit those as file keys. In
 // particular the network passphrase must never come from this file — the
@@ -300,16 +302,16 @@ type DataStoreConfig struct {
 	Schema DataStoreSchemaConfig `toml:"schema"`
 }
 
-// DataStoreSchemaConfig is [backfill.datastore_config.schema] — how the lake's
+// DataStoreSchemaConfig is [backfill.datastore.schema] — how the lake's
 // ledger files are laid out. Must match how the lake was exported.
 type DataStoreSchemaConfig struct {
 	LedgersPerFile    uint32 `toml:"ledgers_per_file"`
 	FilesPerPartition uint32 `toml:"files_per_partition"`
 }
 
-// SDKConfig converts the [backfill.datastore_config] section into the SDK's
-// config type. networkPassphrase is the one read back from the captive-core file (empty
-// = unknown, e.g. an injected test core): when non-empty, the SDK compares it
+// SDKConfig converts the [backfill.datastore] section into the SDK's config
+// type. networkPassphrase is the one read back from the captive-core file
+// (empty = unknown, e.g. an injected test core): when non-empty, the SDK compares it
 // against the lake's manifest and refuses a lake exported from a different
 // network.
 func (d DataStoreConfig) SDKConfig(networkPassphrase string) datastore.DataStoreConfig {
@@ -324,10 +326,10 @@ func (d DataStoreConfig) SDKConfig(networkPassphrase string) datastore.DataStore
 	}
 }
 
-// BufferedStorageBackendConfig is [backfill.buffered_storage_backend_config] —
+// BufferedStorageBackendConfig is [backfill.buffered_storage_backend] —
 // tuning for the buffered-storage stream that downloads ledger objects from
-// [backfill.datastore_config] during backfill. The table and key names match
-// v1's [buffered_storage_backend_config] and the SDK's
+// [backfill.datastore] during backfill. The key names match v1's
+// [buffered_storage_backend_config] and the SDK's
 // ledgerbackend.BufferedStorageBackendConfig. It mirrors the SDK type rather
 // than embedding it so the fields can be pointers: an absent key is then
 // distinguishable from an explicit zero (retry_limit = 0 genuinely disables
@@ -358,7 +360,7 @@ type BufferedStorageBackendConfig struct {
 	RetryWait *time.Duration `toml:"retry_wait"`
 }
 
-// SDKConfig converts the resolved [backfill.buffered_storage_backend_config]
+// SDKConfig converts the resolved [backfill.buffered_storage_backend]
 // section into the SDK's config type. Call it only after WithDefaults, when
 // every field is non-nil.
 func (b BufferedStorageBackendConfig) SDKConfig() ledgerbackend.BufferedStorageBackendConfig {

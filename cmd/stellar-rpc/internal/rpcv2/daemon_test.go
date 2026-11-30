@@ -649,7 +649,7 @@ func TestResolveCore_InjectedOpenerServesBothRoles(t *testing.T) {
 // buildBackfillBackend — the no-lake (no datastore) paths.
 // ---------------------------------------------------------------------------
 
-// With neither [backfill.datastore_config] nor an archive pool, buildBackfillBackend
+// With neither [backfill.datastore] nor an archive pool, buildBackfillBackend
 // returns no backend (runDaemonWith then fails startup).
 func TestBuildBackfillBackend_NoSourcesNoBackend(t *testing.T) {
 	cfg := config.Config{}.WithDefaults()
@@ -768,7 +768,7 @@ func writeFileArchive(t *testing.T, currentLedger uint32) string {
 	return "file://" + dir
 }
 
-// #833 acceptance: a no-lake daemon (no [backfill.datastore_config]) with history
+// #833 acceptance: a no-lake daemon (no [backfill.datastore]) with history
 // archives BACKFILLS — a below-now floor is fillable through captive core, not
 // just pinnable. Boots the real entrypoint with a genesis floor, a file://
 // archive whose root HAS covers chunk 0 (the REAL pool construction and frontier

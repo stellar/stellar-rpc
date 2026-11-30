@@ -56,13 +56,13 @@ hot = "/mnt/hot"
 worker_count = 8
 retry_limit = 5
 
-[backfill.datastore_config]
+[backfill.datastore]
 type = "GCS"
 
-[backfill.datastore_config.params]
+[backfill.datastore.params]
 destination_bucket_path = "my-bucket/ledgers"
 
-[backfill.buffered_storage_backend_config]
+[backfill.buffered_storage_backend]
 buffer_size = 2000
 num_workers = 40
 
@@ -79,10 +79,10 @@ const minimalValidConfig = `
 [storage]
 data_path = "/data"
 
-[backfill.datastore_config]
+[backfill.datastore]
 type = "GCS"
 
-[backfill.datastore_config.params]
+[backfill.datastore.params]
 destination_bucket_path = "bucket/path"
 
 [captive_core]
@@ -167,7 +167,7 @@ func TestWithDefaults_FillsEveryPointerLeaf(t *testing.T) {
 
 func TestDecodeConfig_RejectsPassphraseUnderDatastore(t *testing.T) {
 	_, err := DecodeConfig([]byte(`
-[backfill.datastore_config]
+[backfill.datastore]
 type = "GCS"
 NetworkPassphrase = "oops"
 `))
@@ -191,7 +191,7 @@ func TestDataStoreConfig_SDKConfigCarriesPassphrase(t *testing.T) {
 }
 
 func TestParseConfig_ExplicitZeroBSBMaxRetriesSurvives(t *testing.T) {
-	cfg, err := ParseConfig([]byte(minimalValidConfig + "\n[backfill.buffered_storage_backend_config]\nretry_limit = 0\n"))
+	cfg, err := ParseConfig([]byte(minimalValidConfig + "\n[backfill.buffered_storage_backend]\nretry_limit = 0\n"))
 	require.NoError(t, err)
 
 	assert.Zero(t, *cfg.Backfill.BufferedStorageBackend.RetryLimit)
@@ -458,7 +458,7 @@ config_path = "/cc"
 			text: `
 [storage]
 data_path = "/d"
-[backfill.buffered_storage_backend_config]
+[backfill.buffered_storage_backend]
 bucket_path = "b/p"
 bufer_size = 10
 [captive_core]

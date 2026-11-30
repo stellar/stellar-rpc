@@ -305,12 +305,12 @@ func TestValidateConfig_RejectsMalformedBSB(t *testing.T) {
 		{
 			"zero buffer_size",
 			func(c *config.Config) { c.Backfill.BufferedStorageBackend.BufferSize = uint32Ptr(0) },
-			"[backfill.buffered_storage_backend_config].buffer_size",
+			"[backfill.buffered_storage_backend].buffer_size",
 		},
 		{
 			"zero num_workers",
 			func(c *config.Config) { c.Backfill.BufferedStorageBackend.NumWorkers = uint32Ptr(0) },
-			"[backfill.buffered_storage_backend_config].num_workers",
+			"[backfill.buffered_storage_backend].num_workers",
 		},
 		{
 			// The nanosecond trap again: retry_wait = 10 decodes as 10ns.
@@ -329,14 +329,14 @@ func TestValidateConfig_RejectsMalformedBSB(t *testing.T) {
 		{
 			"negative buffer_bytes",
 			func(c *config.Config) { c.Backfill.BufferedStorageBackend.BufferBytes = int64Ptr(-1) },
-			"[backfill.buffered_storage_backend_config].buffer_bytes",
+			"[backfill.buffered_storage_backend].buffer_bytes",
 		},
 		{
 			// There is no off switch; zero would silently mean "cap off" at the
 			// SDK, which is the configuration that caused #895.
 			"zero buffer_bytes",
 			func(c *config.Config) { c.Backfill.BufferedStorageBackend.BufferBytes = int64Ptr(0) },
-			"[backfill.buffered_storage_backend_config].buffer_bytes",
+			"[backfill.buffered_storage_backend].buffer_bytes",
 		},
 	}
 	for _, tc := range tests {

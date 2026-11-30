@@ -49,7 +49,7 @@ Every TOML leaf is also settable from the command line:
 - One flag per leaf, named by its dotted TOML path: `--storage.data_path`, `--service.methods.getLedgers.queue_limit`.
 - The flag set is derived from the config structs by reflection, so it can never drift from the file schema.
 - Precedence: specificity beats source; within a tier, a set flag beats the file; compiled defaults are the last tier.
-- Map-valued keys merge per entry (`--backfill.datastore_config.params=region=x` sets one param and keeps the file's others); list-valued keys are replaced wholesale.
+- Map-valued keys merge per entry (`--backfill.datastore.params=region=x` sets one param and keeps the file's others); list-valued keys are replaced wholesale.
 - `--config-path` stays required — the file is the source of truth, flags are one-off overrides.
 - No environment variables.
 
@@ -112,12 +112,12 @@ Every TOML leaf is also settable from the command line:
 | `worker_count` | int | `GOMAXPROCS` | Concurrent task slots for backfill. |
 | `retry_limit` | int | `3` | Retries per backfill task, after the first attempt, before the task fails the run. |
 
-**[backfill.datastore_config]** — the bulk ledger source (`type`, `params`, `schema.ledgers_per_file`, `schema.files_per_partition`; table and key names match v1's `[datastore_config]` and the SDK's `datastore.DataStoreConfig`):
+**[backfill.datastore]** — the bulk ledger source (`type`, `params`, `schema.ledgers_per_file`, `schema.files_per_partition`; key names match v1's `[datastore_config]` and the SDK's `datastore.DataStoreConfig`):
 
 - Any SDK datastore (GCS, S3, Filesystem) works. Optional: an empty `type` means no lake, and backfill replays through captive core from the history archives instead.
 - The network passphrase is deliberately not a key here: the daemon copies it from the captive-core file at startup, and when the lake carries a manifest the SDK verifies the lake was exported from the same network — a wrong-network lake fails startup. A manifest-less lake skips the check, but its `schema` must then be set in the config (the SDK needs one of the two).
 
-**[backfill.buffered_storage_backend_config]** — tuning for the buffered-storage stream that downloads ledger objects from the datastore. Optional:
+**[backfill.buffered_storage_backend]** — tuning for the buffered-storage stream that downloads ledger objects from the datastore. Optional:
 
 | Key | Type | Default | Description |
 |---|---|---|---|
