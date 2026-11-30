@@ -39,8 +39,8 @@ const freezeCtxEvery = 1024
 // wrote. store may be open read-only. unsealed returns the events of the
 // ledgers from a ledger on, which no sealed window holds. secret is
 // the chunk's cold index secret, ColdIndexSecret(catalogSecret, chunkID),
-// which the hot index files its terms under; a secret the hot index was not
-// built under is refused before anything is written. opts tunes the pack
+// which the hot index files its terms under. Once the hot index has sealed a
+// slab, a secret it was not built under is refused before any file is written. opts tunes the pack
 // writers as the walk does. The scans bypass the block cache, so the freeze
 // does not evict what the chunk is still serving.
 func FreezeColdFromStore(

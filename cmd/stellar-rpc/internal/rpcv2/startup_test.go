@@ -109,7 +109,8 @@ func startTestConfig(
 		Endpoint:   "127.0.0.1:0",
 	}
 	if recordPlan != nil {
-		cfg.runBackfill = func(_ context.Context, _ backfill.ExecConfig, lo, hi chunk.ID) error {
+		cfg.runBackfill = func(_ context.Context, exec backfill.ExecConfig, lo, hi chunk.ID) error {
+			assert.Nil(t, exec.Process.FreezeCopyLimit, "the startup catch-up copies at full speed")
 			recordPlan.record(lo, hi)
 			return nil
 		}

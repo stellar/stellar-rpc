@@ -108,8 +108,8 @@ func (w *ColdWriter) AppendLedger(seq uint32, ledgerBytes []byte) error {
 }
 
 // AppendCompressedLedger appends one ledger as the hot store compressed it,
-// on a PreCompressed writer. The frame's header is checked, so a frame the
-// cold reader would reject fails here.
+// on a PreCompressed writer. The frame's header is checked, so a frame whose
+// header the cold reader would reject fails here.
 func (w *ColdWriter) AppendCompressedLedger(seq uint32, frame []byte) error {
 	if !w.preCompressed {
 		return fmt.Errorf("cold %q: AppendCompressedLedger on a writer that compresses", w.path)

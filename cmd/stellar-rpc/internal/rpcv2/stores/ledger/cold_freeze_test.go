@@ -4,6 +4,7 @@ import (
 	"context"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"golang.org/x/time/rate"
@@ -29,6 +30,19 @@ func TestFreezeColdFromStore_RefusesAGapAndAShortChunk(t *testing.T) {
 		_, err := FreezeColdFromStore(context.Background(), c, store, path, ColdWriterOptions{}, nil)
 		require.ErrorContains(t, err, tc.want)
 	}
+}
+
+// A freeze cancelled while it waits on its copy limit stops and leaves no pack.
+func TestFreezeColdFromStore_CancelledWhileLimited(t *testing.T) {
+	chunkID := chunk.ID(0)
+	hot, store := openTestHotStoreAt(t, t.TempDir())
+	require.NoError(t, addLedgers(hot, Entry{Seq: chunkID.FirstLedger(), Bytes: []byte("ledger")}))
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(20*time.Millisecond, cancel)
+	path := filepath.Join(t.TempDir(), "x.pack")
+	_, err := FreezeColdFromStore(ctx, chunkID, store, path, ColdWriterOptions{}, rate.NewLimiter(1, 1))
+	require.ErrorIs(t, err, context.Canceled)
+	require.NoFileExists(t, path)
 }
 
 // A ledger bigger than the limit's burst is waited for in burst-sized steps,

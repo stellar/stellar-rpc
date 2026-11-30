@@ -276,7 +276,8 @@ func Decode(dst, src []byte) ([]byte, error) {
 // Decompressor reads back and that carries its own integrity check: no
 // dictionary, a content checksum, and a recorded content size of at most
 // MaxUint32. A copy of compressed bytes into another store checks this, so a
-// frame the reader would reject fails the copy rather than a later read.
+// frame whose header the reader would reject fails the copy rather than a
+// later read.
 func FrameHeaderValid(src []byte) error {
 	const dictIDMask, checksumFlag = 0x03, 0x04 // Frame_Header_Descriptor bits (RFC 8878)
 	if len(src) < 5 || binary.LittleEndian.Uint32(src) != C.ZSTD_MAGICNUMBER {

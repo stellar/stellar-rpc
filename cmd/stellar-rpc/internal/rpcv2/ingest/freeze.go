@@ -23,8 +23,10 @@ import (
 // hold each artifact's content in its final form, so every artifact is a
 // copy or a merge of them, and only the ledgers after the last tx-hash and
 // event data seals are decompressed and extracted again. The artifacts are
-// WriteColdChunk's bytes, and so are the metrics and the failure semantics:
-// the first error stops the freeze, and a retry overwrites what it left.
+// WriteColdChunk's bytes, and so are the failure semantics: the first error
+// stops the freeze, and a retry overwrites what it left. It reports
+// ColdIngest and ColdChunkTotal as the walk does, with each part's whole run
+// as its finalize stage.
 // The ledger copy's reads wait on copyLimit if it is set.
 func FreezeColdChunk(
 	ctx context.Context,
@@ -36,7 +38,7 @@ func FreezeColdChunk(
 	cfg Config,
 	copyLimit *rate.Limiter,
 ) error {
-	if err := cfg.validate(); err != nil {
+	if err := cfg.validate(dirs); err != nil {
 		return err
 	}
 	sink = orNop(sink)
@@ -48,9 +50,6 @@ func FreezeColdChunk(
 	}
 	logger.Debugf("freeze chunk %d [%d, %d] from its hot DB", uint32(chunkID), chunkID.FirstLedger(), chunkID.LastLedger())
 	if cfg.Ledgers {
-		if dirs.LedgerPack == "" {
-			return errors.New("ingest: ledgers enabled but its ColdDirs path is empty")
-		}
 		if err := freezeArm(sink, dataTypeLedgers, func() (int, error) {
 			return db.FreezeLedgersCold(ctx, dirs.LedgerPack, ledger.ColdWriterOptions{
 				Concurrency:  coldEncoderConcurrency,
@@ -61,9 +60,6 @@ func FreezeColdChunk(
 		}
 	}
 	if cfg.Txhash {
-		if dirs.TxhashBin == "" {
-			return errors.New("ingest: txhash enabled but its ColdDirs path is empty")
-		}
 		if err := freezeArm(sink, dataTypeTxhash, func() (int, error) {
 			n, err := db.FreezeTxhashCold(ctx, dirs.TxhashBin, [stores.SecretLen]byte(cfg.TxhashSecret),
 				cfg.TxhashPayloadBase, coldBytesPerSync)
@@ -75,9 +71,6 @@ func FreezeColdChunk(
 		}
 	}
 	if cfg.Events {
-		if dirs.Events.Data == "" || dirs.Events.Index == "" {
-			return errors.New("ingest: events enabled but its ColdDirs path is empty")
-		}
 		if err := freezeArm(sink, dataTypeEvents, func() (int, error) {
 			n, err := db.FreezeEventsCold(ctx, dirs.Events, [stores.SecretLen]byte(cfg.EventsSecret),
 				event.ColdWriterOptions{Concurrency: coldEncoderConcurrency, BytesPerSync: coldBytesPerSync})

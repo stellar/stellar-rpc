@@ -83,7 +83,7 @@ func WriteColdChunk(
 	sink MetricSink,
 	cfg Config,
 ) (err error) {
-	if verr := cfg.validate(); verr != nil {
+	if verr := cfg.validate(dirs); verr != nil {
 		return verr
 	}
 	sink = orNop(sink)

@@ -285,7 +285,7 @@ The resulting bitmap contains the event IDs matching the term, over the range th
 ```
 1. Start new hot segment immediately.
 
-2. Copy the hot segment's events, which the hot store holds in events.pack's wire format, into cold events.pack with offset index and ledger offset array embedded. The sealed data windows are copied from the column family. The events after them are derived from their ledgers again, one ledger at a time, as a restart derives them.
+2. Copy the hot segment's events, which the hot store holds in events.pack's wire format, into cold events.pack with offset index and ledger offset array embedded. The sealed data windows are copied from the column family. The events after them are derived from their ledgers again, as a restart derives them.
 
 3. Build the index from the hot index: each sealed slab is already in a spilled run's form, so it becomes a run as it is; the events after the last sealed slab are indexed again from their data; then the runs merge into index.hash and index.pack as in backfill (§13). The files are the bytes backfill writes for the segment.
 

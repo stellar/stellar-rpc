@@ -39,18 +39,14 @@ type coldChunk struct {
 	sink    MetricSink
 }
 
-// openColdChunk opens one cold writer per enabled type at its resolved path —
-// the single definition site of the canonical ledgers→txhash→events order and
-// the build rollback. An enabled type with an empty ColdDirs path is a config
-// error. On any failure the already-opened writers are closed. Nothing is
-// reported to the sink for them (see report).
+// openColdChunk opens one cold writer per enabled type at its resolved path,
+// in the canonical ledgers→txhash→events order, and owns the build rollback:
+// on any failure the already-opened writers are closed. Nothing is reported to
+// the sink for them (see report).
 func openColdChunk(dirs ColdDirs, chunkID chunk.ID, sink MetricSink, cfg Config) (*coldChunk, error) {
 	cc := &coldChunk{sink: sink}
 	fail := func(err error) (*coldChunk, error) { return nil, errors.Join(err, cc.close()) }
 	if cfg.Ledgers {
-		if dirs.LedgerPack == "" {
-			return fail(errors.New("ingest: ledgers enabled but its ColdDirs path is empty"))
-		}
 		w, err := newLedgerCold(dirs.LedgerPack, chunkID, sink)
 		if err != nil {
 			return fail(fmt.Errorf("open ledgers cold writer: %w", err))
@@ -58,9 +54,6 @@ func openColdChunk(dirs ColdDirs, chunkID chunk.ID, sink MetricSink, cfg Config)
 		cc.ledgers = w
 	}
 	if cfg.Txhash {
-		if dirs.TxhashBin == "" || dirs.TxhashRuns == "" {
-			return fail(errors.New("ingest: txhash enabled but its ColdDirs path is empty"))
-		}
 		if len(cfg.TxhashSecret) != stores.SecretLen {
 			return fail(errors.New("ingest: txhash cold writer requires a per-index secret"))
 		}
@@ -74,9 +67,6 @@ func openColdChunk(dirs ColdDirs, chunkID chunk.ID, sink MetricSink, cfg Config)
 		cc.txhash = w
 	}
 	if cfg.Events {
-		if dirs.Events.Data == "" || dirs.Events.Index == "" || dirs.Events.Scratch == "" {
-			return fail(errors.New("ingest: events enabled but its ColdDirs path is empty"))
-		}
 		if len(cfg.EventsSecret) != stores.SecretLen {
 			return fail(errors.New("ingest: events cold writer requires a per-index secret"))
 		}
@@ -224,8 +214,8 @@ func (c *coldChunk) close() error {
 	return err
 }
 
-// Cold writers run ONLY on the batch freeze/backfill path — WriteColdChunk is
-// their sole production caller — so they opt into the packfile writer's batch
+// Cold writers run ONLY on the batch freeze/backfill path — WriteColdChunk and
+// FreezeColdChunk are their production callers — so they opt into the packfile writer's batch
 // tuning rather than the serial zero-value defaults (issue #836): parallel zstd
 // encoding plus background dirty-page writeback that smooths the final fsync.
 const (
