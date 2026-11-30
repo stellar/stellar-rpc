@@ -397,7 +397,7 @@ When populating cold segments from historical ledger data, the system writes col
 For each segment (10,000 ledgers):
 1. For each ledger:
    a. Append events to events.pack (record compression is handled internally by the packfile library).
-   b. Add the event's terms to the in-memory slab; when the next slab starts, write the slab's terms as one sorted run under `{chunk}-index.runs/` in the hot root's `scratch/` directory, in the background while the next slab fills.
+   b. Add the event's terms to the in-memory slab; when the next slab starts, write the slab's terms as one sorted run under `{chunk}-index.runs/` in the scratch root, in the background while the next slab fills.
    c. Update in-memory ledger offset array.
 
 2. At segment completion (10,000 ledgers):

@@ -117,10 +117,8 @@ type Config struct {
 	// MustExist opens read-WRITE but with create-if-missing OFF, so opening a
 	// missing or gutted DB fails instead of silently fabricating a fresh empty one
 	// — the "never auto-heal" hot-DB open under a "ready" key, a DB the filesystem
-	// should already hold. (RocksDB's env layer may still leave a stub leaf dir with
-	// a LOG file behind on the failed open; correctness holds — every retry still
-	// fails on the missing CURRENT — but no usable DB is created.) Ignored when
-	// ReadOnly is set (read-only never creates regardless).
+	// should already hold. Ignored when ReadOnly is set (read-only never creates
+	// regardless).
 	MustExist bool
 }
 

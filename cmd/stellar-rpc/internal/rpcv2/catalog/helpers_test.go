@@ -73,8 +73,8 @@ func assertEveryFileHasKey(t *testing.T, cat *Catalog, root string) {
 func keyForArtifactFile(t *testing.T, cat *Catalog, path string) (string, bool) {
 	t.Helper()
 
-	// Index file: {lo}-{hi}.idx, under the cold index root once terminal and
-	// under the hot root before; lo names the window either way.
+	// Index file: {lo}-{hi}.idx, in its window's directory under the tx-hash
+	// index root; lo names the window.
 	base := filepath.Base(path)
 	if filepath.Ext(base) == ".idx" {
 		name := strings.TrimSuffix(base, ".idx")

@@ -481,7 +481,6 @@ func TestResolvePaths_DefaultsUnderDataDir(t *testing.T) {
 	require.NoError(t, err)
 	p := cfg.ResolvePaths()
 
-	assert.Equal(t, "/data", p.DataDir)
 	assert.Equal(t, filepath.Join("/data", "catalog", "rocksdb"), p.Catalog)
 	assert.Equal(t, filepath.Join("/data", "ledgers"), p.Ledgers)
 	assert.Equal(t, filepath.Join("/data", "events", "data"), p.Events)

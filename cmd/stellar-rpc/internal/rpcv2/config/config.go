@@ -848,7 +848,6 @@ func fillDuration(p **time.Duration, v time.Duration) {
 // the {data_path}/... layout lives, so locking and store-opening agree
 // on every root.
 type Paths struct {
-	DataDir string // the data root
 	geometry.Roots
 }
 
@@ -861,7 +860,7 @@ type Paths struct {
 func (cfg Config) ResolvePaths() Paths {
 	dataDir := cfg.Storage.DataPath
 	def := geometry.NewLayout(dataDir).Roots()
-	return Paths{DataDir: dataDir, Roots: geometry.Roots{
+	return Paths{Roots: geometry.Roots{
 		Catalog:     cmp.Or(cfg.Storage.Catalog, def.Catalog),
 		Hot:         cmp.Or(cfg.Storage.Hot, def.Hot),
 		HotWAL:      cmp.Or(cfg.Storage.HotWAL, def.HotWAL),

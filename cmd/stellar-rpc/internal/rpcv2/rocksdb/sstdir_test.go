@@ -29,6 +29,7 @@ func TestNew_SSTDirHoldsTheDataFiles(t *testing.T) {
 	require.NoError(t, s.Put("written", []byte("k"), []byte("v")))
 	require.NoError(t, s.Flush())
 	require.NoError(t, s.LoadSorted("loaded", pairs("a", "b")))
+	require.NotEmpty(t, filesMatching(t, dbDir, "*.log"), "the WAL")
 	require.NoError(t, s.Close())
 
 	require.Len(t, filesMatching(t, sstDir, "*.sst"), 2, "the flushed and the loaded file")
@@ -42,17 +43,16 @@ func TestNew_SSTDirHoldsTheDataFiles(t *testing.T) {
 		reopenCfg.MustExist, reopenCfg.ReadOnly = reopen.MustExist, reopen.ReadOnly
 		reopened, err := New(reopenCfg)
 		require.NoError(t, err)
-		got, found, err := reopened.Get("loaded", []byte("a"))
-		require.NoError(t, err)
-		require.True(t, found)
-		require.Equal(t, []byte("b"), got)
+		requireValue(t, reopened, "written", "k", "v")
+		requireValue(t, reopened, "loaded", "a", "b")
 		require.NoError(t, reopened.Close())
 	}
 }
 
-// A DB whose data still sits only in the WAL lists no data file, so RocksDB
-// would open it without its data directory and recreate that directory, on
-// an unmounted volume's mount point. The open must fail instead.
+// A DB that lists no data file, like a new one or one whose data is still
+// only in its WAL, would open without its data directory and recreate that
+// directory, say on an unmounted volume's mount point. The open must fail
+// instead.
 func TestNew_MissingSSTDirFailsTheOpen(t *testing.T) {
 	root := t.TempDir()
 	dbDir, sstDir := filepath.Join(root, "db"), filepath.Join(root, "sst")

@@ -18,10 +18,11 @@ func RequireDiskMatchesCatalog(t testing.TB, cat *catalog.Catalog) {
 	t.Helper()
 	layout := cat.Layout()
 	files, dirs := namedPaths(t, cat)
-	scratchRoot := layout.ScratchRoot()
+	keyedDirParents := map[string]bool{layout.ScratchRoot(): true, layout.HotRoot(): true, layout.HotWALRoot(): true}
 	var unnamed, missing []string
 	for _, root := range layout.Roots().All() {
 		require.NoError(t, filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+			_, owned := dirs[path]
 			switch {
 			case path == root && errors.Is(err, fs.ErrNotExist):
 				return nil
@@ -31,25 +32,27 @@ func RequireDiskMatchesCatalog(t testing.TB, cat *catalog.Catalog) {
 				if _, ok := files[path]; !ok {
 					unnamed = append(unnamed, path)
 				}
-			case dirs[path] || path == layout.CatalogPath():
+			case owned || path == layout.CatalogPath():
 				return fs.SkipDir
-			case filepath.Dir(path) == scratchRoot:
+			case keyedDirParents[filepath.Dir(path)]:
 				unnamed = append(unnamed, path)
 				return fs.SkipDir
 			}
 			return nil
 		}))
 	}
-	for p, frozen := range files {
-		if _, err := os.Stat(p); frozen && err != nil {
-			missing = append(missing, p)
+	for _, named := range []map[string]bool{files, dirs} {
+		for p, mustExist := range named {
+			if _, err := os.Stat(p); mustExist && err != nil {
+				missing = append(missing, p)
+			}
 		}
 	}
 	require.Empty(t, unnamed, "INV-3: on disk, but no catalog key names it")
-	require.Empty(t, missing, "INV-3: a frozen key's file is missing")
+	require.Empty(t, missing, "INV-3: a frozen or ready key's path is missing")
 }
 
-// namedPaths are the files cat's keys name, each true if its key is frozen, and the dirs whose insides are owned.
+// namedPaths are the files cat's keys name and the dirs whose insides they own, each true if its key says it exists.
 func namedPaths(t testing.TB, cat *catalog.Catalog) (map[string]bool, map[string]bool) {
 	t.Helper()
 	layout := cat.Layout()
@@ -63,7 +66,7 @@ func namedPaths(t testing.TB, cat *catalog.Catalog) (map[string]bool, map[string
 		}
 		if ref.State == geometry.StateFreezing {
 			for _, p := range scratch {
-				dirs[p] = true
+				dirs[p] = false
 			}
 		}
 	}
@@ -75,8 +78,10 @@ func namedPaths(t testing.TB, cat *catalog.Catalog) (map[string]bool, map[string
 	hot, err := cat.HotChunkKeys()
 	require.NoError(t, err)
 	for _, c := range hot {
+		state, err := cat.HotState(c)
+		require.NoError(t, err)
 		for _, dir := range layout.HotChunkDirs(c).All() {
-			dirs[dir] = true
+			dirs[dir] = state == geometry.HotReady
 		}
 	}
 	return files, dirs
