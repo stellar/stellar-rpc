@@ -299,29 +299,6 @@ func (s *Store) BatchMultiGet(ctx context.Context, cf string, keys [][]byte) ([]
 	return results, nil
 }
 
-// multiGetInto reads one share of a BatchMultiGet's keys in one batched call
-// and copies each value found into results at the key's position.
-func (s *Store) multiGetInto(cfh *grocksdb.ColumnFamilyHandle, keys, results [][]byte) (err error) {
-	defer func() {
-		if recovered := recover(); recovered != nil {
-			err = packfile.NewPanicError(s.cfg.Logger, "rocksdb: batched multi get", recovered)
-		}
-	}()
-	pinned, err := s.db.BatchedMultiGetCF(s.ro, cfh, true /* sortedInput */, keys...)
-	if err != nil {
-		return err
-	}
-	defer pinned.Destroy()
-	for i, p := range pinned {
-		if p.Exists() {
-			// p.Data() points into the pinned cache page; copy before
-			// Destroy invalidates it.
-			results[i] = bytes.Clone(p.Data())
-		}
-	}
-	return nil
-}
-
 // Delete removes key from cf. Idempotent: no error on miss.
 func (s *Store) Delete(cf string, key []byte) error {
 	s.mu.RLock()
@@ -550,6 +527,29 @@ func (s *Store) CloseIfIdle() (bool, error) {
 	defer s.mu.Unlock()
 	s.teardownLocked()
 	return true, nil
+}
+
+// multiGetInto reads one share of a BatchMultiGet's keys in one batched call
+// and copies each value found into results at the key's position.
+func (s *Store) multiGetInto(cfh *grocksdb.ColumnFamilyHandle, keys, results [][]byte) (err error) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			err = packfile.NewPanicError(s.cfg.Logger, "rocksdb: batched multi get", recovered)
+		}
+	}()
+	pinned, err := s.db.BatchedMultiGetCF(s.ro, cfh, true /* sortedInput */, keys...)
+	if err != nil {
+		return err
+	}
+	defer pinned.Destroy()
+	for i, p := range pinned {
+		if p.Exists() {
+			// p.Data() points into the pinned cache page; copy before
+			// Destroy invalidates it.
+			results[i] = bytes.Clone(p.Data())
+		}
+	}
+	return nil
 }
 
 // teardownLocked frees every C resource once. The caller MUST hold mu.Lock so

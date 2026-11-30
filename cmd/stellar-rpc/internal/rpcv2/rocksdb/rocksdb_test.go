@@ -389,7 +389,7 @@ func TestStore_BatchMultiGet_SplitAcrossGoroutines(t *testing.T) {
 	s, err := New(Config{Path: t.TempDir(), Logger: silentLogger(), MultiGetConcurrency: 4})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = s.Close() })
-	var keys, want [][]byte
+	keys, want := make([][]byte, 0, 61), make([][]byte, 0, 61)
 	for key := range byte(61) {
 		var value []byte
 		if key%3 != 0 {
