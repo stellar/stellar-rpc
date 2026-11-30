@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"iter"
+	"math"
 	"math/rand"
 	"slices"
 	"testing"
@@ -160,6 +161,24 @@ func newDiffCorpus(t *testing.T, rng *rand.Rand, v *diffVocab, n int) *diffCorpu
 	return c
 }
 
+// tile repeats the corpus until it holds n events, each copy's ids following
+// the last's, so a corpus of many slabs costs the construction of one copy.
+func (c *diffCorpus) tile(n int) *diffCorpus {
+	out := &diffCorpus{raw: make([][]byte, n), index: termBitmaps{}}
+	for id := range out.raw {
+		out.raw[id] = c.raw[id%len(c.raw)]
+	}
+	for term, bm := range c.index {
+		tiled := roaring.New()
+		for first := 0; first < n; first += len(c.raw) {
+			tiled.Or(roaring.AddOffset64(bm, int64(first)))
+		}
+		tiled.RemoveRange(uint64(n), math.MaxUint32+1)
+		out.index[term] = tiled
+	}
+	return out
+}
+
 // randomFilters builds a filter list over the shared vocabulary, including the
 // unconstrained shape that routes to the match-all path.
 func randomFilters(rng *rand.Rand, v *diffVocab) []Filter {
@@ -253,4 +272,53 @@ func TestMatches_FindsEveryCommittedEventDuringIngest(t *testing.T) {
 	}
 	require.NoError(t, h.store.index.settle())
 	requireSealedSlabs(t, h.raw, 1)
+}
+
+// Matches walks a window firstStageSlabs at a time, then stageSlabs at a time.
+// A hot store past both is read through a third stage, from sealed slabs and
+// the live one, and must find what the corpus finds in both directions.
+func TestMatches_HotStoreThroughLaterStages(t *testing.T) {
+	rng := rand.New(rand.NewSource(20261130))
+	v := newDiffVocab(t)
+	const (
+		sealed          = firstStageSlabs + stageSlabs + 1
+		events          = sealed*hotSlabEvents + 1000
+		eventsPerLedger = 50_000
+	)
+	// One copy is a slab and a bit, so each slab differs from its neighbors.
+	corpus := newDiffCorpus(t, rng, v, hotSlabEvents+1000).tile(events)
+	h := openHotStoreForTest(t, chunk.ID(0))
+	for first := 0; first < events; first += eventsPerLedger {
+		payloads := make([]Payload, min(eventsPerLedger, events-first))
+		for i := range payloads {
+			payloads[i] = Payload{ContractEventBytes: corpus.raw[first+i]}
+		}
+		seq := chunk.ID(0).FirstLedger() + uint32(first/eventsPerLedger)
+		require.NoError(t, ingestLedgerEvents(h.store, seq, payloads))
+	}
+	require.NoError(t, h.store.index.settle())
+	requireSealedSlabs(t, h.raw, sealed)
+
+	et := xdr.ContractEventTypeContract
+	for _, filters := range [][]Filter{
+		{{ContractID: v.contracts[0], Topics: [protocol.MaxTopicCount][]byte{v.topicRaw[0], v.topicRaw[1], v.topicRaw[2]}}},
+		{{
+			ContractID: v.contracts[1], EventType: &et,
+			Topics: [protocol.MaxTopicCount][]byte{1: v.topicRaw[3], 2: v.topicRaw[4]},
+		}},
+		{
+			{
+				ContractID: v.contracts[2], Topics: [protocol.MaxTopicCount][]byte{v.topicRaw[4]},
+				TopicCount: TopicCountFilter{Count: 1, Exact: true},
+			},
+			{ContractID: v.contracts[3], Topics: [protocol.MaxTopicCount][]byte{v.topicRaw[1], v.topicRaw[0]}},
+		},
+	} {
+		for _, desc := range []bool{false, true} {
+			want := collectOrdinals(t, diffReader{corpus}, filters, IDRange{End: events}, desc)
+			require.NotEmpty(t, want, "fixture sanity: the filters must match something")
+			got := collectOrdinals(t, h.store, filters, IDRange{End: events}, desc)
+			require.Equal(t, want, got, "descending=%v", desc)
+		}
+	}
 }
