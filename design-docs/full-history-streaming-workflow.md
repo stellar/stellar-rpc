@@ -115,8 +115,8 @@ Every TOML leaf is also settable from the command line:
 
 | Key | Type | Default | Description |
 |---|---|---|---|
-| `workers` | int | `GOMAXPROCS` | Concurrent task slots for backfill. |
-| `max_retries` | int | `3` | Retries per backfill task, after the first attempt, before the task fails the run. |
+| `worker_count` | int | `GOMAXPROCS` | Concurrent task slots for backfill. |
+| `retry_limit` | int | `3` | Retries per backfill task, after the first attempt, before the task fails the run. |
 
 **[backfill.datastore]** — the bulk ledger source (`type`, `params`, `schema.ledgers_per_file`, `schema.files_per_partition`; key names match the SDK's `datastore.DataStoreConfig`):
 
@@ -129,7 +129,7 @@ Every TOML leaf is also settable from the command line:
 |---|---|---|---|
 | `buffer_size` | uint32 | `5000` | Downloaded ledgers buffered in memory; >= 1. Per BSB instance — each backfill chunk task opens its own stream. |
 | `num_workers` | uint32 | `50` | Concurrent object downloads; >= 1 and <= `buffer_size`. Per BSB instance. |
-| `max_retries` | uint32 | `3` | Retries of ONE object download after a transient error; `0` = fail on the first error. Distinct from `[backfill].max_retries`, which re-runs a whole chunk task. |
+| `max_retries` | uint32 | `3` | Retries of ONE object download after a transient error; `0` = fail on the first error. Distinct from `[backfill].retry_limit`, which re-runs a whole chunk task. |
 | `retry_wait` | duration | `"5s"` | Pause between retries of one object download; >= 1ms. |
 
 **[captive_core]** — the live-network (captive core) settings:

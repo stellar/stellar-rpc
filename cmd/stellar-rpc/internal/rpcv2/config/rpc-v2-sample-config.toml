@@ -193,9 +193,9 @@ enable_debug = false
 # -----------------------------------------------------------------------------
 [backfill]
 # Chunks backfilled in parallel. Default: GOMAXPROCS.
-#workers = 8
+#worker_count = 8
 # Retries for a failed chunk before the daemon stops; 0 means none.
-max_retries = 3
+retry_limit = 3
 
 # An example lake for backfill to download history from. type is "GCS", "S3"
 # or "Filesystem". Without this block (the default) or with type = "",
@@ -218,7 +218,7 @@ destination_bucket_path = "my-bucket/path/to/ledgers"
 #files_per_partition = 64000
 
 # Download tuning for the lake. The buffer and download settings apply per
-# chunk, so totals scale with [backfill].workers.
+# chunk, so totals scale with [backfill].worker_count.
 [backfill.bsb]
 # Prefetch budget in bytes. This is what bounds memory.
 #buffer_bytes = 33_554_432  # 32 MiB
@@ -227,7 +227,7 @@ destination_bucket_path = "my-bucket/path/to/ledgers"
 # Prefetch depth in lake files (not ledgers).
 #buffer_size = 5000
 # Retries for one file download (0 means none), and the wait between them.
-# [backfill].max_retries is separate: it retries a whole chunk.
+# [backfill].retry_limit is separate: it retries a whole chunk.
 max_retries = 3
 retry_wait = "5s"
 

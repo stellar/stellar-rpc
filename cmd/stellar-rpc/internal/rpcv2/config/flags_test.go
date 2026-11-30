@@ -36,7 +36,7 @@ func TestBindFlags_LockstepWithTOMLSchema(t *testing.T) {
 		"storage.hot",
 		"retention.earliest_ledger",
 		"retention.retention_chunks",
-		"backfill.workers",
+		"backfill.worker_count",
 		"backfill.datastore.type",
 		"backfill.datastore.params",
 		"backfill.datastore.schema.ledgers_per_file",
@@ -105,7 +105,7 @@ func TestApplyFlags_OverridesFileValues(t *testing.T) {
 		"--storage.data_path=/flag/data",
 		"--service.endpoint=0.0.0.0:7777",
 		"--service.fee_stats.classic_retention_window=33",
-		"--backfill.workers=3",
+		"--backfill.worker_count=3",
 		"--captive_core.history_archive_urls=https://a.example,https://b.example",
 		"--backfill.bsb.retry_wait=7s",
 		"--backfill.bsb.buffer_bytes=1024",
@@ -119,7 +119,7 @@ func TestApplyFlags_OverridesFileValues(t *testing.T) {
 	assert.Equal(t, "/flag/data", cfg.Storage.DataPath)
 	assert.Equal(t, "0.0.0.0:7777", cfg.Service.Endpoint)
 	assert.Equal(t, uint32(33), *cfg.Service.FeeStats.ClassicRetentionWindow)
-	assert.Equal(t, 3, *cfg.Backfill.Workers)
+	assert.Equal(t, 3, *cfg.Backfill.WorkerCount)
 	assert.Equal(t, []string{"https://a.example", "https://b.example"}, cfg.CaptiveCore.HistoryArchiveURLs)
 	assert.Equal(t, 7*time.Second, *cfg.Backfill.BSB.RetryWait)
 	assert.EqualValues(t, 1024, *cfg.Backfill.BSB.BufferBytes,

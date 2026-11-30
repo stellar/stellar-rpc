@@ -38,7 +38,7 @@ type Backend interface {
 // them into an unset [backfill.bsb] section and the bench command uses them as
 // its flag defaults — the values are defined once, here.
 const (
-	// Every value below is PER CHUNK TASK, and backfill runs [backfill].workers
+	// Every value below is PER CHUNK TASK, and backfill runs [backfill].worker_count
 	// tasks at once — totals multiply by the worker count.
 
 	// DefaultBSBPrefetchBytes caps one task's prefetch in bytes — the bound

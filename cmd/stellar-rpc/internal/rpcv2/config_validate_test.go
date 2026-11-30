@@ -28,7 +28,7 @@ func validCfg(workers, maxRetries int, earliest string) config.Config {
 	return config.Config{
 		Storage:     config.StorageConfig{DataPath: "/data"},
 		Retention:   config.RetentionConfig{EarliestLedger: earliest},
-		Backfill:    config.BackfillConfig{Workers: &workers, MaxRetries: &maxRetries},
+		Backfill:    config.BackfillConfig{WorkerCount: &workers, RetryLimit: &maxRetries},
 		CaptiveCore: config.CaptiveCoreConfig{ConfigPath: "/cc"},
 	}.WithDefaults()
 }
@@ -125,9 +125,9 @@ func TestValidateConfig_RejectsMalformed(t *testing.T) {
 		cfg  config.Config
 		want string
 	}{
-		{"zero workers", validCfg(0, 3, "genesis"), "workers"},
-		{"negative workers", validCfg(-1, 3, "genesis"), "workers"},
-		{"negative max_retries", validCfg(4, -1, "genesis"), "max_retries"},
+		{"zero workers", validCfg(0, 3, "genesis"), "worker_count"},
+		{"negative workers", validCfg(-1, 3, "genesis"), "worker_count"},
+		{"negative retry_limit", validCfg(4, -1, "genesis"), "retry_limit"},
 		{"bogus earliest string", validCfg(4, 3, "yesterday"), "earliest_ledger"},
 		{"sub-genesis numeric floor", validCfg(4, 3, "1"), "earliest_ledger"},
 		{"misaligned numeric floor", validCfg(4, 3, "12345"), "earliest_ledger"},

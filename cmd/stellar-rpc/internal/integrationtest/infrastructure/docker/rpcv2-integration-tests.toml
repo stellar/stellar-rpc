@@ -27,7 +27,7 @@ soroban_retention_window = 50
 enable_debug = true
 
 [backfill]
-max_retries = 3
+retry_limit = 3
 
 [backfill.bsb]
 max_retries = 3

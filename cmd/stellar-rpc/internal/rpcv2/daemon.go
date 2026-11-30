@@ -399,8 +399,8 @@ func startConfig(
 		Catalog:    cat,
 		Logger:     logger,
 		Metrics:    observability.MetricsOrNop(metrics),
-		Workers:    deref(cfg.Backfill.Workers),
-		MaxRetries: deref(cfg.Backfill.MaxRetries),
+		Workers:    deref(cfg.Backfill.WorkerCount),
+		MaxRetries: deref(cfg.Backfill.RetryLimit),
 		Process: backfill.ProcessConfig{
 			Backend: backend,
 			Sink:    sink,

@@ -40,7 +40,7 @@ func TestSampleConfig_ShownValuesAreDefaults(t *testing.T) {
 	cfg.Service.Methods.MaxExecutionDuration = nil
 	cfg.Service.Methods.GetNetwork.FriendbotURL = ""
 	cfg.Preflight = config.PreflightConfig{}
-	cfg.Backfill.Workers = nil
+	cfg.Backfill.WorkerCount = nil
 	cfg.Backfill.DataStore = config.DataStoreConfig{}
 	cfg.CaptiveCore.ConfigPath = ""
 	cfg.CaptiveCore.HistoryArchiveURLs = nil

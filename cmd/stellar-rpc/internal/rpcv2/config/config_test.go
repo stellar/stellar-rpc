@@ -55,8 +55,8 @@ txhash_index = "/mnt/txhash/index"
 hot = "/mnt/hot"
 
 [backfill]
-workers = 8
-max_retries = 5
+worker_count = 8
+retry_limit = 5
 
 [backfill.datastore]
 type = "GCS"
@@ -113,8 +113,8 @@ func TestParseConfig_FullDocument(t *testing.T) {
 	assert.Equal(t, "/mnt/txhash/raw", cfg.Storage.Txhashes)
 	assert.Equal(t, "/mnt/txhash/index", cfg.Storage.TxhashIndex)
 	assert.Equal(t, "/mnt/hot", cfg.Storage.Hot)
-	assert.Equal(t, 8, *cfg.Backfill.Workers)
-	assert.Equal(t, 5, *cfg.Backfill.MaxRetries)
+	assert.Equal(t, 8, *cfg.Backfill.WorkerCount)
+	assert.Equal(t, 5, *cfg.Backfill.RetryLimit)
 	assert.Equal(t, "GCS", cfg.Backfill.DataStore.Type)
 	assert.Equal(t, "my-bucket/ledgers", cfg.Backfill.DataStore.Params["destination_bucket_path"])
 	assert.Equal(t, uint32(2000), *cfg.Backfill.BSB.BufferSize)
@@ -134,8 +134,8 @@ func TestParseConfig_MinimalAppliesDefaults(t *testing.T) {
 	assert.Equal(t, "/etc/cc.toml", cfg.CaptiveCore.ConfigPath)
 
 	// Documented defaults filled.
-	assert.Equal(t, runtime.GOMAXPROCS(0), *cfg.Backfill.Workers)
-	assert.Equal(t, DefaultMaxRetries, *cfg.Backfill.MaxRetries)
+	assert.Equal(t, runtime.GOMAXPROCS(0), *cfg.Backfill.WorkerCount)
+	assert.Equal(t, DefaultRetryLimit, *cfg.Backfill.RetryLimit)
 	assert.Equal(t, uint32(backfill.DefaultBSBPrefetchObjects), *cfg.Backfill.BSB.BufferSize)
 	assert.Equal(t, uint32(backfill.DefaultBSBDownloads), *cfg.Backfill.BSB.NumWorkers)
 	assert.Equal(t, int64(backfill.DefaultBSBPrefetchBytes), *cfg.Backfill.BSB.BufferBytes)
@@ -381,8 +381,8 @@ func TestParseConfig_ExplicitZeroPreserved(t *testing.T) {
 [storage]
 data_path = "/d"
 [backfill]
-workers = 0
-max_retries = 0
+worker_count = 0
+retry_limit = 0
 [service.methods.getLedgers]
 queue_limit = 0
 [captive_core]
@@ -390,8 +390,8 @@ config_path = "/cc"
 `
 	cfg, err := ParseConfig([]byte(cfgText))
 	require.NoError(t, err)
-	assert.Equal(t, 0, *cfg.Backfill.Workers)
-	assert.Equal(t, 0, *cfg.Backfill.MaxRetries)
+	assert.Equal(t, 0, *cfg.Backfill.WorkerCount)
+	assert.Equal(t, 0, *cfg.Backfill.RetryLimit)
 	assert.Equal(t, uint(0), *cfg.Service.Methods.GetLedgers.QueueLimit)
 }
 

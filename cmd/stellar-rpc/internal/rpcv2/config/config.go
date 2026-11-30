@@ -257,11 +257,12 @@ type StorageConfig struct {
 // BackfillConfig is [backfill] plus the nested [backfill.datastore] and [backfill.bsb].
 type BackfillConfig struct {
 	// Concurrent task-slot count for bulk backfill; >= 1. Default GOMAXPROCS.
-	Workers *int `toml:"workers"`
+	// Named like [preflight].worker_count.
+	WorkerCount *int `toml:"worker_count"`
 
 	// Per-task retries before the daemon aborts; >= 0 (0 = run once). Default
-	// DefaultMaxRetries.
-	MaxRetries *int `toml:"max_retries"`
+	// DefaultRetryLimit. Named like the SDK's buffered-storage retry_limit.
+	RetryLimit *int `toml:"retry_limit"`
 
 	// DataStore is the bulk ledger source. An empty Type means no lake — backfill
 	// then replays through captive core from the history archives; otherwise any
@@ -321,7 +322,7 @@ func (d DataStoreConfig) SDKConfig(networkPassphrase string) datastore.DataStore
 // the SDK's ledgerbackend.BufferedStorageBackendConfig rather than embedding it,
 // for two reasons: the fields are pointers so an absent key is distinguishable
 // from an explicit zero (max_retries = 0 genuinely disables retries), and the
-// key is named max_retries to match [backfill].max_retries instead of the SDK's
+// key is named max_retries to match [backfill].retry_limit instead of the SDK's
 // retry_limit. SDKConfig converts to the SDK type at the daemon boundary.
 type BSBConfig struct {
 	// BufferSize is the prefetch depth of one chunk task, in datastore OBJECTS
@@ -340,7 +341,7 @@ type BSBConfig struct {
 	// fetched from the datastore) is retried after a transient error, waiting
 	// RetryWait between attempts; when the budget is exhausted the whole stream
 	// fails. 0 = fail on the first error, no retries. This is a different knob
-	// from [backfill].max_retries, which re-runs a whole chunk task. Default
+	// from [backfill].retry_limit, which re-runs a whole chunk task. Default
 	// backfill.DefaultBSBMaxRetries.
 	MaxRetries *uint32 `toml:"max_retries"`
 	// RetryWait is the pause between retries of one object download; >= 1ms
@@ -429,7 +430,7 @@ type LoggingConfig struct {
 
 // Documented defaults (design "Configuration").
 const (
-	DefaultMaxRetries int = 3
+	DefaultRetryLimit int = 3
 
 	DefaultLogLevel  = "info"
 	DefaultLogFormat = "text"
@@ -596,13 +597,13 @@ func DecodeConfig(data []byte) (Config, error) {
 //
 //nolint:funlen // one linear fill per config field; splitting it hides fields
 func (cfg Config) WithDefaults() Config {
-	if cfg.Backfill.Workers == nil {
+	if cfg.Backfill.WorkerCount == nil {
 		v := backfill.DefaultWorkers()
-		cfg.Backfill.Workers = &v
+		cfg.Backfill.WorkerCount = &v
 	}
-	if cfg.Backfill.MaxRetries == nil {
-		v := DefaultMaxRetries
-		cfg.Backfill.MaxRetries = &v
+	if cfg.Backfill.RetryLimit == nil {
+		v := DefaultRetryLimit
+		cfg.Backfill.RetryLimit = &v
 	}
 	// Resolve through backfill.FillBSBDefaults so this path and the bench
 	// cannot drift apart.

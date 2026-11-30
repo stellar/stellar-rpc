@@ -67,11 +67,11 @@ func validateConfig(
 // BEFORE the daemon opens anything, so a malformed config is rejected without
 // side effects.
 func validateForm(cfg config.Config) error {
-	if workers := deref(cfg.Backfill.Workers); workers < 1 {
-		return fmt.Errorf("workers must be >= 1 (got %d) — a zero pool deadlocks executePlan", workers)
+	if workers := deref(cfg.Backfill.WorkerCount); workers < 1 {
+		return fmt.Errorf("[backfill].worker_count must be >= 1 (got %d) — a zero pool deadlocks executePlan", workers)
 	}
-	if maxRetries := deref(cfg.Backfill.MaxRetries); maxRetries < 0 {
-		return fmt.Errorf("max_retries must be >= 0 (got %d) — 0 means run once, no retry", maxRetries)
+	if retries := deref(cfg.Backfill.RetryLimit); retries < 0 {
+		return fmt.Errorf("[backfill].retry_limit must be >= 0 (got %d) — 0 means run once, no retry", retries)
 	}
 	if err := validateBSB(cfg.Backfill.BSB); err != nil {
 		return err

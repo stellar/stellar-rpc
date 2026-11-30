@@ -207,7 +207,7 @@ func oneTxLCMBytes(t *testing.T, seq uint32, src xdr.MuxedAccount) ([]byte, [32]
 // index-waits-on-its-chunk path. cpi=1000 ⇒ window 0 spans [0,999], so one complete
 // chunk yields a non-terminal rolling coverage [0,0] that keeps its .bin inputs.
 func TestRunDaemon_BackfillMaterializesAllColdTypesAndIndex(t *testing.T) {
-	configPath, dataDir := writeTempConfig(t, "[backfill]\nworkers = 1\n")
+	configPath, dataDir := writeTempConfig(t, "[backfill]\nworker_count = 1\n")
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -787,7 +787,7 @@ data_path = %q
 earliest_ledger = "genesis"
 
 [backfill]
-workers = 1
+worker_count = 1
 
 [captive_core]
 config_path = "/dev/null"

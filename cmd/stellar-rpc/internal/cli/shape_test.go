@@ -31,7 +31,7 @@ func TestRPCv2TableIn(t *testing.T) {
 		{name: "empty file", content: "", want: ""},
 		{name: "rpcv1 keys", content: "NETWORK_PASSPHRASE = \"x\"\nBACKFILL = true\n", want: ""},
 		{name: "rpcv1 lowercase table", content: "[datastore_config]\ntype = \"GCS\"\n", want: ""},
-		{name: "rpcv2 table", content: "[backfill]\nworkers = 4\n", want: "backfill"},
+		{name: "rpcv2 table", content: "[backfill]\nworker_count = 4\n", want: "backfill"},
 		{name: "rpcv2 nested table only", content: "[service.methods.getLedgers]\nqueue_limit = 1\n", want: "service"},
 		{name: "rpcv2 key without a table header", content: "logging.level = \"info\"\n", want: "logging"},
 		{name: "uppercase is not an rpcv2 table", content: "[SERVICE]\nendpoint = \"x\"\n", want: ""},
