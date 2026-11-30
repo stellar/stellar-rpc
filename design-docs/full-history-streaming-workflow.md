@@ -59,7 +59,7 @@ Every TOML leaf is also settable from the command line:
 |---|---|---|---|
 | `endpoint` | string | `localhost:8000` | JSON-RPC listen address. |
 | `admin_endpoint` | string | `""` (disabled) | pprof/metrics endpoint, plaintext HTTP. |
-| `max_concurrent_requests` | uint | `5000` | HTTP-layer gate: bounds total in-flight requests across ALL methods, in addition to per-method limits. |
+| `request_backlog_global_queue_limit` | uint | `5000` | HTTP-layer gate: bounds total in-flight requests across ALL methods, in addition to per-method limits. |
 | `max_request_execution_duration` | duration | `"25s"` | HTTP-layer global timeout. |
 | `request_execution_warning_threshold` | duration | `"5s"` | Slower requests log a warning. |
 | `max_request_batch_size` | uint | `10` | Most calls in one JSON-RPC batch; a larger batch gets one error and none of its calls run. |

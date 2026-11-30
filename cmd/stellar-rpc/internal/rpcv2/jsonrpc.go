@@ -74,7 +74,7 @@ func newJSONRPCHandler(cfg config.Config, p handlerParams) jsonrpc.Handler {
 		Daemon:                p.daemon,
 		Logger:                p.logger,
 		Specs:                 specs,
-		GlobalQueueLimit:      deref(cfg.Service.MaxConcurrentRequests),
+		GlobalQueueLimit:      deref(cfg.Service.RequestBacklogGlobalQueueLimit),
 		GlobalDurationWarning: deref(cfg.Service.RequestExecutionWarningThreshold),
 		GlobalDurationLimit:   deref(cfg.Service.MaxRequestExecutionDuration),
 		MaxRequestBatchSize:   deref(cfg.Service.MaxRequestBatchSize),

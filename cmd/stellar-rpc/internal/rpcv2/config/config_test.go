@@ -20,7 +20,7 @@ const fullValidConfig = `
 [service]
 endpoint = "0.0.0.0:9000"
 admin_endpoint = "localhost:9001"
-max_concurrent_requests = 7000
+request_backlog_global_queue_limit = 7000
 max_request_execution_duration = "30s"
 request_execution_warning_threshold = "3s"
 max_request_batch_size = 4
@@ -97,7 +97,7 @@ func TestParseConfig_FullDocument(t *testing.T) {
 
 	assert.Equal(t, "0.0.0.0:9000", cfg.Service.Endpoint)
 	assert.Equal(t, "localhost:9001", cfg.Service.AdminEndpoint)
-	assert.Equal(t, uint(7000), *cfg.Service.MaxConcurrentRequests)
+	assert.Equal(t, uint(7000), *cfg.Service.RequestBacklogGlobalQueueLimit)
 	assert.Equal(t, 30*time.Second, *cfg.Service.MaxRequestExecutionDuration)
 	assert.Equal(t, 3*time.Second, *cfg.Service.RequestExecutionWarningThreshold)
 	assert.Equal(t, uint(4), *cfg.Service.MaxRequestBatchSize)
@@ -207,7 +207,7 @@ func TestParseConfig_ServiceDefaults(t *testing.T) {
 
 	assert.Equal(t, DefaultEndpoint, cfg.Service.Endpoint)
 	assert.Empty(t, cfg.Service.AdminEndpoint, "admin server disabled by default")
-	assert.Equal(t, DefaultMaxConcurrentRequests, *cfg.Service.MaxConcurrentRequests)
+	assert.Equal(t, DefaultRequestBacklogGlobalQueueLimit, *cfg.Service.RequestBacklogGlobalQueueLimit)
 	assert.Equal(t, DefaultMaxRequestExecutionDuration, *cfg.Service.MaxRequestExecutionDuration)
 	assert.Equal(t, DefaultRequestExecutionWarningThreshold, *cfg.Service.RequestExecutionWarningThreshold)
 	assert.Equal(t, DefaultMaxRequestBatchSize, *cfg.Service.MaxRequestBatchSize)

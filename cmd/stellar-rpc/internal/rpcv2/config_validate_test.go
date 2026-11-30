@@ -158,9 +158,9 @@ func TestValidateConfig_RejectsMalformedService(t *testing.T) {
 		want   string
 	}{
 		{
-			"zero max_concurrent_requests",
-			func(c *config.Config) { c.Service.MaxConcurrentRequests = uintPtr(0) },
-			"max_concurrent_requests",
+			"zero request_backlog_global_queue_limit",
+			func(c *config.Config) { c.Service.RequestBacklogGlobalQueueLimit = uintPtr(0) },
+			"request_backlog_global_queue_limit",
 		},
 		{
 			"zero max_request_batch_size",

@@ -71,7 +71,7 @@ endpoint = "localhost:8000"
 admin_endpoint = ""
 # Server-wide limits, applied to every request in addition to the per-method
 # limits below.
-max_concurrent_requests = 5000              # in-flight requests, all methods
+request_backlog_global_queue_limit = 5000   # in-flight requests, all methods
 max_request_execution_duration = "25s"      # longer requests fail with HTTP 504
 request_execution_warning_threshold = "5s"  # longer requests log a warning
 max_request_batch_size = 10                 # calls in one JSON-RPC batch

@@ -246,8 +246,8 @@ func validateByteLimits(svc config.ServiceConfig) error {
 // WithDefaults, so every pointer is non-nil and the checks cover all three
 // tiers of the methods cascade (an explicit zero at any tier lands here).
 func validateService(svc config.ServiceConfig) error {
-	if *svc.MaxConcurrentRequests < 1 {
-		return errors.New("[service].max_concurrent_requests must be >= 1")
+	if *svc.RequestBacklogGlobalQueueLimit < 1 {
+		return errors.New("[service].request_backlog_global_queue_limit must be >= 1")
 	}
 	if *svc.MaxRequestBatchSize < 1 {
 		return errors.New("[service].max_request_batch_size must be >= 1")

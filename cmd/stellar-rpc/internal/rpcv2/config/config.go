@@ -65,9 +65,10 @@ type ServiceConfig struct {
 
 	// The four keys below are the HTTP-layer gate wrapped around the WHOLE mux,
 	// exactly as in v1 (internal/jsonrpc): they always act, on every request, in
-	// ADDITION to the per-method limits — max_concurrent_requests bounds the SUM
-	// of in-flight requests across all methods, which no per-method limit can.
-	MaxConcurrentRequests            *uint          `toml:"max_concurrent_requests"`
+	// ADDITION to the per-method limits — request_backlog_global_queue_limit
+	// (v1's name) bounds the SUM of in-flight requests across all methods,
+	// which no per-method limit can.
+	RequestBacklogGlobalQueueLimit   *uint          `toml:"request_backlog_global_queue_limit"`
 	MaxRequestExecutionDuration      *time.Duration `toml:"max_request_execution_duration"`
 	RequestExecutionWarningThreshold *time.Duration `toml:"request_execution_warning_threshold"`
 	// MaxRequestBatchSize is the most calls a JSON-RPC batch may hold. A larger
@@ -447,7 +448,7 @@ const (
 const (
 	DefaultEndpoint = "localhost:8000"
 
-	DefaultMaxConcurrentRequests            uint          = 5000
+	DefaultRequestBacklogGlobalQueueLimit   uint          = 5000
 	DefaultMaxRequestExecutionDuration      time.Duration = 25 * time.Second
 	DefaultRequestExecutionWarningThreshold time.Duration = 5 * time.Second
 	DefaultMaxRequestBatchSize              uint          = 10
@@ -628,7 +629,7 @@ func (cfg Config) WithDefaults() Config {
 	if svc.Endpoint == "" {
 		svc.Endpoint = DefaultEndpoint
 	}
-	fillUint(&svc.MaxConcurrentRequests, DefaultMaxConcurrentRequests)
+	fillUint(&svc.RequestBacklogGlobalQueueLimit, DefaultRequestBacklogGlobalQueueLimit)
 	fillDuration(&svc.MaxRequestExecutionDuration, DefaultMaxRequestExecutionDuration)
 	fillDuration(&svc.RequestExecutionWarningThreshold, DefaultRequestExecutionWarningThreshold)
 	fillUint(&svc.MaxRequestBatchSize, DefaultMaxRequestBatchSize)

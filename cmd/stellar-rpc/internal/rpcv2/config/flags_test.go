@@ -45,7 +45,7 @@ func TestBindFlags_LockstepWithTOMLSchema(t *testing.T) {
 		"ingestion.history_archive_urls",
 		"logging.level",
 		"service.endpoint",
-		"service.max_concurrent_requests",
+		"service.request_backlog_global_queue_limit",
 		"service.fee_stats.classic_fee_window_ledgers",
 		"service.methods.queue_limit",
 		"service.methods.getLedgers.queue_limit",
