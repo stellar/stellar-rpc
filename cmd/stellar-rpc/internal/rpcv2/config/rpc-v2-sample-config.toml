@@ -169,12 +169,14 @@ soroban_retention_window = 50
 #queue_limit = 1000
 #max_execution_duration = "5s"
 
-# The simulateTransaction worker pool.
-[service.preflight]
+# -----------------------------------------------------------------------------
+# [preflight]: the simulateTransaction worker pool
+# -----------------------------------------------------------------------------
+[preflight]
 # Concurrent preflights, and how many more may wait for a worker before new
 # requests are rejected. The worker count defaults to the number of CPUs the
 # process may use, and the queue to the larger of that and
-# max_request_batch_size, since the calls of one batch start at once.
+# [service].max_request_batch_size, since the calls of one batch start at once.
 #worker_count = 8
 #worker_queue_size = 10
 # Diagnostic events in simulateTransaction responses. The default is true, but

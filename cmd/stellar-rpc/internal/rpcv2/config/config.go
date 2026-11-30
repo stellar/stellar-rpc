@@ -37,6 +37,7 @@ import (
 // the single source of truth and --config-path stays required.
 type Config struct {
 	Service   ServiceConfig   `toml:"service"`
+	Preflight PreflightConfig `toml:"preflight"`
 	Retention RetentionConfig `toml:"retention"`
 	Storage   StorageConfig   `toml:"storage"`
 	Backfill  BackfillConfig  `toml:"backfill"`
@@ -47,8 +48,7 @@ type Config struct {
 // ServiceConfig is [service] — the JSON-RPC read-serving policy (issue #882).
 // Everything here is live: the read server listens on endpoint, the admin
 // server on admin_endpoint, the method table enforces the per-method limits,
-// ingestion feeds the fee windows sized by [service.fee_stats] (#881), and the
-// daemon sizes its preflight pool from [service.preflight] at startup. The
+// and ingestion feeds the fee windows sized by [service.fee_stats] (#881). The
 // whole section is optional: absent keys get v1's defaults in WithDefaults.
 //
 // Key naming rule: camelCase table keys ONLY where the key is a wire identifier
@@ -87,15 +87,13 @@ type ServiceConfig struct {
 	// means no limit.
 	MaxTotalResponseBytes *uint `toml:"max_total_response_bytes"`
 
-	FeeStats  FeeStatsConfig  `toml:"fee_stats"`
-	Preflight PreflightConfig `toml:"preflight"`
-	Methods   MethodsConfig   `toml:"methods"`
+	FeeStats FeeStatsConfig `toml:"fee_stats"`
+	Methods  MethodsConfig  `toml:"methods"`
 }
 
-// PreflightConfig is [service.preflight] — the pool of worker processes that
-// runs simulateTransaction's preflights. It sits under [service] rather than under the
-// simulateTransaction method table because the pool is sized once at startup,
-// not per request (the same reason [service.fee_stats] lives where it does).
+// PreflightConfig is [preflight] — the pool of worker processes that runs
+// simulateTransaction's preflights, sized once at startup. Its keys keep v1's
+// preflight-* names: --preflight.worker_count is v1's --preflight-worker-count.
 type PreflightConfig struct {
 	// WorkerCount is how many worker processes run preflights concurrently; >= 1.
 	// Default GOMAXPROCS.
@@ -638,10 +636,10 @@ func (cfg Config) WithDefaults() Config {
 	fillUint(&svc.MaxTotalResponseBytes, DefaultMaxTotalResponseBytes)
 	fillUint32(&svc.FeeStats.ClassicRetentionWindow, DefaultClassicRetentionWindow)
 	fillUint32(&svc.FeeStats.SorobanRetentionWindow, DefaultSorobanRetentionWindow)
-	fillUint(&svc.Preflight.WorkerCount, UsableCPUs())
-	fillUint(&svc.Preflight.WorkerQueueSize, max(UsableCPUs(), *svc.MaxRequestBatchSize))
-	fillBool(&svc.Preflight.EnableDebug, DefaultPreflightEnableDebug)
-	fillUint(&svc.Preflight.SimulationMemoryLimit, 0)
+	fillUint(&cfg.Preflight.WorkerCount, UsableCPUs())
+	fillUint(&cfg.Preflight.WorkerQueueSize, max(UsableCPUs(), *svc.MaxRequestBatchSize))
+	fillBool(&cfg.Preflight.EnableDebug, DefaultPreflightEnableDebug)
+	fillUint(&cfg.Preflight.SimulationMemoryLimit, 0)
 
 	// The port fills FIRST, so setting only core_http_port moves core_url with it.
 	ing := &cfg.Ingestion

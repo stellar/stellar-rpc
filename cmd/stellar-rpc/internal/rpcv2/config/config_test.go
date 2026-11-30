@@ -247,7 +247,7 @@ func TestParseConfig_PreflightDefaults(t *testing.T) {
 	cfg, err := ParseConfig([]byte(minimalValidConfig))
 	require.NoError(t, err)
 
-	p := cfg.Service.Preflight
+	p := cfg.Preflight
 	assert.Equal(t, UsableCPUs(), *p.WorkerCount)
 	assert.Equal(t, max(UsableCPUs(), DefaultMaxRequestBatchSize), *p.WorkerQueueSize)
 	assert.True(t, *p.EnableDebug)
@@ -260,7 +260,7 @@ func TestParseConfig_PreflightQueueHoldsABatch(t *testing.T) {
 max_request_batch_size = 500
 `))
 	require.NoError(t, err)
-	assert.Equal(t, uint(500), *cfg.Service.Preflight.WorkerQueueSize)
+	assert.Equal(t, uint(500), *cfg.Preflight.WorkerQueueSize)
 }
 
 // The concurrency defaults follow GOMAXPROCS, the CPUs the process may use,
@@ -273,21 +273,21 @@ max_request_batch_size = 1
 `))
 	require.NoError(t, err)
 
-	assert.Equal(t, uint(3), *cfg.Service.Preflight.WorkerCount)
-	assert.Equal(t, uint(3), *cfg.Service.Preflight.WorkerQueueSize)
+	assert.Equal(t, uint(3), *cfg.Preflight.WorkerCount)
+	assert.Equal(t, uint(3), *cfg.Preflight.WorkerQueueSize)
 	assert.Equal(t, uint(3), *cfg.Ingestion.CoreHTTPQueryThreadPoolSize)
 }
 
 func TestParseConfig_PreflightExplicitValues(t *testing.T) {
 	cfg, err := ParseConfig([]byte(minimalValidConfig + `
-[service.preflight]
+[preflight]
 worker_count = 3
 worker_queue_size = 7
 enable_debug = false
 `))
 	require.NoError(t, err)
 
-	p := cfg.Service.Preflight
+	p := cfg.Preflight
 	assert.Equal(t, uint(3), *p.WorkerCount)
 	assert.Equal(t, uint(7), *p.WorkerQueueSize)
 	assert.False(t, *p.EnableDebug, "an explicit false must survive the true default")

@@ -91,6 +91,9 @@ func validateForm(cfg config.Config) error {
 	if err := validateIngestion(cfg.Ingestion); err != nil {
 		return err
 	}
+	if err := validatePreflight(cfg.Preflight); err != nil {
+		return err
+	}
 	return validateService(cfg.Service)
 }
 
@@ -315,24 +318,21 @@ func validateService(svc config.ServiceConfig) error {
 	if err := validateQueryEvents(m.QueryEvents); err != nil {
 		return err
 	}
-	if err := validatePreflight(svc.Preflight); err != nil {
-		return err
-	}
 	return validateFeeWindows(svc.FeeStats)
 }
 
-// validatePreflight form-validates [service.preflight]. Zero workers means
+// validatePreflight form-validates [preflight]. Zero workers means
 // nothing picks requests up; a zero queue means the pool is full from the start.
 // Either rejects every simulateTransaction.
 func validatePreflight(p config.PreflightConfig) error {
 	if *p.WorkerCount < 1 {
-		return errors.New("[service.preflight].worker_count must be >= 1")
+		return errors.New("[preflight].worker_count must be >= 1")
 	}
 	if *p.WorkerQueueSize < 1 {
-		return errors.New("[service.preflight].worker_queue_size must be >= 1")
+		return errors.New("[preflight].worker_queue_size must be >= 1")
 	}
 	return limits.ValidateSimulationMemoryLimit(
-		"[service.preflight].simulation_memory_limit", uint64(*p.SimulationMemoryLimit))
+		"[preflight].simulation_memory_limit", uint64(*p.SimulationMemoryLimit))
 }
 
 func validatePaginatedMethods(m config.MethodsConfig) error {
