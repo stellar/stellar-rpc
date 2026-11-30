@@ -23,6 +23,10 @@
 # nanoseconds, and durations under 1ms are rejected.
 #
 # Values shown are the defaults unless a comment says otherwise.
+#
+# Settings that v1 also has keep v1's names: --preflight.worker_count is v1's
+# --preflight-worker-count. Where a default differs from v1's, the comment
+# says so.
 
 # -----------------------------------------------------------------------------
 # [storage]: where the daemon's data lives
@@ -70,7 +74,9 @@ endpoint = "localhost:8000"
 # it to the internet.
 admin_endpoint = ""
 # Server-wide limits, applied to every request in addition to the per-method
-# limits below.
+# limits below. Two defaults are twice v1's, because the archive node's minimum
+# RAM is twice v1's: max_json_conversion_bytes (v1: 128 MiB) and
+# max_total_response_bytes (v1: 2 GiB).
 request_backlog_global_queue_limit = 5000   # in-flight requests, all methods
 max_request_execution_duration = "25s"      # longer requests fail with HTTP 504
 request_execution_warning_threshold = "5s"  # longer requests log a warning
@@ -218,7 +224,9 @@ destination_bucket_path = "my-bucket/path/to/ledgers"
 #files_per_partition = 64000
 
 # Download tuning for the lake. The buffer and download settings apply per
-# chunk, so totals scale with [backfill].worker_count.
+# chunk, so totals scale with [backfill].worker_count. The defaults differ from
+# v1's (buffer_size 100, num_workers 10, retry_limit 0, retry_wait 0): v1 reads
+# single ledgers on request, while backfill downloads whole chunks.
 [backfill.buffered_storage_backend_config]
 # Prefetch budget in bytes. This is what bounds memory.
 #buffer_bytes = 33_554_432  # 32 MiB
