@@ -18,7 +18,7 @@ func RequireDiskMatchesCatalog(t testing.TB, cat *catalog.Catalog) {
 	t.Helper()
 	layout := cat.Layout()
 	files, dirs := namedPaths(t, cat)
-	keyedDirParents := map[string]bool{layout.ScratchRoot(): true, layout.HotRoot(): true, layout.HotWALRoot(): true}
+	structural, keyedDirParents := dirRoles(layout)
 	var unnamed, missing []string
 	for _, root := range layout.Roots().All() {
 		require.NoError(t, filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
@@ -34,7 +34,7 @@ func RequireDiskMatchesCatalog(t testing.TB, cat *catalog.Catalog) {
 				}
 			case owned || path == layout.CatalogPath():
 				return fs.SkipDir
-			case keyedDirParents[filepath.Dir(path)]:
+			case keyedDirParents[filepath.Dir(path)] && !structural[path]:
 				unnamed = append(unnamed, path)
 				return fs.SkipDir
 			}
@@ -50,6 +50,21 @@ func RequireDiskMatchesCatalog(t testing.TB, cat *catalog.Catalog) {
 	}
 	require.Empty(t, unnamed, "INV-3: on disk, but no catalog key names it")
 	require.Empty(t, missing, "INV-3: a frozen or ready key's path is missing")
+}
+
+// dirRoles returns the roots and the directories that lead to them, which are no child of a root they sit in
+// because roots may nest, and the roots whose every child directory must belong to a key.
+func dirRoles(layout geometry.Layout) (map[string]bool, map[string]bool) {
+	structural, keyedParents := map[string]bool{}, map[string]bool{}
+	for _, root := range layout.Roots().All() {
+		for dir := filepath.Clean(root); !structural[dir]; dir = filepath.Dir(dir) {
+			structural[dir] = true
+		}
+	}
+	for _, root := range []string{layout.ScratchRoot(), layout.HotRoot(), layout.HotWALRoot()} {
+		keyedParents[filepath.Clean(root)] = true
+	}
+	return structural, keyedParents
 }
 
 // namedPaths are the files cat's keys name and the dirs whose insides they own, each true if its key says it exists.
