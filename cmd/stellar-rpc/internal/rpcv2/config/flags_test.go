@@ -39,7 +39,6 @@ func TestBindFlags_LockstepWithTOMLSchema(t *testing.T) {
 		"backfill.worker_count",
 		"backfill.datastore.type",
 		"backfill.datastore.params",
-		"backfill.datastore.schema.ledgers_per_file",
 		"backfill.buffered_storage_backend.retry_wait",
 		"captive_core.config_path",
 		"captive_core.history_archive_urls",

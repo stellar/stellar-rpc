@@ -179,14 +179,12 @@ func TestDataStoreConfig_SDKConfigCarriesPassphrase(t *testing.T) {
 	d := DataStoreConfig{
 		Type:   "GCS",
 		Params: map[string]string{"destination_bucket_path": "b/p"},
-		Schema: DataStoreSchemaConfig{LedgersPerFile: 1, FilesPerPartition: 64000},
 	}
 	sdk := d.SDKConfig("Public Global Stellar Network ; September 2015")
 
 	assert.Equal(t, "GCS", sdk.Type)
 	assert.Equal(t, "b/p", sdk.Params["destination_bucket_path"])
-	assert.Equal(t, uint32(1), sdk.Schema.LedgersPerFile)
-	assert.Equal(t, uint32(64000), sdk.Schema.FilesPerPartition)
+	assert.Zero(t, sdk.Schema, "the schema always comes from the lake's manifest")
 	assert.Equal(t, "Public Global Stellar Network ; September 2015", sdk.NetworkPassphrase)
 }
 

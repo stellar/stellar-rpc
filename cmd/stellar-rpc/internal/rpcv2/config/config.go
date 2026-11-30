@@ -293,6 +293,9 @@ type BackfillConfig struct {
 // particular the network passphrase must never come from this file — the
 // captive-core config is its single source, and the daemon copies it into the
 // SDK config at startup (see SDKConfig).
+//
+// There is no schema key: the lake's file layout always comes from its
+// manifest (.config.json), and a lake without one fails startup.
 type DataStoreConfig struct {
 	// Type is the SDK datastore type: "GCS", "S3", "Filesystem", ... Empty
 	// means no lake.
@@ -300,16 +303,6 @@ type DataStoreConfig struct {
 	// Params are the datastore-type-specific parameters (e.g. GCS's
 	// destination_bucket_path).
 	Params map[string]string `toml:"params"`
-	// Schema describes the lake's file layout. Optional when the lake carries a
-	// manifest — the stream reads the schema from there.
-	Schema DataStoreSchemaConfig `toml:"schema"`
-}
-
-// DataStoreSchemaConfig is [backfill.datastore.schema] — how the lake's
-// ledger files are laid out. Must match how the lake was exported.
-type DataStoreSchemaConfig struct {
-	LedgersPerFile    uint32 `toml:"ledgers_per_file"`
-	FilesPerPartition uint32 `toml:"files_per_partition"`
 }
 
 // SDKConfig converts the [backfill.datastore] section into the SDK's config
@@ -319,12 +312,8 @@ type DataStoreSchemaConfig struct {
 // network.
 func (d DataStoreConfig) SDKConfig(networkPassphrase string) datastore.DataStoreConfig {
 	return datastore.DataStoreConfig{
-		Type:   d.Type,
-		Params: d.Params,
-		Schema: datastore.DataStoreSchema{
-			LedgersPerFile:    d.Schema.LedgersPerFile,
-			FilesPerPartition: d.Schema.FilesPerPartition,
-		},
+		Type:              d.Type,
+		Params:            d.Params,
 		NetworkPassphrase: networkPassphrase,
 	}
 }
