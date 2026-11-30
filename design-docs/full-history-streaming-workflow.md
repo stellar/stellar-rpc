@@ -82,7 +82,7 @@ Every TOML leaf is also settable from the command line:
 - Bare `queue_limit` / `max_execution_duration` keys directly on `[service.methods]` form an optional methods-wide default tier: per-method value → wide default → compiled default.
 - Not here: `friendbot_url`, which arrives with the getNetwork handler.
 
-**[preflight]** — simulateTransaction's preflight worker pool, sized once at startup. The keys keep v1's `preflight-*` names:
+**[simulation]** — simulateTransaction's worker pool, sized once at startup. The table is new in v2; the keys keep the ends of v1's `preflight-*` names:
 
 | Key | Type | Default | Description |
 |---|---|---|---|

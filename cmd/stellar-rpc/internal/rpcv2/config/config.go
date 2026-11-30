@@ -37,7 +37,7 @@ import (
 // the single source of truth and --config-path stays required.
 type Config struct {
 	Service     ServiceConfig     `toml:"service"`
-	Preflight   PreflightConfig   `toml:"preflight"`
+	Simulation  SimulationConfig  `toml:"simulation"`
 	Retention   RetentionConfig   `toml:"retention"`
 	Storage     StorageConfig     `toml:"storage"`
 	Backfill    BackfillConfig    `toml:"backfill"`
@@ -91,10 +91,11 @@ type ServiceConfig struct {
 	Methods  MethodsConfig  `toml:"methods"`
 }
 
-// PreflightConfig is [preflight] — the pool of worker processes that runs
-// simulateTransaction's preflights, sized once at startup. Its keys keep v1's
-// preflight-* names: --preflight.worker_count is v1's --preflight-worker-count.
-type PreflightConfig struct {
+// SimulationConfig is [simulation] — the pool of worker processes that runs
+// simulateTransaction, sized once at startup. The table is new in v2 and named
+// after the method; its keys keep the ends of v1's preflight-* names
+// (--simulation.worker_count is v1's --preflight-worker-count).
+type SimulationConfig struct {
 	// WorkerCount is how many worker processes run preflights concurrently; >= 1.
 	// Default GOMAXPROCS.
 	WorkerCount *uint `toml:"worker_count"`
@@ -258,7 +259,7 @@ type StorageConfig struct {
 // [backfill.buffered_storage_backend_config], which keep v1's table names.
 type BackfillConfig struct {
 	// Concurrent task-slot count for bulk backfill; >= 1. Default GOMAXPROCS.
-	// Named like [preflight].worker_count.
+	// Named like [simulation].worker_count.
 	WorkerCount *int `toml:"worker_count"`
 
 	// Per-task retries before the daemon aborts; >= 0 (0 = run once). Default
@@ -516,7 +517,7 @@ const (
 	DefaultClassicRetentionWindow uint32 = 10
 	DefaultSorobanRetentionWindow uint32 = 50
 
-	DefaultPreflightEnableDebug = true
+	DefaultSimulationEnableDebug = true
 )
 
 // [captive_core] captive-core HTTP defaults — v1's values.
@@ -645,10 +646,10 @@ func (cfg Config) WithDefaults() Config {
 	fillUint(&svc.MaxTotalResponseBytes, DefaultMaxTotalResponseBytes)
 	fillUint32(&svc.FeeStats.ClassicRetentionWindow, DefaultClassicRetentionWindow)
 	fillUint32(&svc.FeeStats.SorobanRetentionWindow, DefaultSorobanRetentionWindow)
-	fillUint(&cfg.Preflight.WorkerCount, UsableCPUs())
-	fillUint(&cfg.Preflight.WorkerQueueSize, max(UsableCPUs(), *svc.MaxRequestBatchSize))
-	fillBool(&cfg.Preflight.EnableDebug, DefaultPreflightEnableDebug)
-	fillUint(&cfg.Preflight.SimulationMemoryLimit, 0)
+	fillUint(&cfg.Simulation.WorkerCount, UsableCPUs())
+	fillUint(&cfg.Simulation.WorkerQueueSize, max(UsableCPUs(), *svc.MaxRequestBatchSize))
+	fillBool(&cfg.Simulation.EnableDebug, DefaultSimulationEnableDebug)
+	fillUint(&cfg.Simulation.SimulationMemoryLimit, 0)
 
 	// The port fills FIRST, so setting only http_port moves url with it.
 	ing := &cfg.CaptiveCore

@@ -24,8 +24,8 @@
 #
 # Values shown are the defaults unless a comment says otherwise.
 #
-# Settings that v1 also has keep v1's names: --preflight.worker_count is v1's
-# --preflight-worker-count. Where a default differs from v1's, the comment
+# Settings that v1 also has keep v1's names: --captive_core.config_path is
+# v1's --captive-core-config-path. Where a default differs from v1's, the comment
 # says so.
 
 # -----------------------------------------------------------------------------
@@ -176,9 +176,9 @@ soroban_retention_window = 50
 #max_execution_duration = "5s"
 
 # -----------------------------------------------------------------------------
-# [preflight]: the simulateTransaction worker pool
+# [simulation]: the simulateTransaction worker pool
 # -----------------------------------------------------------------------------
-[preflight]
+[simulation]
 # Concurrent preflights, and how many more may wait for a worker before new
 # requests are rejected. The worker count defaults to the number of CPUs the
 # process may use, and the queue to the larger of that and

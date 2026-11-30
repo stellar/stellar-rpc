@@ -13,7 +13,7 @@ import (
 // rpcv2 has the table [backfill]. Casing alone cannot decide the shape
 // either, because rpcv1 also has lowercase tables such as [datastore_config].
 func rpcv2Tables() []string {
-	return []string{"service", "preflight", "retention", "storage", "backfill", "captive_core", "log"}
+	return []string{"service", "simulation", "retention", "storage", "backfill", "captive_core", "log"}
 }
 
 // refuseRPCv2File returns an error, ending with hint, when the TOML file at

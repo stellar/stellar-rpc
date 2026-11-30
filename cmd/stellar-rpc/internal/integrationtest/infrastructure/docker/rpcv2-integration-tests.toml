@@ -23,7 +23,7 @@ max_request_batch_size = 10
 classic_retention_window = 10
 soroban_retention_window = 50
 
-[preflight]
+[simulation]
 enable_debug = true
 
 [backfill]
