@@ -9,8 +9,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-
-	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/backfill"
 )
 
 // A fully-populated, documented-valid config. Every section present with
@@ -62,10 +60,6 @@ type = "GCS"
 [backfill.datastore.params]
 destination_bucket_path = "my-bucket/ledgers"
 
-[backfill.buffered_storage_backend]
-buffer_size = 2000
-num_workers = 40
-
 [captive_core]
 config_path = "/etc/captive-core.toml"
 
@@ -115,8 +109,6 @@ func TestParseConfig_FullDocument(t *testing.T) {
 	assert.Equal(t, 5, *cfg.Backfill.RetryLimit)
 	assert.Equal(t, "GCS", cfg.Backfill.DataStore.Type)
 	assert.Equal(t, "my-bucket/ledgers", cfg.Backfill.DataStore.Params["destination_bucket_path"])
-	assert.Equal(t, uint32(2000), *cfg.Backfill.BufferedStorageBackend.BufferSize)
-	assert.Equal(t, uint32(40), *cfg.Backfill.BufferedStorageBackend.NumWorkers)
 	assert.Equal(t, "/etc/captive-core.toml", cfg.CaptiveCore.ConfigPath)
 	assert.Equal(t, "debug", cfg.Log.Level)
 	assert.Equal(t, "json", cfg.Log.Format)
@@ -134,11 +126,6 @@ func TestParseConfig_MinimalAppliesDefaults(t *testing.T) {
 	// Documented defaults filled.
 	assert.Equal(t, runtime.GOMAXPROCS(0), *cfg.Backfill.WorkerCount)
 	assert.Equal(t, DefaultRetryLimit, *cfg.Backfill.RetryLimit)
-	assert.Equal(t, uint32(backfill.DefaultBSBPrefetchObjects), *cfg.Backfill.BufferedStorageBackend.BufferSize)
-	assert.Equal(t, uint32(backfill.DefaultBSBDownloads), *cfg.Backfill.BufferedStorageBackend.NumWorkers)
-	assert.Equal(t, int64(backfill.DefaultBSBPrefetchBytes), *cfg.Backfill.BufferedStorageBackend.BufferBytes)
-	assert.Equal(t, uint32(backfill.DefaultBSBMaxRetries), *cfg.Backfill.BufferedStorageBackend.RetryLimit)
-	assert.Equal(t, backfill.DefaultBSBRetryWait, *cfg.Backfill.BufferedStorageBackend.RetryWait)
 	assert.Equal(t, uint32(0), *cfg.Retention.RetentionChunks)
 	assert.Equal(t, DefaultEarliestLedger, cfg.Retention.EarliestLedger)
 	assert.Equal(t, DefaultLogLevel, cfg.Log.Level)
@@ -186,14 +173,6 @@ func TestDataStoreConfig_SDKConfigCarriesPassphrase(t *testing.T) {
 	assert.Equal(t, "b/p", sdk.Params["destination_bucket_path"])
 	assert.Zero(t, sdk.Schema, "the schema always comes from the lake's manifest")
 	assert.Equal(t, "Public Global Stellar Network ; September 2015", sdk.NetworkPassphrase)
-}
-
-func TestParseConfig_ExplicitZeroBSBMaxRetriesSurvives(t *testing.T) {
-	cfg, err := ParseConfig([]byte(minimalValidConfig + "\n[backfill.buffered_storage_backend]\nretry_limit = 0\n"))
-	require.NoError(t, err)
-
-	assert.Zero(t, *cfg.Backfill.BufferedStorageBackend.RetryLimit)
-	assert.Zero(t, cfg.Backfill.BufferedStorageBackend.SDKConfig().RetryLimit)
 }
 
 func TestParseConfig_ServiceDefaults(t *testing.T) {
@@ -456,9 +435,8 @@ config_path = "/cc"
 			text: `
 [storage]
 data_path = "/d"
-[backfill.buffered_storage_backend]
+[backfill.datastore]
 bucket_path = "b/p"
-bufer_size = 10
 [captive_core]
 config_path = "/cc"
 `,

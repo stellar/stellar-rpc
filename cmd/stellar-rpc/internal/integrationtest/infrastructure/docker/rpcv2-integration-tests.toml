@@ -29,10 +29,6 @@ enable_debug = true
 [backfill]
 retry_limit = 3
 
-[backfill.buffered_storage_backend]
-retry_limit = 3
-retry_wait = "5s"
-
 [captive_core]
 config_path = "/etc/stellar/captive-core.toml"
 history_archive_urls = ["https://history.stellar.org/prd/core-live/core_live_001"]

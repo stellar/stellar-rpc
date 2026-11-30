@@ -39,7 +39,6 @@ func TestBindFlags_LockstepWithTOMLSchema(t *testing.T) {
 		"backfill.worker_count",
 		"backfill.datastore.type",
 		"backfill.datastore.params",
-		"backfill.buffered_storage_backend.retry_wait",
 		"captive_core.config_path",
 		"captive_core.history_archive_urls",
 		"log.level",
@@ -106,8 +105,6 @@ func TestApplyFlags_OverridesFileValues(t *testing.T) {
 		"--service.methods.getFeeStats.classic_retention_window=33",
 		"--backfill.worker_count=3",
 		"--captive_core.history_archive_urls=https://a.example,https://b.example",
-		"--backfill.buffered_storage_backend.retry_wait=7s",
-		"--backfill.buffered_storage_backend.buffer_bytes=1024",
 	}))
 
 	cfg, err := DecodeConfig([]byte(minimalValidConfig))
@@ -120,9 +117,6 @@ func TestApplyFlags_OverridesFileValues(t *testing.T) {
 	assert.Equal(t, uint32(33), *cfg.Service.Methods.GetFeeStats.ClassicRetentionWindow)
 	assert.Equal(t, 3, *cfg.Backfill.WorkerCount)
 	assert.Equal(t, []string{"https://a.example", "https://b.example"}, cfg.CaptiveCore.HistoryArchiveURLs)
-	assert.Equal(t, 7*time.Second, *cfg.Backfill.BufferedStorageBackend.RetryWait)
-	assert.EqualValues(t, 1024, *cfg.Backfill.BufferedStorageBackend.BufferBytes,
-		"an explicit budget must survive WithDefaults, not be replaced by the default")
 }
 
 func TestApplyFlags_BoolOverride(t *testing.T) {

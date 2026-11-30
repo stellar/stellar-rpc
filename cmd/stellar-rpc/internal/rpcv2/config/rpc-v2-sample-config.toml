@@ -213,22 +213,6 @@ type = "GCS"
 [backfill.datastore.params]
 destination_bucket_path = "my-bucket/path/to/ledgers"
 
-# Download tuning for the lake. The buffer and download settings apply per
-# chunk, so totals scale with [backfill].worker_count. The defaults differ from
-# v1's (buffer_size 100, num_workers 10, retry_limit 0, retry_wait 0): v1 reads
-# single ledgers on request, while backfill downloads whole chunks.
-[backfill.buffered_storage_backend]
-# Prefetch budget in bytes. This is what bounds memory.
-#buffer_bytes = 33_554_432  # 32 MiB
-# Concurrent downloads. At most buffer_size.
-#num_workers = 25
-# Prefetch depth in lake files (not ledgers).
-#buffer_size = 5000
-# Retries for one file download (0 means none), and the wait between them.
-# [backfill].retry_limit is separate: it retries a whole chunk.
-retry_limit = 3
-retry_wait = "5s"
-
 # -----------------------------------------------------------------------------
 # [captive_core]: live ingestion through captive stellar-core
 # -----------------------------------------------------------------------------

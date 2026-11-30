@@ -34,9 +34,9 @@ type Backend interface {
 	Tip(ctx context.Context) (uint32, error)
 }
 
-// Default buffered-storage tuning. Exported because the config package fills
-// them into an unset [backfill.buffered_storage_backend] section and the bench command uses them as
-// its flag defaults — the values are defined once, here.
+// Default buffered-storage tuning. The daemon always uses these (see
+// DefaultBSBConfig); the bench command uses them as its flag defaults, so the
+// values are defined once, here.
 const (
 	// Every value below is PER CHUNK TASK, and backfill runs [backfill].worker_count
 	// tasks at once — totals multiply by the worker count.
@@ -58,6 +58,15 @@ const (
 	DefaultBSBMaxRetries = 3
 	DefaultBSBRetryWait  = 5 * time.Second
 )
+
+// DefaultBSBConfig is the buffered-storage configuration the daemon uses for
+// every chunk task: the tuned defaults above, including the retry policy.
+func DefaultBSBConfig() ledgerbackend.BufferedStorageBackendConfig {
+	c := FillBSBDefaults(ledgerbackend.BufferedStorageBackendConfig{})
+	c.RetryLimit = DefaultBSBMaxRetries
+	c.RetryWait = DefaultBSBRetryWait
+	return c
+}
 
 // FillBSBDefaults fills unset (zero) fields; explicitly set fields are
 // honored. There is no way to disable the byte cap: zero means unset, and a
@@ -101,7 +110,7 @@ var _ Backend = (*bsbSource)(nil)
 // backend rejects BufferSize == 0). The retry fields are used VERBATIM —
 // RetryLimit 0 really means no retries — so a caller wanting the default retry
 // policy must pass DefaultBSBMaxRetries / DefaultBSBRetryWait explicitly, as
-// the daemon's config layer does for an unset [backfill.buffered_storage_backend].
+// DefaultBSBConfig does.
 func NewBSBBackend(
 	ds datastore.DataStore,
 	cfg datastore.DataStoreConfig,

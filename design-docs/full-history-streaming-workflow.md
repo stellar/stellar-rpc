@@ -110,14 +110,7 @@ Every TOML leaf is also settable from the command line:
 - The network passphrase is deliberately not a key here: the daemon copies it from the captive-core file at startup, and the SDK verifies from the lake's manifest that the lake was exported from the same network — a wrong-network lake fails startup.
 - The lake must have a manifest (`.config.json`). The daemon reads the lake's file layout from it; there is no `schema` key, and a lake without a manifest fails startup.
 
-**[backfill.buffered_storage_backend]** — tuning for the buffered-storage stream that downloads ledger objects from the datastore. Optional:
-
-| Key | Type | Default | Description |
-|---|---|---|---|
-| `buffer_size` | uint32 | `5000` | Downloaded ledgers buffered in memory; >= 1. Per BSB instance — each backfill chunk task opens its own stream. |
-| `num_workers` | uint32 | `50` | Concurrent object downloads; >= 1 and <= `buffer_size`. Per BSB instance. |
-| `retry_limit` | uint32 | `3` | Retries of ONE object download after a transient error; `0` = fail on the first error. Distinct from `[backfill].retry_limit`, which re-runs a whole chunk task. |
-| `retry_wait` | duration | `"5s"` | Pause between retries of one object download; >= 1ms. |
+The buffered-storage stream that downloads ledger objects from the datastore is not configurable. The daemon uses `backfill.DefaultBSBConfig`, tuned per chunk task: a 32 MiB prefetch budget, 25 concurrent downloads, a 5000-object prefetch depth, and 3 retries 5s apart for one object download. That last retry is distinct from `[backfill].retry_limit`, which re-runs a whole chunk task. Totals scale with `[backfill].worker_count`.
 
 **[captive_core]** — the live-network (captive core) settings:
 

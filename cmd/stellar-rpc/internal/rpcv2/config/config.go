@@ -10,7 +10,6 @@ import (
 
 	"github.com/pelletier/go-toml"
 
-	"github.com/stellar/go-stellar-sdk/ingest/ledgerbackend"
 	protocol "github.com/stellar/go-stellar-sdk/protocols/rpc"
 	"github.com/stellar/go-stellar-sdk/support/datastore"
 
@@ -263,33 +262,30 @@ type StorageConfig struct {
 	Hot         string `toml:"hot"`          // per-chunk hot RocksDB root
 }
 
-// BackfillConfig is [backfill] plus the nested [backfill.datastore] and
-// [backfill.buffered_storage_backend]. Those two hold v1's
-// [datastore_config] and [buffered_storage_backend_config] keys; the
-// enclosing [backfill] table makes the _config suffix redundant.
+// BackfillConfig is [backfill] plus the nested [backfill.datastore], which
+// holds v1's [datastore_config] keys (the enclosing [backfill] table makes the
+// _config suffix redundant). The buffered-storage download tuning is not
+// configurable: the daemon uses backfill.DefaultBSBConfig.
 type BackfillConfig struct {
 	// Concurrent task-slot count for bulk backfill; >= 1. Default GOMAXPROCS.
 	// Named like [service.methods.simulateTransaction].worker_count.
 	WorkerCount *int `toml:"worker_count"`
 
 	// Per-task retries before the daemon aborts; >= 0 (0 = run once). Default
-	// DefaultRetryLimit. Named like the SDK's buffered-storage retry_limit.
+	// DefaultRetryLimit. Named like v1's buffered_storage_backend_config.retry_limit.
 	RetryLimit *int `toml:"retry_limit"`
 
 	// DataStore is the bulk ledger source. An empty Type means no lake — backfill
 	// then replays through captive core from the history archives; otherwise any
 	// SDK datastore type is accepted.
 	DataStore DataStoreConfig `toml:"datastore"`
-
-	// BufferedStorageBackend tunes the buffered-storage stream over DataStore.
-	BufferedStorageBackend BufferedStorageBackendConfig `toml:"buffered_storage_backend"`
 }
 
 // DataStoreConfig is [backfill.datastore] — the bulk ledger source. The key
 // names match v1's [datastore_config] and the SDK's datastore.DataStoreConfig,
-// but the struct is a mirror rather than the SDK type itself: the SDK struct carries extra untagged fields
-// (NetworkPassphrase, Compression), and go-toml matches untagged exported
-// fields by name, so embedding it would silently admit those as file keys. In
+// but the struct is a mirror rather than the SDK type itself: the SDK struct
+// carries extra untagged fields (NetworkPassphrase, Compression), and go-toml
+// matches untagged exported fields by name, so embedding it would silently admit those as file keys. In
 // particular the network passphrase must never come from this file — the
 // captive-core config is its single source, and the daemon copies it into the
 // SDK config at startup (see SDKConfig).
@@ -315,53 +311,6 @@ func (d DataStoreConfig) SDKConfig(networkPassphrase string) datastore.DataStore
 		Type:              d.Type,
 		Params:            d.Params,
 		NetworkPassphrase: networkPassphrase,
-	}
-}
-
-// BufferedStorageBackendConfig is [backfill.buffered_storage_backend] —
-// tuning for the buffered-storage stream that downloads ledger objects from
-// [backfill.datastore] during backfill. The key names match v1's
-// [buffered_storage_backend_config] and the SDK's
-// ledgerbackend.BufferedStorageBackendConfig. It mirrors the SDK type rather
-// than embedding it so the fields can be pointers: an absent key is then
-// distinguishable from an explicit zero (retry_limit = 0 genuinely disables
-// retries). SDKConfig converts to the SDK type at the daemon boundary.
-type BufferedStorageBackendConfig struct {
-	// BufferSize is the prefetch depth of one chunk task, in datastore OBJECTS
-	// (an object holds ledgersPerFile ledgers). >= 1. It bounds per-object
-	// overhead, not memory.
-	BufferSize *uint32 `toml:"buffer_size"`
-	// BufferBytes is one chunk task's prefetch budget in bytes — the bound
-	// that tracks memory, since object size varies ~700x across pubnet history
-	// while a count does not. >= 1; unset takes the default.
-	BufferBytes *int64 `toml:"buffer_bytes"`
-
-	// NumWorkers is how many object downloads run concurrently for one chunk
-	// task; >= 1 and <= buffer_size.
-	NumWorkers *uint32 `toml:"num_workers"`
-	// RetryLimit caps how many times ONE object download (a single ledger file
-	// fetched from the datastore) is retried after a transient error, waiting
-	// RetryWait between attempts; when the budget is exhausted the whole stream
-	// fails. 0 = fail on the first error, no retries. This is a different knob
-	// from [backfill].retry_limit, which re-runs a whole chunk task. Default
-	// backfill.DefaultBSBMaxRetries.
-	RetryLimit *uint32 `toml:"retry_limit"`
-	// RetryWait is the pause between retries of one object download; >= 1ms
-	// (validateConfig applies the same nanosecond-typo guard as the [service]
-	// durations). Default backfill.DefaultBSBRetryWait.
-	RetryWait *time.Duration `toml:"retry_wait"`
-}
-
-// SDKConfig converts the resolved [backfill.buffered_storage_backend]
-// section into the SDK's config type. Call it only after WithDefaults, when
-// every field is non-nil.
-func (b BufferedStorageBackendConfig) SDKConfig() ledgerbackend.BufferedStorageBackendConfig {
-	return ledgerbackend.BufferedStorageBackendConfig{
-		BufferSize:  *b.BufferSize,
-		BufferBytes: *b.BufferBytes,
-		NumWorkers:  *b.NumWorkers,
-		RetryLimit:  *b.RetryLimit,
-		RetryWait:   *b.RetryWait,
 	}
 }
 
@@ -609,15 +558,6 @@ func (cfg Config) WithDefaults() Config {
 		v := DefaultRetryLimit
 		cfg.Backfill.RetryLimit = &v
 	}
-	// Resolve through backfill.FillBSBDefaults so this path and the bench
-	// cannot drift apart.
-	resolved := backfill.FillBSBDefaults(ledgerbackend.BufferedStorageBackendConfig{})
-	fillUint32(&cfg.Backfill.BufferedStorageBackend.BufferSize, resolved.BufferSize)
-	fillInt64(&cfg.Backfill.BufferedStorageBackend.BufferBytes, backfill.DefaultBSBPrefetchBytes)
-	fillUint32(&cfg.Backfill.BufferedStorageBackend.NumWorkers,
-		min(resolved.NumWorkers, *cfg.Backfill.BufferedStorageBackend.BufferSize))
-	fillUint32(&cfg.Backfill.BufferedStorageBackend.RetryLimit, backfill.DefaultBSBMaxRetries)
-	fillDuration(&cfg.Backfill.BufferedStorageBackend.RetryWait, backfill.DefaultBSBRetryWait)
 	if cfg.Retention.RetentionChunks == nil {
 		v := uint32(0)
 		cfg.Retention.RetentionChunks = &v
@@ -747,12 +687,6 @@ func fillUint(p **uint, v uint) {
 }
 
 func fillBool(p **bool, v bool) {
-	if *p == nil {
-		*p = &v
-	}
-}
-
-func fillInt64(p **int64, v int64) {
 	if *p == nil {
 		*p = &v
 	}

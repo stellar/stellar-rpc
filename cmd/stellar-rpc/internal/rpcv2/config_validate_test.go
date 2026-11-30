@@ -292,65 +292,6 @@ func TestValidateConfig_RejectsMalformedService(t *testing.T) {
 	}
 }
 
-func TestValidateConfig_RejectsMalformedBSB(t *testing.T) {
-	uint32Ptr := func(v uint32) *uint32 { return &v }
-	int64Ptr := func(v int64) *int64 { return &v }
-	durPtr := func(v time.Duration) *time.Duration { return &v }
-
-	tests := []struct {
-		name   string
-		mutate func(*config.Config)
-		want   string
-	}{
-		{
-			"zero buffer_size",
-			func(c *config.Config) { c.Backfill.BufferedStorageBackend.BufferSize = uint32Ptr(0) },
-			"[backfill.buffered_storage_backend].buffer_size",
-		},
-		{
-			"zero num_workers",
-			func(c *config.Config) { c.Backfill.BufferedStorageBackend.NumWorkers = uint32Ptr(0) },
-			"[backfill.buffered_storage_backend].num_workers",
-		},
-		{
-			// The nanosecond trap again: retry_wait = 10 decodes as 10ns.
-			"sub-millisecond retry_wait",
-			func(c *config.Config) { c.Backfill.BufferedStorageBackend.RetryWait = durPtr(10) },
-			wantNanosecondHint,
-		},
-		{
-			"num_workers above buffer_size",
-			func(c *config.Config) {
-				c.Backfill.BufferedStorageBackend.BufferSize = uint32Ptr(10)
-				c.Backfill.BufferedStorageBackend.NumWorkers = uint32Ptr(50)
-			},
-			"num_workers",
-		},
-		{
-			"negative buffer_bytes",
-			func(c *config.Config) { c.Backfill.BufferedStorageBackend.BufferBytes = int64Ptr(-1) },
-			"[backfill.buffered_storage_backend].buffer_bytes",
-		},
-		{
-			// There is no off switch; zero would silently mean "cap off" at the
-			// SDK, which is the configuration that caused #895.
-			"zero buffer_bytes",
-			func(c *config.Config) { c.Backfill.BufferedStorageBackend.BufferBytes = int64Ptr(0) },
-			"[backfill.buffered_storage_backend].buffer_bytes",
-		},
-	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			cat, _ := testCatalog(t)
-			cfg := validCfg(4, 3, "genesis")
-			tc.mutate(&cfg)
-			_, err := callValidate(t, cfg, cat, downTip())
-			require.Error(t, err)
-			assert.Contains(t, err.Error(), tc.want)
-		})
-	}
-}
-
 func TestValidateConfig_RejectsMalformedCoreHTTP(t *testing.T) {
 	uintPtr := func(v uint) *uint { return &v }
 	durPtr := func(v time.Duration) *time.Duration { return &v }
@@ -500,15 +441,6 @@ func TestValidateConfig_AcceptsCoreURLsThatCannotMisroute(t *testing.T) {
 			require.NoError(t, err)
 		})
 	}
-}
-
-func TestValidateConfig_AcceptsZeroBSBMaxRetries(t *testing.T) {
-	uint32Ptr := func(v uint32) *uint32 { return &v }
-	cat, _ := testCatalog(t)
-	cfg := validCfg(4, 3, "genesis")
-	cfg.Backfill.BufferedStorageBackend.RetryLimit = uint32Ptr(0)
-	_, err := callValidate(t, cfg, cat, downTip())
-	require.NoError(t, err)
 }
 
 // ---------------------------------------------------------------------------

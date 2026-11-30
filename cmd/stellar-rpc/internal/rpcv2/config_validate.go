@@ -73,9 +73,6 @@ func validateForm(cfg config.Config) error {
 	if retries := deref(cfg.Backfill.RetryLimit); retries < 0 {
 		return fmt.Errorf("[backfill].retry_limit must be >= 0 (got %d) — 0 means run once, no retry", retries)
 	}
-	if err := validateBSB(cfg.Backfill.BufferedStorageBackend); err != nil {
-		return err
-	}
 	// log.format silently means text unless it is exactly "json", so reject any
 	// other value rather than let a typo drop the operator to text logging. Empty is
 	// the unset sentinel WithDefaults resolves to text, so it is not a typo.
@@ -203,34 +200,6 @@ func isLoopbackHost(host string) bool {
 // ("10s"). Zero is rejected by the same check — a zero execution budget or
 // warning threshold is never intended.
 const minConfiguredDuration = time.Millisecond
-
-// validateBSB form-validates [backfill.buffered_storage_backend]. It runs AFTER WithDefaults, so
-// every pointer is non-nil. max_retries needs no check — any uint32 is valid,
-// including 0 (no retries).
-func validateBSB(bsb config.BufferedStorageBackendConfig) error {
-	if *bsb.BufferSize < 1 {
-		return errors.New("[backfill.buffered_storage_backend].buffer_size must be >= 1")
-	}
-	// There is no off switch: unset (nil, filled with the default by
-	// WithDefaults) or a positive budget. An operator wanting it effectively
-	// unbounded sets a huge value — visibly, in bytes.
-	if bytes := deref(bsb.BufferBytes); bytes < 1 {
-		return fmt.Errorf("[backfill.buffered_storage_backend].buffer_bytes (%d) must be >= 1; "+
-			"delete the key to use the default", bytes)
-	}
-	if *bsb.NumWorkers < 1 {
-		return errors.New("[backfill.buffered_storage_backend].num_workers must be >= 1")
-	}
-	if *bsb.NumWorkers > *bsb.BufferSize {
-		return fmt.Errorf("[backfill.buffered_storage_backend].num_workers (%d) cannot exceed buffer_size (%d) — "+
-			"each worker needs a buffer slot to download into", *bsb.NumWorkers, *bsb.BufferSize)
-	}
-	if *bsb.RetryWait < minConfiguredDuration {
-		return fmt.Errorf("[backfill.buffered_storage_backend].retry_wait is %v — durations below 1ms are rejected; "+
-			"a bare TOML integer parses as nanoseconds, write a string like \"5s\"", *bsb.RetryWait)
-	}
-	return nil
-}
 
 // validateByteLimits checks the [service] byte caps: the conversion cap is
 // set, and the total, when set, is at least each of the other two.
