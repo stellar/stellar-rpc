@@ -725,8 +725,8 @@ func runIngestionLoop(ctx context.Context, cat Catalog, core LedgerBackend, hotD
 			return err
 		}
 
-		// One atomic synced batch across all CFs, so a ledger is fully present or
-		// absent; it is the only per-ledger durability boundary.
+		// One atomic synced batch, so a ledger is fully present or absent; it is
+		// the only per-ledger durability boundary.
 		batch := hotDB.NewBatch()
 		putLedger(batch, lcm)
 		putTxHashes(batch, lcm)

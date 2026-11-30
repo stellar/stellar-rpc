@@ -11,10 +11,9 @@ import (
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/stores/hotchunk"
 )
 
-// HotService ingests one live ledger into the hot DB of its chunk. The ledger,
-// its tx hashes and its events commit together in one atomic write
-// (hotchunk.DB.IngestLedger). For each ledger it reports the time of each
-// phase to the sink, and then the total time.
+// HotService commits one live ledger to its chunk's hot DB in one atomic
+// write (hotchunk.DB.IngestLedger). For each ledger it reports the time of
+// each phase to the sink, and then the total time.
 //
 // It also owns the ONE ExtractLedgerTxParts walk of the live path: the walk
 // output feeds both the storage write (hotchunk takes the parts) and the fee
