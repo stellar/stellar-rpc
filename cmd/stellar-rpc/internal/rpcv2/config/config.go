@@ -107,11 +107,11 @@ type SimulationConfig struct {
 	// EnableDebug includes diagnostic events in simulateTransaction responses.
 	// Default true.
 	EnableDebug *bool `toml:"enable_debug"`
-	// SimulationMemoryLimit is the most heap memory, in bytes, the simulation
+	// MemoryLimit is the most heap memory, in bytes, the simulation
 	// library may hold in a worker process. 0 (the default) means 8 times the
 	// network's per-transaction memory limit, and any other value must be at
 	// least 16000000. Plan for about this limit + 128 MiB per worker.
-	SimulationMemoryLimit *uint `toml:"simulation_memory_limit"`
+	MemoryLimit *uint `toml:"memory_limit"`
 }
 
 // FeeStatsConfig is [service.fee_stats] — the sizes, in ledgers, of the two
@@ -649,7 +649,7 @@ func (cfg Config) WithDefaults() Config {
 	fillUint(&cfg.Simulation.WorkerCount, UsableCPUs())
 	fillUint(&cfg.Simulation.WorkerQueueSize, max(UsableCPUs(), *svc.MaxRequestBatchSize))
 	fillBool(&cfg.Simulation.EnableDebug, DefaultSimulationEnableDebug)
-	fillUint(&cfg.Simulation.SimulationMemoryLimit, 0)
+	fillUint(&cfg.Simulation.MemoryLimit, 0)
 
 	// The port fills FIRST, so setting only http_port moves url with it.
 	ing := &cfg.CaptiveCore

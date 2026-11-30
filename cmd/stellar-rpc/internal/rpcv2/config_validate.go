@@ -332,7 +332,7 @@ func validateSimulation(p config.SimulationConfig) error {
 		return errors.New("[simulation].worker_queue_size must be >= 1")
 	}
 	return limits.ValidateSimulationMemoryLimit(
-		"[simulation].simulation_memory_limit", uint64(*p.SimulationMemoryLimit))
+		"[simulation].memory_limit", uint64(*p.MemoryLimit))
 }
 
 func validatePaginatedMethods(m config.MethodsConfig) error {

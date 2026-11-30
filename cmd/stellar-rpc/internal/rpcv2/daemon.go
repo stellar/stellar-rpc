@@ -431,7 +431,7 @@ func newPreflightPool(
 		Logger:             logger,
 		CoreURL:            coreDaemon.QueryURL(),
 		CoreRequestTimeout: deref(cfg.CaptiveCore.Timeout),
-		MemoryLimit:        uint64(deref(p.SimulationMemoryLimit)),
+		MemoryLimit:        uint64(deref(p.MemoryLimit)),
 	})
 }
 

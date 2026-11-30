@@ -110,7 +110,7 @@ func TestValidateConfig_AcceptsTheMinimumSimulationMemoryLimit(t *testing.T) {
 	cat, _ := testCatalog(t)
 	cfg := validCfg(4, 3, "genesis")
 	minimum := uint(limits.MinSimulationMemoryLimit)
-	cfg.Simulation.SimulationMemoryLimit = &minimum
+	cfg.Simulation.MemoryLimit = &minimum
 	_, err := callValidate(t, cfg, cat, downTip())
 	require.NoError(t, err)
 }
@@ -273,11 +273,11 @@ func TestValidateConfig_RejectsMalformedService(t *testing.T) {
 			"[simulation].worker_queue_size",
 		},
 		{
-			"preflight simulation_memory_limit below the minimum",
+			"memory_limit below the minimum",
 			func(c *config.Config) {
-				c.Simulation.SimulationMemoryLimit = uintPtr(limits.MinSimulationMemoryLimit - 1)
+				c.Simulation.MemoryLimit = uintPtr(limits.MinSimulationMemoryLimit - 1)
 			},
-			"[simulation].simulation_memory_limit must be 0 or at least 16000000 bytes",
+			"[simulation].memory_limit must be 0 or at least 16000000 bytes",
 		},
 	}
 	for _, tc := range tests {
