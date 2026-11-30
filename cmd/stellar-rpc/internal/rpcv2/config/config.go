@@ -42,7 +42,7 @@ type Config struct {
 	Storage     StorageConfig     `toml:"storage"`
 	Backfill    BackfillConfig    `toml:"backfill"`
 	CaptiveCore CaptiveCoreConfig `toml:"captive_core"`
-	Logging     LoggingConfig     `toml:"logging"`
+	Log         LogConfig         `toml:"log"`
 }
 
 // ServiceConfig is [service] — the JSON-RPC read-serving policy (issue #882).
@@ -423,8 +423,9 @@ type CaptiveCoreConfig struct {
 	HTTPQuerySnapshotLedgers *uint `toml:"http_query_snapshot_ledgers"`
 }
 
-// LoggingConfig is [logging].
-type LoggingConfig struct {
+// LogConfig is [log]: --log.level and --log.format are v1's --log-level and
+// --log-format.
+type LogConfig struct {
 	// debug/info/warn/error; default "info".
 	Level string `toml:"level"`
 	// text/json; default "text".
@@ -437,7 +438,7 @@ const (
 
 	DefaultLogLevel  = "info"
 	DefaultLogFormat = "text"
-	// LogFormatJSON is the only non-default logging.format value; anything else is
+	// LogFormatJSON is the only non-default log.format value; anything else is
 	// rejected by validateConfig.
 	LogFormatJSON = "json"
 
@@ -624,11 +625,11 @@ func (cfg Config) WithDefaults() Config {
 	if cfg.Retention.EarliestLedger == "" {
 		cfg.Retention.EarliestLedger = DefaultEarliestLedger
 	}
-	if cfg.Logging.Level == "" {
-		cfg.Logging.Level = DefaultLogLevel
+	if cfg.Log.Level == "" {
+		cfg.Log.Level = DefaultLogLevel
 	}
-	if cfg.Logging.Format == "" {
-		cfg.Logging.Format = DefaultLogFormat
+	if cfg.Log.Format == "" {
+		cfg.Log.Format = DefaultLogFormat
 	}
 
 	svc := &cfg.Service

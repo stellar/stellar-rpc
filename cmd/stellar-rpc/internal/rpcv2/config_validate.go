@@ -76,11 +76,11 @@ func validateForm(cfg config.Config) error {
 	if err := validateBSB(cfg.Backfill.BufferedStorageBackend); err != nil {
 		return err
 	}
-	// logging.format silently means text unless it is exactly "json", so reject any
+	// log.format silently means text unless it is exactly "json", so reject any
 	// other value rather than let a typo drop the operator to text logging. Empty is
 	// the unset sentinel WithDefaults resolves to text, so it is not a typo.
-	if f := cfg.Logging.Format; f != "" && f != config.DefaultLogFormat && f != config.LogFormatJSON {
-		return fmt.Errorf("logging.format must be %q or %q; got %q",
+	if f := cfg.Log.Format; f != "" && f != config.DefaultLogFormat && f != config.LogFormatJSON {
+		return fmt.Errorf("log.format must be %q or %q; got %q",
 			config.DefaultLogFormat, config.LogFormatJSON, f)
 	}
 	// Form-validate here so validateConfig's numeric path can't hit

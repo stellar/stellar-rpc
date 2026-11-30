@@ -71,7 +71,7 @@ num_workers = 40
 [captive_core]
 config_path = "/etc/captive-core.toml"
 
-[logging]
+[log]
 level = "debug"
 format = "json"
 `
@@ -120,8 +120,8 @@ func TestParseConfig_FullDocument(t *testing.T) {
 	assert.Equal(t, uint32(2000), *cfg.Backfill.BufferedStorageBackend.BufferSize)
 	assert.Equal(t, uint32(40), *cfg.Backfill.BufferedStorageBackend.NumWorkers)
 	assert.Equal(t, "/etc/captive-core.toml", cfg.CaptiveCore.ConfigPath)
-	assert.Equal(t, "debug", cfg.Logging.Level)
-	assert.Equal(t, "json", cfg.Logging.Format)
+	assert.Equal(t, "debug", cfg.Log.Level)
+	assert.Equal(t, "json", cfg.Log.Format)
 }
 
 func TestParseConfig_MinimalAppliesDefaults(t *testing.T) {
@@ -143,8 +143,8 @@ func TestParseConfig_MinimalAppliesDefaults(t *testing.T) {
 	assert.Equal(t, backfill.DefaultBSBRetryWait, *cfg.Backfill.BufferedStorageBackend.RetryWait)
 	assert.Equal(t, uint32(0), *cfg.Retention.RetentionChunks)
 	assert.Equal(t, DefaultEarliestLedger, cfg.Retention.EarliestLedger)
-	assert.Equal(t, DefaultLogLevel, cfg.Logging.Level)
-	assert.Equal(t, DefaultLogFormat, cfg.Logging.Format)
+	assert.Equal(t, DefaultLogLevel, cfg.Log.Level)
+	assert.Equal(t, DefaultLogFormat, cfg.Log.Format)
 }
 
 func TestWithDefaults_FillsEveryPointerLeaf(t *testing.T) {

@@ -41,6 +41,6 @@ http_query_port = 11628
 timeout = "2s"
 http_query_snapshot_ledgers = 4
 
-[logging]
+[log]
 level = "debug"
 format = "text"

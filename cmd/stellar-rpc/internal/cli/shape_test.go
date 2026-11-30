@@ -33,7 +33,7 @@ func TestRPCv2TableIn(t *testing.T) {
 		{name: "rpcv1 lowercase table", content: "[datastore_config]\ntype = \"GCS\"\n", want: ""},
 		{name: "rpcv2 table", content: "[backfill]\nworker_count = 4\n", want: "backfill"},
 		{name: "rpcv2 nested table only", content: "[service.methods.getLedgers]\nqueue_limit = 1\n", want: "service"},
-		{name: "rpcv2 key without a table header", content: "logging.level = \"info\"\n", want: "logging"},
+		{name: "rpcv2 key without a table header", content: "log.level = \"info\"\n", want: "log"},
 		{name: "uppercase is not an rpcv2 table", content: "[SERVICE]\nendpoint = \"x\"\n", want: ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

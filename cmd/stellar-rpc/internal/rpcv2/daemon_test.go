@@ -59,7 +59,7 @@ earliest_ledger = "genesis"
 [captive_core]
 config_path = "/dev/null"
 
-[logging]
+[log]
 level = "debug"
 format = "text"
 %s
@@ -840,10 +840,10 @@ history_archive_urls = [%q]
 }
 
 func TestNewLogger(t *testing.T) {
-	l, err := newLogger(config.LoggingConfig{Level: "warn", Format: "json"})
+	l, err := newLogger(config.LogConfig{Level: "warn", Format: "json"})
 	require.NoError(t, err)
 	require.NotNil(t, l)
 
-	_, err = newLogger(config.LoggingConfig{Level: "bogus", Format: "text"})
+	_, err = newLogger(config.LogConfig{Level: "bogus", Format: "text"})
 	require.Error(t, err)
 }

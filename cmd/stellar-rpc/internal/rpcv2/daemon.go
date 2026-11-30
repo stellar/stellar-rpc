@@ -49,7 +49,7 @@ func RunDaemon(ctx context.Context, configPath string, flags config.FlagOverride
 // into the test log and to pass per-test settings without writing a TOML file
 // per test.
 type Options struct {
-	// Logger replaces the logger the daemon would build from [logging]. nil
+	// Logger replaces the logger the daemon would build from [log]. nil
 	// keeps the built one.
 	Logger *supportlog.Entry
 
@@ -101,7 +101,7 @@ type daemonOptions struct {
 	// inject recorders.
 	ServeReads func(ctx context.Context, reg *query.Registry, l net.Listener) error
 
-	// Logger overrides the daemon logger; nil ⇒ built from [logging].level/.format.
+	// Logger overrides the daemon logger; nil ⇒ built from [log].level/.format.
 	Logger *supportlog.Entry
 
 	// Metrics is the control-plane sink; nil ⇒ a *PrometheusMetrics on the daemon's registry.
@@ -147,7 +147,7 @@ func runDaemonWith(ctx context.Context, configPath string, opts daemonOptions) e
 
 	logger := opts.Logger
 	if logger == nil {
-		logger, err = newLogger(cfg.Logging)
+		logger, err = newLogger(cfg.Log)
 		if err != nil {
 			return err
 		}
@@ -753,11 +753,11 @@ func newArchivePool(ctx context.Context, urls []string, logger *supportlog.Entry
 	return pool, nil
 }
 
-// newLogger builds a daemon logger from the [logging] config.
-func newLogger(cfg config.LoggingConfig) (*supportlog.Entry, error) {
+// newLogger builds a daemon logger from the [log] config.
+func newLogger(cfg config.LogConfig) (*supportlog.Entry, error) {
 	level, err := logrus.ParseLevel(cfg.Level)
 	if err != nil {
-		return nil, fmt.Errorf("invalid logging.level %q: %w", cfg.Level, err)
+		return nil, fmt.Errorf("invalid log.level %q: %w", cfg.Level, err)
 	}
 	logger := supportlog.New()
 	logger.SetLevel(level)

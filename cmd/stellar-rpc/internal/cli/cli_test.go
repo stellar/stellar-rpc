@@ -218,7 +218,7 @@ func TestRPCv1RefusesRPCv2Config(t *testing.T) {
 	})
 
 	t.Run("from env", func(t *testing.T) {
-		path := writeFile(t, "v2.toml", "[logging]\nlevel = \"info\"\n")
+		path := writeFile(t, "v2.toml", "[log]\nlevel = \"info\"\n")
 		f := &fakeEntry{}
 		require.Equal(t, 1, f.run(nil, map[string]string{legacyConfigPathEnv: path}))
 		assert.Nil(t, f.v1cfg)

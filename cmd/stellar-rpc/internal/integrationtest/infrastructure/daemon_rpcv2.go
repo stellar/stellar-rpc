@@ -58,7 +58,7 @@ func (d *rpcv2Daemon) start() {
 	d.prependNetworkPassphrase()
 
 	if d.log == nil {
-		// [logging].level only shapes a logger the daemon builds itself, so the
+		// [log].level only shapes a logger the daemon builds itself, so the
 		// injected one is set to debug here to match the test TOML.
 		d.log = supportlog.New()
 		d.log.SetLevel(logrus.DebugLevel)

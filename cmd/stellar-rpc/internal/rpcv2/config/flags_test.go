@@ -43,7 +43,7 @@ func TestBindFlags_LockstepWithTOMLSchema(t *testing.T) {
 		"backfill.buffered_storage_backend_config.retry_wait",
 		"captive_core.config_path",
 		"captive_core.history_archive_urls",
-		"logging.level",
+		"log.level",
 		"service.endpoint",
 		"service.request_backlog_global_queue_limit",
 		"service.fee_stats.classic_retention_window",

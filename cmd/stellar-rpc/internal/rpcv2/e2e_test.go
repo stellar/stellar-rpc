@@ -196,7 +196,7 @@ retention_chunks = %d
 [captive_core]
 config_path = "/dev/null"
 
-[logging]
+[log]
 level = "error"
 format = "text"
 `, dataDir, retentionChunks)
