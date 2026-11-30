@@ -239,8 +239,8 @@ func runDaemonWith(ctx context.Context, configPath string, opts daemonOptions) e
 	// both the serve deps and the ingestion loop below.
 	// The method table serves them as the store.FeeStats behind getFeeStats.
 	feeWindows := feewindow.NewFeeWindows(
-		deref(cfg.Service.FeeStats.ClassicFeeWindowLedgers),
-		deref(cfg.Service.FeeStats.SorobanInclusionFeeWindowLedgers),
+		deref(cfg.Service.FeeStats.ClassicRetentionWindow),
+		deref(cfg.Service.FeeStats.SorobanRetentionWindow),
 	)
 
 	// Control-plane Metrics, the ingest sink, and the serving collectors share

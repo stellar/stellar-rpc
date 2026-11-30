@@ -122,8 +122,8 @@ type PreflightConfig struct {
 // ingestion-time memory, not request handling. Both must be positive and are
 // capped at limits.MaxFeeStatsRetentionWindow.
 type FeeStatsConfig struct {
-	ClassicFeeWindowLedgers          *uint32 `toml:"classic_fee_window_ledgers"`
-	SorobanInclusionFeeWindowLedgers *uint32 `toml:"soroban_inclusion_fee_window_ledgers"`
+	ClassicRetentionWindow *uint32 `toml:"classic_retention_window"`
+	SorobanRetentionWindow *uint32 `toml:"soroban_retention_window"`
 }
 
 // MethodsConfig is [service.methods]: one table per served JSON-RPC method,
@@ -506,8 +506,8 @@ const (
 	DefaultGetLedgersMaxItemsPerResponse     uint = 20
 	DefaultGetLedgersDefaultItemsPerResponse uint = 5
 
-	DefaultClassicFeeWindowLedgers          uint32 = 10
-	DefaultSorobanInclusionFeeWindowLedgers uint32 = 50
+	DefaultClassicRetentionWindow uint32 = 10
+	DefaultSorobanRetentionWindow uint32 = 50
 
 	DefaultPreflightEnableDebug = true
 )
@@ -636,8 +636,8 @@ func (cfg Config) WithDefaults() Config {
 	fillUint(&svc.MaxJSONConversionBytes, DefaultMaxJSONConversionBytes)
 	fillUint(&svc.MaxResponseBytes, DefaultMaxResponseBytes)
 	fillUint(&svc.MaxTotalResponseBytes, DefaultMaxTotalResponseBytes)
-	fillUint32(&svc.FeeStats.ClassicFeeWindowLedgers, DefaultClassicFeeWindowLedgers)
-	fillUint32(&svc.FeeStats.SorobanInclusionFeeWindowLedgers, DefaultSorobanInclusionFeeWindowLedgers)
+	fillUint32(&svc.FeeStats.ClassicRetentionWindow, DefaultClassicRetentionWindow)
+	fillUint32(&svc.FeeStats.SorobanRetentionWindow, DefaultSorobanRetentionWindow)
 	fillUint(&svc.Preflight.WorkerCount, UsableCPUs())
 	fillUint(&svc.Preflight.WorkerQueueSize, max(UsableCPUs(), *svc.MaxRequestBatchSize))
 	fillBool(&svc.Preflight.EnableDebug, DefaultPreflightEnableDebug)

@@ -81,8 +81,8 @@ max_total_response_bytes = 4294967296       # responses held before they are wri
 
 # Sizes, in ledgers, of the two getFeeStats windows. Each must be 1 to 1000.
 [service.fee_stats]
-classic_fee_window_ledgers = 10
-soroban_inclusion_fee_window_ledgers = 50
+classic_retention_window = 10
+soroban_retention_window = 50
 
 # Per-method limits. Every method's table has:
 #   queue_limit             Maximum outstanding requests for the method.

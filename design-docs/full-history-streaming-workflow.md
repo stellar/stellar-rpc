@@ -71,8 +71,8 @@ Every TOML leaf is also settable from the command line:
 
 | Key | Default |
 |---|---|
-| `classic_fee_window_ledgers` | `10` |
-| `soroban_inclusion_fee_window_ledgers` | `50` |
+| `classic_retention_window` | `10` |
+| `soroban_retention_window` | `50` |
 
 **[service.methods.\<methodName\>]** — one table per served method (getHealth, getNetwork, getVersionInfo, getLatestLedger, getTransaction, getTransactions, getLedgers, getEvents, getFeeStats, sendTransaction, simulateTransaction, getLedgerEntries):
 

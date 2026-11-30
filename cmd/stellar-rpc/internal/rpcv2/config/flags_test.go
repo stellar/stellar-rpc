@@ -46,7 +46,7 @@ func TestBindFlags_LockstepWithTOMLSchema(t *testing.T) {
 		"logging.level",
 		"service.endpoint",
 		"service.request_backlog_global_queue_limit",
-		"service.fee_stats.classic_fee_window_ledgers",
+		"service.fee_stats.classic_retention_window",
 		"service.methods.queue_limit",
 		"service.methods.getLedgers.queue_limit",
 		"service.methods.getLedgers.max_items_per_response",
@@ -104,7 +104,7 @@ func TestApplyFlags_OverridesFileValues(t *testing.T) {
 	require.NoError(t, fs.Parse([]string{
 		"--storage.default_data_dir=/flag/data",
 		"--service.endpoint=0.0.0.0:7777",
-		"--service.fee_stats.classic_fee_window_ledgers=33",
+		"--service.fee_stats.classic_retention_window=33",
 		"--backfill.workers=3",
 		"--ingestion.history_archive_urls=https://a.example,https://b.example",
 		"--backfill.bsb.retry_wait=7s",
@@ -118,7 +118,7 @@ func TestApplyFlags_OverridesFileValues(t *testing.T) {
 
 	assert.Equal(t, "/flag/data", cfg.Storage.DefaultDataDir)
 	assert.Equal(t, "0.0.0.0:7777", cfg.Service.Endpoint)
-	assert.Equal(t, uint32(33), *cfg.Service.FeeStats.ClassicFeeWindowLedgers)
+	assert.Equal(t, uint32(33), *cfg.Service.FeeStats.ClassicRetentionWindow)
 	assert.Equal(t, 3, *cfg.Backfill.Workers)
 	assert.Equal(t, []string{"https://a.example", "https://b.example"}, cfg.Ingestion.HistoryArchiveURLs)
 	assert.Equal(t, 7*time.Second, *cfg.Backfill.BSB.RetryWait)
