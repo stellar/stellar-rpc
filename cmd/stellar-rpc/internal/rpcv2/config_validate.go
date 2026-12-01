@@ -113,6 +113,19 @@ const (
 // The four counts are uint here but 16-bit fields in core's toml, so each is
 // range-checked to fail as a config error rather than inside core.
 func validateCaptiveCore(ing config.CaptiveCoreConfig) error {
+	preset, ok := config.LookupNetwork(ing.Network)
+	if ing.Network != "" && !ok {
+		return fmt.Errorf("[captive_core].network must be %q (or %q), %q, %q or %q; got %q",
+			config.NetworkMainnet, config.NetworkPubnet, config.NetworkTestnet, config.NetworkFuturenet,
+			config.NetworkStandalone, ing.Network)
+	}
+	// v1's rule: a network preset and different archive URLs contradict each
+	// other, so neither silently wins.
+	if len(preset.HistoryArchiveURLs) > 0 && len(ing.HistoryArchiveURLs) > 0 &&
+		!config.SameArchiveURLs(preset.HistoryArchiveURLs, ing.HistoryArchiveURLs) {
+		return fmt.Errorf("[captive_core].network = %q sets the history archives; "+
+			"remove [captive_core].history_archive_urls, or remove network and set config_path", ing.Network)
+	}
 	// Both ports must be usable. v1 read port 0 as "don't run core's HTTP
 	// server"; v2 always serves sendTransaction off the admin port and
 	// getLedgerEntries off the query port, so 0 is a broken deployment, not a mode.

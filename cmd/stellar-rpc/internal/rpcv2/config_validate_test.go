@@ -3,12 +3,14 @@ package rpcv2
 import (
 	"context"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/stellar/go-stellar-sdk/network"
 	protocol "github.com/stellar/go-stellar-sdk/protocols/rpc"
 
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/limits"
@@ -620,4 +622,44 @@ func TestValidateConfig_RejectsOversizedRetentionWindow(t *testing.T) {
 	w = config.MaxRetentionWindow
 	_, err = callValidate(t, cfg, cat, downTip())
 	require.NoError(t, err, "the maximum itself is fine")
+}
+
+func TestValidateConfig_RejectsUnknownNetwork(t *testing.T) {
+	cat, _ := testCatalog(t)
+	cfg := validCfg(4, 3, "genesis")
+	cfg.CaptiveCore.Network = "devnet"
+	_, err := callValidate(t, cfg, cat, downTip())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "[captive_core].network must be")
+}
+
+func TestValidateConfig_NetworkConflictsWithOtherArchives(t *testing.T) {
+	cat, _ := testCatalog(t)
+	cfg := validCfg(4, 3, "genesis")
+	cfg.CaptiveCore.Network = config.NetworkTestnet
+	cfg.CaptiveCore.HistoryArchiveURLs = []string{"https://archive.example"}
+	_, err := callValidate(t, cfg, cat, downTip())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "sets the history archives")
+
+	cfg.CaptiveCore.HistoryArchiveURLs = network.TestNetworkhistoryArchiveURLs
+	_, err = callValidate(t, cfg, cat, downTip())
+	require.NoError(t, err, "the preset's own URLs are not a conflict")
+
+	cfg.CaptiveCore.HistoryArchiveURLs = nil
+	for _, u := range network.TestNetworkhistoryArchiveURLs {
+		cfg.CaptiveCore.HistoryArchiveURLs = append(cfg.CaptiveCore.HistoryArchiveURLs, strings.TrimSuffix(u, "/")+"/")
+	}
+	_, err = callValidate(t, cfg, cat, downTip())
+	require.NoError(t, err, "a trailing slash on every URL is not a conflict")
+	for i, u := range cfg.CaptiveCore.HistoryArchiveURLs {
+		cfg.CaptiveCore.HistoryArchiveURLs[i] = strings.TrimSuffix(u, "/")
+	}
+	_, err = callValidate(t, cfg, cat, downTip())
+	require.NoError(t, err, "no trailing slash on any URL is not a conflict")
+
+	cfg.CaptiveCore.Network = config.NetworkStandalone
+	cfg.CaptiveCore.HistoryArchiveURLs = []string{"https://archive.example"}
+	_, err = callValidate(t, cfg, cat, downTip())
+	require.NoError(t, err, "standalone has no preset archives to conflict with")
 }

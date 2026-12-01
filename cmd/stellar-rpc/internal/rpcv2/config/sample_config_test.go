@@ -43,6 +43,7 @@ func TestSampleConfig_ShownValuesAreDefaults(t *testing.T) {
 	sim.WorkerCount, sim.WorkerQueueSize, sim.EnableDebug, sim.MemoryLimit = nil, nil, nil, nil
 	cfg.Backfill.WorkerCount = nil
 	cfg.Backfill.DataStore = config.DataStoreConfig{}
+	cfg.CaptiveCore.Network = "" // an example, not a default
 	cfg.CaptiveCore.ConfigPath = ""
 	cfg.CaptiveCore.HistoryArchiveURLs = nil
 	cfg.CaptiveCore.BinaryPath = ""

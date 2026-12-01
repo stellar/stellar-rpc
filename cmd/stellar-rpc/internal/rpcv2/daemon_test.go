@@ -862,3 +862,59 @@ func TestRetentionRounding(t *testing.T) {
 	assert.Empty(t, retentionRounding(config.HistoryConfig{RetentionWindow: window(0), EarliestLedger: "genesis"},
 		2, 0), "full history and genesis are not rounded")
 }
+
+// networkCaptiveCore is a defaulted [captive_core] section that names a
+// network and nothing else, so the preset must supply the rest.
+func networkCaptiveCore(t *testing.T, name string) config.CaptiveCoreConfig {
+	t.Helper()
+	return config.Config{CaptiveCore: config.CaptiveCoreConfig{
+		Network:    name,
+		BinaryPath: filepath.Join(t.TempDir(), "stellar-core"),
+	}}.WithDefaults().CaptiveCore
+}
+
+func TestNewCaptiveCoreOpeners_NetworkAloneIsEnough(t *testing.T) {
+	for name, want := range map[string]struct {
+		passphrase string
+		archives   []string
+	}{
+		config.NetworkMainnet:   {network.PublicNetworkPassphrase, network.PublicNetworkhistoryArchiveURLs},
+		config.NetworkPubnet:    {network.PublicNetworkPassphrase, network.PublicNetworkhistoryArchiveURLs},
+		config.NetworkTestnet:   {network.TestNetworkPassphrase, network.TestNetworkhistoryArchiveURLs},
+		config.NetworkFuturenet: {network.FutureNetworkPassphrase, network.FutureNetworkhistoryArchiveURLs},
+	} {
+		t.Run(name, func(t *testing.T) {
+			core, err := newCaptiveCoreOpeners(networkCaptiveCore(t, name), t.TempDir(), silentLogger())
+			require.NoError(t, err)
+			assert.Equal(t, want.passphrase, core.networkPassphrase)
+			assert.Equal(t, want.archives, core.archiveURLs)
+			live, ok := core.live.(*captiveCoreOpener)
+			require.True(t, ok)
+			assert.Equal(t, want.archives, live.config.HistoryArchiveURLs)
+		})
+	}
+}
+
+func TestNewCaptiveCoreOpeners_NetworkMustMatchTheFile(t *testing.T) {
+	ing := coreFileCaptiveCore(t, writeCaptiveCoreFile(t, "")) // a testnet file
+	ing.Network = config.NetworkMainnet
+	_, err := newCaptiveCoreOpeners(ing, t.TempDir(), silentLogger())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `[captive_core].network = "mainnet"`)
+
+	ing.Network = config.NetworkTestnet
+	_, err = newCaptiveCoreOpeners(ing, t.TempDir(), silentLogger())
+	require.NoError(t, err, "a file on the named network is fine")
+}
+
+func TestNewCaptiveCoreOpeners_StandaloneNeedsFileAndArchives(t *testing.T) {
+	_, err := newCaptiveCoreOpeners(networkCaptiveCore(t, config.NetworkStandalone), t.TempDir(), silentLogger())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "history_archive_urls is required")
+
+	ing := networkCaptiveCore(t, config.NetworkStandalone)
+	ing.HistoryArchiveURLs = []string{"https://archive.example"}
+	_, err = newCaptiveCoreOpeners(ing, t.TempDir(), silentLogger())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "config_path is required")
+}

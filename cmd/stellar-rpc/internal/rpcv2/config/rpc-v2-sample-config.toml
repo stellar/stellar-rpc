@@ -227,12 +227,19 @@ destination_bucket_path = "my-bucket/path/to/ledgers"
 # [captive_core]: live ingestion through captive stellar-core
 # -----------------------------------------------------------------------------
 [captive_core]
-# Required. The captive-core config file. It must set NETWORK_PASSPHRASE and
-# a quorum set. The daemon takes the network passphrase from this file; v2 has
-# no network or network_passphrase key.
+# A well-known network: "mainnet" (v1's "pubnet" also works), "testnet",
+# "futurenet" or "standalone". For the first three, config_path and
+# history_archive_urls default to the SDK's built-in values for that network,
+# so this one key is enough. As in v1, history_archive_urls must then stay
+# unset, and a config_path file (for your own quorum set) must be for the same
+# network. "standalone" sets only the network passphrase. Unset by default,
+# which takes the network from the config_path file.
+#network = "testnet"
+# The captive-core config file: NETWORK_PASSPHRASE (unless network is set) and
+# a quorum set. Required unless network is mainnet, testnet or futurenet.
 config_path = "/etc/stellar/captive-core.toml"
-# Required. History archive URLs, also the backfill source when there is no
-# lake.
+# History archive URLs, also the backfill source when there is no lake.
+# Required unless network is mainnet, testnet or futurenet.
 history_archive_urls = ["https://history.stellar.org/prd/core-live/core_live_001"]
 # Default: stellar-core on PATH.
 #binary_path = "/usr/local/bin/stellar-core"
