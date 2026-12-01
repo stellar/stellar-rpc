@@ -285,3 +285,37 @@ func TestConvert_NetworkAloneGivesNoConfigPathWarning(t *testing.T) {
 	res := convert(t, "NETWORK = \"testnet\"\n", nil)
 	assert.NotContains(t, strings.Join(res.Warnings, "\n"), "CAPTIVE_CORE_CONFIG_PATH")
 }
+
+func TestConvert_MainnetGetsThePublicLake(t *testing.T) {
+	t.Setenv("TMPDIR", t.TempDir())
+	for name, body := range map[string]string{
+		"NETWORK": "NETWORK = \"pubnet\"\n",
+		"NETWORK_PASSPHRASE": "NETWORK_PASSPHRASE = \"" + network.PublicNetworkPassphrase + "\"\n" +
+			"CAPTIVE_CORE_CONFIG_PATH = \"/cc.toml\"\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			res := convert(t, body, nil)
+			ds := res.Config.Backfill.DataStore
+			assert.Equal(t, "S3", ds.Type)
+			assert.Equal(t, "aws-public-blockchain/v1.1/stellar/ledgers/pubnet", ds.Params["destination_bucket_path"])
+			assert.Equal(t, "us-east-2", ds.Params["region"])
+			assert.Contains(t, strings.Join(res.Warnings, "\n"), "public AWS data lake")
+		})
+	}
+}
+
+func TestConvert_PublicLakeNeverReplacesTheConfigsOwn(t *testing.T) {
+	t.Setenv("TMPDIR", t.TempDir())
+	res := convert(t, "NETWORK = \"pubnet\"\n[datastore_config]\ntype = \"GCS\"\n"+
+		"[datastore_config.params]\ndestination_bucket_path = \"my/lake\"\n", nil)
+	assert.Equal(t, "GCS", res.Config.Backfill.DataStore.Type)
+	assert.Equal(t, "my/lake", res.Config.Backfill.DataStore.Params["destination_bucket_path"])
+	assert.NotContains(t, strings.Join(res.Warnings, "\n"), "public AWS data lake")
+}
+
+func TestConvert_NoPublicLakeOffMainnet(t *testing.T) {
+	// Testnet's public lake moves to a new dated folder on every reset, so a
+	// path written now would silently go stale.
+	res := convert(t, testnetV1(""), nil)
+	assert.Empty(t, res.Config.Backfill.DataStore.Type)
+}

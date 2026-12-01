@@ -80,6 +80,7 @@ Both read the rpcv1 config file and rpcv1's environment variables. rpcv1 command
 - keeps rpcv1's retention: `[history].retention_window` is always written, 120960 (seven days) unless the rpcv1 config set another value;
 - puts the rpcv2 data in a `data/` directory next to rpcv1's `DB_PATH`, and leaves rpcv1's data untouched;
 - turns `NETWORK` or a well-known `NETWORK_PASSPHRASE` into `[captive_core].network`, and fails on any other passphrase;
+- on mainnet with no `[datastore_config]`, adds the public AWS data lake (`aws-public-blockchain/v1.1/stellar/ledgers/pubnet`) as `[backfill.datastore]`, so backfill downloads history instead of replaying it. Testnet's public lake moves on every reset, so add it by hand;
 - warns about each rpcv1 setting rpcv2 has no place for, and leaves it out.
 - writes only what the rpcv1 config set. A config made by rpcv1's `gen-config-file` sets every key, so it also pins the generating machine's CPU-sized values and rpcv1's page sizes; trim those first to take rpcv2's defaults.
 
