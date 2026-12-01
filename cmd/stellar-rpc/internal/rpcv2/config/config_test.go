@@ -563,3 +563,28 @@ func TestQueryEventsMethodConfig_TypeNameAlias(t *testing.T) {
 	require.NotNil(t, cfg.Service.Methods.QueryEvents.QueueLimit)
 	assert.Equal(t, uint(3), *cfg.Service.Methods.QueryEvents.QueueLimit)
 }
+
+func TestDecodeConfig_RejectsNumericDurations(t *testing.T) {
+	// minimalValidConfig ends inside [captive_core], so a bare key line lands there.
+	for name, extra := range map[string]string{
+		"service key":         "\n[service]\nmax_request_execution_duration = 25\n",
+		"method key":          "\n[service.methods.getLedgers]\nmax_execution_duration = 10\n",
+		"embedded-type key":   "\n[service.methods.queryEvents]\nmax_execution_duration = 10\n",
+		"miscased key":        "\n[service.methods.getLedgers]\nMAX_EXECUTION_DURATION = 10\n",
+		"methods-wide tier":   "\n[service.methods]\nmax_execution_duration = 8\n",
+		"captive-core key":    "timeout = 2\n",
+		"embedded-type table": "\n[service.methods.queryEvents.PaginatedMethodConfig]\nmax_execution_duration = 5000000\n",
+		"boolean":             "timeout = true\n",
+		"float":               "timeout = 2.5\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := DecodeConfig([]byte(minimalValidConfig + extra))
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "is not a duration")
+		})
+	}
+
+	cfg, err := DecodeConfig([]byte(minimalValidConfig + "\n[service]\nmax_request_execution_duration = \"25s\"\n"))
+	require.NoError(t, err, "a string with a unit is fine")
+	assert.Equal(t, 25*time.Second, *cfg.Service.MaxRequestExecutionDuration)
+}

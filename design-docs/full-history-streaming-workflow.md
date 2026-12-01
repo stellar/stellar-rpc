@@ -53,6 +53,8 @@ Every TOML leaf is also settable from the command line:
 - `--config-path` stays required — the file is the source of truth, flags are one-off overrides.
 - No environment variables.
 
+**Value formats.** A duration is a string with a unit, such as `"10s"`, and at least 1ms; a bare number is a startup error, as in v1, since go-toml would otherwise read `timeout = 2` as 2ns.
+
 **[service]** — the JSON-RPC read-serving policy (#882; the read server enforces the serving limits — #908 — and live ingestion feeds the `[service.methods.getFeeStats]` windows — #881). Key naming: camelCase only for the JSON-RPC method table names, snake_case elsewhere. Durations are strings (`"10s"`); any duration under 1ms is rejected (a bare TOML integer parses as nanoseconds).
 
 | Key | Type | Default | Description |

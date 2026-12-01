@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
+	"strings"
 	"time"
 
 	"github.com/pelletier/go-toml"
@@ -534,11 +536,87 @@ func ParseConfig(data []byte) (Config, error) {
 // value on first start; and the removed chunks_per_txhash_index key (and its
 // whole [layout] section) is rejected, not silently ignored.
 func DecodeConfig(data []byte) (Config, error) {
+	// The duration check runs first, so a number for a duration gets its own
+	// message rather than the decoder's conversion error.
+	// Invalid TOML skips the check: the decoder below reports it.
+	if tree, err := toml.LoadBytes(data); err == nil {
+		if err := rejectNumericDurations(tree); err != nil {
+			return Config{}, fmt.Errorf("parse config: %w", err)
+		}
+	}
 	var cfg Config
 	if err := toml.NewDecoder(bytes.NewReader(data)).Strict(true).Decode(&cfg); err != nil {
 		return Config{}, fmt.Errorf("parse config: %w", err)
 	}
 	return cfg, nil
+}
+
+// rejectNumericDurations fails on a duration key written as a bare number.
+// go-toml decodes a TOML integer into a time.Duration as nanoseconds, so
+// timeout = 2 would silently mean 2ns. Like v1, v2 accepts only a string with a
+// unit, such as "2s". Keys match case-insensitively, as the decoder matches
+// them.
+func rejectNumericDurations(tree *toml.Tree) error {
+	durations := map[string]bool{}
+	durationPaths(reflect.TypeFor[Config](), "", durations)
+	var check func(t *toml.Tree, table, path string) error
+	check = func(t *toml.Tree, table, path string) error {
+		for _, k := range t.Keys() {
+			p := strings.ToLower(k)
+			if path != "" {
+				p = path + "." + p
+			}
+			switch v := t.Get(k).(type) {
+			case *toml.Tree:
+				sub := k
+				if table != "" {
+					sub = table + "." + k
+				}
+				if err := check(v, sub, p); err != nil {
+					return err
+				}
+			case string:
+			case int64, float64:
+				if durations[p] {
+					return fmt.Errorf("[%s].%s = %v is not a duration; write a string with a unit, such as \"%vs\"",
+						table, k, v, v)
+				}
+			default:
+				if durations[p] {
+					return fmt.Errorf("[%s].%s is not a duration; write a string with a unit, such as \"10s\"",
+						table, k)
+				}
+			}
+		}
+		return nil
+	}
+	return check(tree, "", "")
+}
+
+// durationPaths collects the lowercased dotted path of every duration key in t.
+// An untagged embedded struct is walked twice: flattened into its parent, as
+// the decoder reads it, and under its own type name, because go-toml also
+// accepts that table ([service.methods.queryEvents.PaginatedMethodConfig]).
+func durationPaths(t reflect.Type, prefix string, out map[string]bool) {
+	join := func(name string) string {
+		if prefix == "" {
+			return strings.ToLower(name)
+		}
+		return prefix + "." + strings.ToLower(name)
+	}
+	for f := range t.Fields() {
+		tag := f.Tag.Get("toml")
+		switch {
+		case !f.IsExported() || tag == "-":
+		case tag == "" && f.Anonymous && f.Type.Kind() == reflect.Struct:
+			durationPaths(f.Type, prefix, out)
+			durationPaths(f.Type, join(f.Name), out)
+		case leafKind(f.Type) == kindDuration:
+			out[join(tag)] = true
+		case f.Type.Kind() == reflect.Struct:
+			durationPaths(f.Type, join(tag), out)
+		}
+	}
 }
 
 // WithDefaults returns a copy of cfg with every documented default filled for

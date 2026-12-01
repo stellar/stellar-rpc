@@ -132,8 +132,7 @@ func validateCaptiveCore(ing config.CaptiveCoreConfig) error {
 			"core runs two servers and cannot bind one port twice", *ing.HTTPPort)
 	}
 	if *ing.Timeout < minConfiguredDuration {
-		return fmt.Errorf("[captive_core].timeout is %v — durations below 1ms are rejected; "+
-			"a bare TOML integer parses as nanoseconds, write a string like \"2s\"", *ing.Timeout)
+		return fmt.Errorf("[captive_core].timeout is %v; it must be at least 1ms", *ing.Timeout)
 	}
 	return validateCoreURL(ing.URL, *ing.HTTPPort)
 }
@@ -194,11 +193,9 @@ func isLoopbackHost(host string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
-// minConfiguredDuration guards go-toml v1's nanosecond trap: a bare integer
-// duration decodes as NANOSECONDS (max_execution_duration = 10 → 10ns), so any
-// configured duration under 1ms is a near-certain typo for the string form
-// ("10s"). Zero is rejected by the same check — a zero execution budget or
-// warning threshold is never intended.
+// minConfiguredDuration is the shortest duration any key accepts. Zero is
+// rejected by the same check: a zero execution budget or timeout is never
+// intended. (A bare TOML number never reaches here: DecodeConfig rejects it.)
 const minConfiguredDuration = time.Millisecond
 
 // validateByteLimits checks the [service] byte caps: the conversion cap is
@@ -276,8 +273,7 @@ func validateService(svc config.ServiceConfig) error {
 	}
 	for _, dd := range durations {
 		if dd.d < minConfiguredDuration {
-			return fmt.Errorf("%s is %v — durations below 1ms are rejected; "+
-				"a bare TOML integer parses as nanoseconds, write a string like \"10s\"", dd.name, dd.d)
+			return fmt.Errorf("%s is %v; it must be at least 1ms", dd.name, dd.d)
 		}
 	}
 

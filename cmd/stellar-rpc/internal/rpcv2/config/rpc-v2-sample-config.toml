@@ -19,8 +19,8 @@
 # --backfill.datastore.params=region=us-east-1 sets one entry, and a list flag
 # replaces the whole list.
 #
-# Durations are strings such as "10s" or "500ms". A bare integer is read as
-# nanoseconds, and durations under 1ms are rejected.
+# Durations are strings with a unit, such as "10s" or "500ms", and at least
+# 1ms. A bare number is rejected: timeout = 2 is a startup error, not 2ns.
 #
 # Values shown are the defaults unless a comment says otherwise.
 #

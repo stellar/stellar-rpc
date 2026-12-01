@@ -17,9 +17,9 @@ import (
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/config"
 )
 
-// wantNanosecondHint is the fragment every sub-millisecond-duration rejection
-// carries, telling the operator to write the string form instead.
-const wantNanosecondHint = "nanoseconds"
+// wantTooShortHint is the fragment every sub-millisecond-duration rejection
+// carries.
+const wantTooShortHint = "at least 1ms"
 
 // validCfg builds a valid Config; callers mutate one field to drive a rejection.
 // Defaults are applied, matching production (validateConfig's contract is a
@@ -190,10 +190,10 @@ func TestValidateConfig_RejectsMalformedService(t *testing.T) {
 			"queue_limit",
 		},
 		{
-			// The nanosecond trap: a bare TOML integer 10 decodes as 10ns.
+			// A sub-millisecond duration, which only a string like "10ns" can now express.
 			"sub-millisecond duration",
 			func(c *config.Config) { c.Service.Methods.GetEvents.MaxExecutionDuration = durPtr(10) },
-			wantNanosecondHint,
+			wantTooShortHint,
 		},
 		{
 			"zero global execution duration",
@@ -236,7 +236,7 @@ func TestValidateConfig_RejectsMalformedService(t *testing.T) {
 		{
 			"sub-millisecond simulateTransaction duration",
 			func(c *config.Config) { c.Service.Methods.SimulateTransaction.MaxExecutionDuration = durPtr(15) },
-			wantNanosecondHint,
+			wantTooShortHint,
 		},
 		{
 			"zero getLedgerEntries queue_limit",
@@ -332,10 +332,10 @@ func TestValidateConfig_RejectsMalformedCoreHTTP(t *testing.T) {
 			"cannot bind one port twice",
 		},
 		{
-			// The nanosecond trap once more: [captive_core].timeout = 2 is 2ns.
+			// A sub-millisecond timeout.
 			"sub-millisecond [captive_core].timeout",
 			func(c *config.Config) { c.CaptiveCore.Timeout = durPtr(2) },
-			wantNanosecondHint,
+			wantTooShortHint,
 		},
 	}
 	for _, tc := range tests {
