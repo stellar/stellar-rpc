@@ -54,9 +54,9 @@ An SDK can use one `getVersionInfo` call to find if the node serves `queryEvents
 
 | Field | Type | Description | Configuration |
 |---|---|---|---|
-| `keeps` | string | `"all"` when the node keeps every ledger from `fromLedger`. `"latest"` when the node keeps the most recent `ledgers` ledgers. | `[history].retention_chunks`: `0` gives `"all"` |
+| `keeps` | string | `"all"` when the node keeps every ledger from `fromLedger`. `"latest"` when the node keeps the most recent `ledgers` ledgers. | `[history].retention_window`: `0` gives `"all"` |
 | `fromLedger` | number | The first ledger that the node keeps. Only when `keeps` is `"all"`. | `[history].earliest_ledger`, as fixed at first start |
-| `ledgers` | number | The minimum number of ledgers that the node keeps: `retention_chunks` × 10,000. The node can keep up to one chunk more. Only when `keeps` is `"latest"`. | `[history].retention_chunks` |
+| `ledgers` | number | The minimum number of ledgers that the node keeps: `retention_window` rounded up to a multiple of 10,000. The node can keep up to one chunk more. Only when `keeps` is `"latest"`. | `[history].retention_window` |
 
 `retention` gives the ledgers that the node keeps after it has all the data that its configuration sets. During backfill, or before the window is full, the node has fewer ledgers. `getHealth` gives the ledgers that the node has now.
 

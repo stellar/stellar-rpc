@@ -45,14 +45,14 @@ func validateConfig(
 
 	if earliestPinned {
 		// --- 2. Restart: confirm earliest_ledger unchanged. ---
-		if err := confirmEarliestUnchanged(cfg.History.EarliestLedger, earliestStored); err != nil {
+		if err := confirmEarliestUnchanged(string(cfg.History.EarliestLedger), earliestStored); err != nil {
 			return 0, err
 		}
 		return earliestStored, nil
 	}
 
 	// --- 3. First start: resolve, then pin earliest_ledger. ---
-	earliest, err := resolveEarliestFirstStart(ctx, cfg.History.EarliestLedger, tip)
+	earliest, err := resolveEarliestFirstStart(ctx, string(cfg.History.EarliestLedger), tip)
 	if err != nil {
 		return 0, err
 	}
@@ -82,8 +82,11 @@ func validateForm(cfg config.Config) error {
 	}
 	// Form-validate here so validateConfig's numeric path can't hit
 	// chunk.IDFromLedger's sub-genesis panic.
-	if err := validateEarliestForm(cfg.History.EarliestLedger); err != nil {
+	if err := validateEarliestForm(string(cfg.History.EarliestLedger)); err != nil {
 		return err
+	}
+	if w := deref(cfg.History.RetentionWindow); w > config.MaxRetentionWindow {
+		return fmt.Errorf("[history].retention_window is %d; the most it can be is %d", w, config.MaxRetentionWindow)
 	}
 	if err := validateCaptiveCore(cfg.CaptiveCore); err != nil {
 		return err
@@ -373,7 +376,9 @@ func confirmEarliestUnchanged(configured string, stored uint32) error {
 	}
 	want := uint32(chunk.FirstLedgerSeq)
 	if configured != config.EarliestGenesis {
-		want = mustParseUint32(configured)
+		// The pin holds the rounded value, so compare rounded: restarting with
+		// the same unaligned number must not look like a change.
+		want = chunkStart(mustParseUint32(configured))
 	}
 	if want != stored {
 		return fmt.Errorf("earliest_ledger changed: stored=%d, config=%q. "+
@@ -384,21 +389,15 @@ func confirmEarliestUnchanged(configured string, stored uint32) error {
 }
 
 // validateEarliestForm checks the static form of earliest_ledger ("genesis",
-// "now", or a chunk-aligned decimal ledger >= genesis); it does not resolve "now"
+// "now", or a decimal ledger >= genesis, rounded down later); it does not resolve "now"
 // or check a numeric floor against the tip (first-start-only work).
 func validateEarliestForm(earliest string) error {
 	if earliest == config.EarliestGenesis || earliest == config.EarliestNow {
 		return nil
 	}
 	n, err := strconv.ParseUint(earliest, 10, 32)
-	if err != nil {
-		return fmt.Errorf("earliest_ledger must be %q, %q, or a chunk-aligned "+
-			"ledger >= %d; got %q", config.EarliestGenesis, config.EarliestNow, chunk.FirstLedgerSeq, earliest)
-	}
-	ledger := uint32(n)
-	if ledger < chunk.FirstLedgerSeq || ledger != chunk.IDFromLedger(ledger).FirstLedger() {
-		return fmt.Errorf("earliest_ledger must be %q, %q, or a chunk-aligned "+
-			"ledger >= %d; got %q (not chunk-aligned or sub-genesis)",
+	if err != nil || uint32(n) < chunk.FirstLedgerSeq {
+		return fmt.Errorf("[history].earliest_ledger must be %q, %q, or a ledger number >= %d; got %q",
 			config.EarliestGenesis, config.EarliestNow, chunk.FirstLedgerSeq, earliest)
 	}
 	return nil
@@ -428,17 +427,17 @@ func resolveEarliestFirstStart(
 	default:
 		// Numeric: pinned immutably, so it must be checked against a real tip — a
 		// floor ahead of the network would become permanent and resume from a future ledger.
-		floor := mustParseUint32(earliest)
+		asked := mustParseUint32(earliest)
 		t, err := sampleTipWithRetry(ctx, tip, defaultTipBackoff, defaultTipMaxAttempts)
 		if err != nil {
 			return 0, fmt.Errorf("first start with a numeric earliest_ledger needs a "+
 				"reachable, ready backend to validate the floor against the network tip: %w", err)
 		}
-		if floor > t {
+		if asked > t {
 			return 0, fmt.Errorf("earliest_ledger (%d) is past the current network tip (%d); reject",
-				floor, t)
+				asked, t)
 		}
-		return floor, nil
+		return chunkStart(asked), nil
 	}
 }
 
@@ -459,4 +458,10 @@ func deref[T any](p *T) T {
 		return zero
 	}
 	return *p
+}
+
+// chunkStart rounds a ledger down to the first ledger of its chunk, the
+// granularity storage works in. ledger must be >= chunk.FirstLedgerSeq.
+func chunkStart(ledger uint32) uint32 {
+	return chunk.IDFromLedger(ledger).FirstLedger()
 }

@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"time"
 
 	"github.com/pelletier/go-toml"
@@ -228,8 +229,19 @@ func runDaemonWith(ctx context.Context, configPath string, opts daemonOptions) e
 	}
 
 	// Bind the retention policy once, on the far side of validation: earliest is
-	// validateConfig's return — pinned and chunk-aligned.
-	retention := geometry.NewRetention(deref(cfg.History.RetentionChunks), chunk.IDFromLedger(earliest))
+	// validateConfig's return — pinned and chunk-aligned. The window is rounded
+	// up to whole chunks, and the log says what that came to.
+	retention := geometry.NewRetention(cfg.History.RetentionChunks(), chunk.IDFromLedger(earliest))
+	logger.WithFields(supportlog.F{
+		"earliest_ledger_configured": cfg.History.EarliestLedger,
+		"earliest_ledger":            earliest,
+		"retention_window":           deref(cfg.History.RetentionWindow),
+		"retention_chunks":           cfg.History.RetentionChunks(),
+		"retention_window_rounded":   retention.RetentionWindow(),
+	}).Info("resolved retention (0 = full history); storage keeps whole 10,000-ledger chunks plus the one in progress")
+	for _, note := range retentionRounding(cfg.History, earliest, retention.RetentionWindow()) {
+		logger.Warn(note)
+	}
 
 	// The getFeeStats windows, sized by [service.methods.getFeeStats] (validated 1..1000
 	// by validateConfig just above). Owned here at daemon level: live ingestion
@@ -769,3 +781,20 @@ func newLogger(cfg config.LogConfig) (*supportlog.Entry, error) {
 
 // compile-time interface checks.
 var _ CoreOpener = (*captiveCoreOpener)(nil)
+
+// retentionRounding says how [history] was rounded to whole 10,000-ledger
+// chunks, one note per value that changed, so an operator who asked for an
+// exact window or starting ledger can see what the node keeps instead.
+// earliest is the pinned ledger; rounded is the window in ledgers.
+func retentionRounding(h config.HistoryConfig, earliest, rounded uint32) []string {
+	var notes []string
+	if w := deref(h.RetentionWindow); w != 0 && w != rounded {
+		notes = append(notes, fmt.Sprintf("[history].retention_window = %d was rounded up to %d ledgers "+
+			"(whole 10,000-ledger chunks); the node also keeps the chunk in progress", w, rounded))
+	}
+	if n, err := strconv.ParseUint(string(h.EarliestLedger), 10, 32); err == nil && uint32(n) != earliest {
+		notes = append(notes, fmt.Sprintf("[history].earliest_ledger = %d was rounded down to %d, "+
+			"the first ledger of its 10,000-ledger chunk", n, earliest))
+	}
+	return notes
+}

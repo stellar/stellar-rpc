@@ -148,7 +148,7 @@ func queryEventsLimits(cfg config.Config) eventsapi.QueryEventsLimits {
 }
 
 // versionInfoRetention returns the retention getVersionInfo reports: every
-// ledger from the pinned earliest ledger when retention_chunks is 0, else the
+// ledger from the pinned earliest ledger when retention_window is 0, else the
 // window in ledgers.
 func versionInfoRetention(r geometry.Retention) *protocol.Retention {
 	if window := r.RetentionWindow(); window > 0 {
