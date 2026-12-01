@@ -220,13 +220,13 @@ func TestValidateConfig_RejectsMalformedService(t *testing.T) {
 		},
 		{
 			"fee window above the cap",
-			func(c *config.Config) { c.Service.Methods.GetFeeStats.ClassicRetentionWindow = uint32Ptr(1001) },
-			"classic_retention_window",
+			func(c *config.Config) { c.Service.Methods.GetFeeStats.ClassicWindowLedgers = uint32Ptr(1001) },
+			"classic_window_ledgers",
 		},
 		{
 			"zero fee window",
-			func(c *config.Config) { c.Service.Methods.GetFeeStats.SorobanRetentionWindow = uint32Ptr(0) },
-			"soroban_retention_window",
+			func(c *config.Config) { c.Service.Methods.GetFeeStats.SorobanWindowLedgers = uint32Ptr(0) },
+			"soroban_window_ledgers",
 		},
 		{
 			"zero sendTransaction queue_limit",

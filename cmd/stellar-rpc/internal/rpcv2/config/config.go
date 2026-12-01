@@ -128,8 +128,8 @@ type FeeStatsMethodConfig struct {
 	QueueLimit           *uint          `toml:"queue_limit"`
 	MaxExecutionDuration *time.Duration `toml:"max_execution_duration"`
 
-	ClassicRetentionWindow *uint32 `toml:"classic_retention_window"`
-	SorobanRetentionWindow *uint32 `toml:"soroban_retention_window"`
+	ClassicWindowLedgers *uint32 `toml:"classic_window_ledgers"`
+	SorobanWindowLedgers *uint32 `toml:"soroban_window_ledgers"`
 }
 
 // MethodsConfig is [service.methods]: one table per served JSON-RPC method,
@@ -463,8 +463,8 @@ const (
 	DefaultGetLedgersMaxLimit     uint = 20
 	DefaultGetLedgersDefaultLimit uint = 5
 
-	DefaultClassicRetentionWindow uint32 = 10
-	DefaultSorobanRetentionWindow uint32 = 50
+	DefaultClassicWindowLedgers uint32 = 10
+	DefaultSorobanWindowLedgers uint32 = 50
 
 	DefaultSimulationEnableDebug = true
 )
@@ -584,8 +584,8 @@ func (cfg Config) WithDefaults() Config {
 	fillUint(&svc.MaxJSONConversionBytes, DefaultMaxJSONConversionBytes)
 	fillUint(&svc.MaxResponseBytes, DefaultMaxResponseBytes)
 	fillUint(&svc.MaxTotalResponseBytes, DefaultMaxTotalResponseBytes)
-	fillUint32(&svc.Methods.GetFeeStats.ClassicRetentionWindow, DefaultClassicRetentionWindow)
-	fillUint32(&svc.Methods.GetFeeStats.SorobanRetentionWindow, DefaultSorobanRetentionWindow)
+	fillUint32(&svc.Methods.GetFeeStats.ClassicWindowLedgers, DefaultClassicWindowLedgers)
+	fillUint32(&svc.Methods.GetFeeStats.SorobanWindowLedgers, DefaultSorobanWindowLedgers)
 	sim := &svc.Methods.SimulateTransaction
 	fillUint(&sim.WorkerCount, UsableCPUs())
 	fillUint(&sim.WorkerQueueSize, max(UsableCPUs(), *svc.MaxRequestBatchSize))

@@ -158,8 +158,8 @@ max_total_response_bytes = 4294967296       # responses held before they are wri
 [service.methods.getFeeStats]
 #queue_limit = 100
 #max_execution_duration = "5s"
-classic_retention_window = 10
-soroban_retention_window = 50
+classic_window_ledgers = 10
+soroban_window_ledgers = 50
 
 # These three depend on captive core, reached through the ports in [captive_core].
 [service.methods.sendTransaction]
