@@ -47,18 +47,6 @@ func rpcv2TableIn(tree *toml.Tree) string {
 	return ""
 }
 
-// refuseRPCv1File returns an error when the TOML file at path is an rpcv1
-// config. Without this check, tiered storage fails on the file with a list of
-// undecoded keys. A file that cannot be read or parsed is left to the rpcv2
-// loader, which reports the error itself.
-func refuseRPCv1File(path string) error {
-	if v1, err := isRPCv1File(path); err != nil || !v1 {
-		return nil //nolint:nilerr // the rpcv2 loader reports read and parse errors
-	}
-	return fmt.Errorf("the config file (%s) appears to be for --%s=%s; tiered storage needs a new config file",
-		path, StorageEngineFlag, EngineLegacy)
-}
-
 // isRPCv1File reports whether the TOML file at path is an rpcv1 config: it has
 // an rpcv1-style key (upper case, or one of rpcv1's few tables) and no rpcv2
 // table in any letter case, as rpcv2's decoder matches keys. A key that is not

@@ -43,6 +43,11 @@ const (
 	EngineLegacy      = "legacy"
 	EngineTiered      = "tiered"
 
+	// UpgradeConfigFlag lets rpcv2 start from an rpcv1 config by converting it
+	// in memory. The file is not changed; `stellar-rpc upgrade` rewrites it.
+	UpgradeConfigFlag = "upgrade-config"
+	UpgradeConfigEnv  = "STELLAR_RPC_UPGRADE_CONFIG"
+
 	// ConfigPathFlag names the config file in both modes.
 	ConfigPathFlag = "config-path"
 	ConfigPathEnv  = "STELLAR_RPC_CONFIG_PATH"

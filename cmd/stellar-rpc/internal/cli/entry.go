@@ -25,7 +25,7 @@ type Entry struct {
 
 	// Tests replace the two daemon launches with recorders.
 	startRPCv1 func(cfg *v1config.Config) error
-	startRPCv2 func(configPath string, flags v2config.FlagOverrides) error
+	startRPCv2 func(configPath string, configData []byte, flags v2config.FlagOverrides) error
 }
 
 // genConfigFileUse is the subcommand that prints the mode's compiled defaults.
@@ -103,6 +103,7 @@ func (e *Entry) rootCommand(mode Mode, runErr *error) (*cobra.Command, error) {
 		"'"+EngineLegacy+"' (limited retention) or '"+
 			EngineTiered+"' (unlimited) ("+StorageEngineEnv+")")
 	root.AddCommand(e.versionCommand(mode))
+	root.AddCommand(e.upgradeCommand(runErr))
 	return root, nil
 }
 
