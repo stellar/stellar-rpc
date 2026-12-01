@@ -103,7 +103,7 @@ history_archive_urls = [
 ]
 ```
 
-**Retention** defaults to full history. Leave the `[retention]` section at its defaults.
+**Retention** defaults to full history. Leave the `[history]` section at its defaults.
 
 **Splitting storage across disks (optional):** By default, the node keeps all of its data under `data_path`. If a single NVMe volume is too small for full history, you can put one of the two large stores (`ledgers` or `events`) on a second NVMe volume. The stores are:
 

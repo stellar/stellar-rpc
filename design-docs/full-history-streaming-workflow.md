@@ -77,7 +77,7 @@ Every TOML leaf is also settable from the command line:
 - Bare `queue_limit` / `max_execution_duration` keys directly on `[service.methods]` form an optional methods-wide default tier: per-method value → wide default → compiled default.
 - Not here: `friendbot_url`, which arrives with the getNetwork handler.
 
-**[retention]** — the two inputs to the retention floor; the effective floor is the higher of the two:
+**[history]** — how much ledger history the daemon keeps: the two inputs to the retention floor; the effective floor is the higher of the two:
 
 | Key | Type | Default | Description |
 |---|---|---|---|

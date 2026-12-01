@@ -37,7 +37,7 @@ max_execution_duration = "2s"
 classic_retention_window = 20
 soroban_retention_window = 60
 
-[retention]
+[history]
 earliest_ledger = "now"
 retention_chunks = 100
 
@@ -96,8 +96,8 @@ func TestParseConfig_FullDocument(t *testing.T) {
 	assert.Equal(t, uint32(20), *cfg.Service.Methods.GetFeeStats.ClassicRetentionWindow)
 	assert.Equal(t, uint32(60), *cfg.Service.Methods.GetFeeStats.SorobanRetentionWindow)
 
-	assert.Equal(t, "now", cfg.Retention.EarliestLedger)
-	assert.Equal(t, uint32(100), *cfg.Retention.RetentionChunks)
+	assert.Equal(t, "now", cfg.History.EarliestLedger)
+	assert.Equal(t, uint32(100), *cfg.History.RetentionChunks)
 	assert.Equal(t, "/var/lib/fullhistory", cfg.Storage.DataPath)
 	assert.Equal(t, "/mnt/catalog", cfg.Storage.Catalog)
 	assert.Equal(t, "/mnt/ledgers", cfg.Storage.Ledgers)
@@ -126,8 +126,8 @@ func TestParseConfig_MinimalAppliesDefaults(t *testing.T) {
 	// Documented defaults filled.
 	assert.Equal(t, runtime.GOMAXPROCS(0), *cfg.Backfill.WorkerCount)
 	assert.Equal(t, DefaultRetryLimit, *cfg.Backfill.RetryLimit)
-	assert.Equal(t, uint32(0), *cfg.Retention.RetentionChunks)
-	assert.Equal(t, DefaultEarliestLedger, cfg.Retention.EarliestLedger)
+	assert.Equal(t, uint32(0), *cfg.History.RetentionChunks)
+	assert.Equal(t, DefaultEarliestLedger, cfg.History.EarliestLedger)
 	assert.Equal(t, DefaultLogLevel, cfg.Log.Level)
 	assert.Equal(t, DefaultLogFormat, cfg.Log.Format)
 }
@@ -403,7 +403,7 @@ config_path = "/cc"
 			text: `
 [storage]
 data_path = "/d"
-[retention]
+[history]
 earliest_ledgr = "now"
 [captive_core]
 config_path = "/cc"

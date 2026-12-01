@@ -24,7 +24,7 @@ import (
 // resolved StartConfig.
 //
 // Sections are grouped by what a field GOVERNS, not by which phase touches it.
-// earliest_ledger ([retention]) is the one PINNED field — written immutably on
+// earliest_ledger ([history]) is the one PINNED field — written immutably on
 // first start (PinEarliestLedger) and validated against its pin (abort on
 // mismatch) on every restart; its field doc flags the set-once contract.
 // (The tx-hash index width is not configurable — it is the fixed
@@ -36,7 +36,7 @@ import (
 // the single source of truth and --config-path stays required.
 type Config struct {
 	Service     ServiceConfig     `toml:"service"`
-	Retention   RetentionConfig   `toml:"retention"`
+	History     HistoryConfig     `toml:"history"`
 	Storage     StorageConfig     `toml:"storage"`
 	Backfill    BackfillConfig    `toml:"backfill"`
 	CaptiveCore CaptiveCoreConfig `toml:"captive_core"`
@@ -231,9 +231,10 @@ type HealthMethodConfig struct {
 	MaxHealthyLedgerLatency *time.Duration `toml:"max_healthy_ledger_latency"`
 }
 
-// RetentionConfig is [retention] — the two inputs to the retention floor:
+// HistoryConfig is [history]: how much ledger history this daemon keeps. Its
+// two keys are the inputs to the retention floor:
 // floor = max(sliding(retention_chunks), earliest_ledger).
-type RetentionConfig struct {
+type HistoryConfig struct {
 	// Earliest ledger this daemon will ever have data for: "genesis", "now", or a
 	// chunk-aligned decimal ledger. PINNED — written on first start
 	// (PinEarliestLedger) and validated-or-abort on every restart, so it can never
@@ -558,12 +559,12 @@ func (cfg Config) WithDefaults() Config {
 		v := DefaultRetryLimit
 		cfg.Backfill.RetryLimit = &v
 	}
-	if cfg.Retention.RetentionChunks == nil {
+	if cfg.History.RetentionChunks == nil {
 		v := uint32(0)
-		cfg.Retention.RetentionChunks = &v
+		cfg.History.RetentionChunks = &v
 	}
-	if cfg.Retention.EarliestLedger == "" {
-		cfg.Retention.EarliestLedger = DefaultEarliestLedger
+	if cfg.History.EarliestLedger == "" {
+		cfg.History.EarliestLedger = DefaultEarliestLedger
 	}
 	if cfg.Log.Level == "" {
 		cfg.Log.Level = DefaultLogLevel

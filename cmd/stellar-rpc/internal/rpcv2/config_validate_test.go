@@ -27,7 +27,7 @@ const wantNanosecondHint = "nanoseconds"
 func validCfg(workers, maxRetries int, earliest string) config.Config {
 	return config.Config{
 		Storage:     config.StorageConfig{DataPath: "/data"},
-		Retention:   config.RetentionConfig{EarliestLedger: earliest},
+		History:     config.HistoryConfig{EarliestLedger: earliest},
 		Backfill:    config.BackfillConfig{WorkerCount: &workers, RetryLimit: &maxRetries},
 		CaptiveCore: config.CaptiveCoreConfig{ConfigPath: "/cc"},
 	}.WithDefaults()

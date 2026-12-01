@@ -229,7 +229,7 @@ func runDaemonWith(ctx context.Context, configPath string, opts daemonOptions) e
 
 	// Bind the retention policy once, on the far side of validation: earliest is
 	// validateConfig's return — pinned and chunk-aligned.
-	retention := geometry.NewRetention(deref(cfg.Retention.RetentionChunks), chunk.IDFromLedger(earliest))
+	retention := geometry.NewRetention(deref(cfg.History.RetentionChunks), chunk.IDFromLedger(earliest))
 
 	// The getFeeStats windows, sized by [service.methods.getFeeStats] (validated 1..1000
 	// by validateConfig just above). Owned here at daemon level: live ingestion

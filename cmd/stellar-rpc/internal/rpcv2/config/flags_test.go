@@ -34,8 +34,8 @@ func TestBindFlags_LockstepWithTOMLSchema(t *testing.T) {
 	for _, name := range []string{
 		"storage.data_path",
 		"storage.hot",
-		"retention.earliest_ledger",
-		"retention.retention_chunks",
+		"history.earliest_ledger",
+		"history.retention_chunks",
 		"backfill.worker_count",
 		"backfill.datastore.type",
 		"backfill.datastore.params",

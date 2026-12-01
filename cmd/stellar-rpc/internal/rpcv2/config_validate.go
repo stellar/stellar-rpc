@@ -45,14 +45,14 @@ func validateConfig(
 
 	if earliestPinned {
 		// --- 2. Restart: confirm earliest_ledger unchanged. ---
-		if err := confirmEarliestUnchanged(cfg.Retention.EarliestLedger, earliestStored); err != nil {
+		if err := confirmEarliestUnchanged(cfg.History.EarliestLedger, earliestStored); err != nil {
 			return 0, err
 		}
 		return earliestStored, nil
 	}
 
 	// --- 3. First start: resolve, then pin earliest_ledger. ---
-	earliest, err := resolveEarliestFirstStart(ctx, cfg.Retention.EarliestLedger, tip)
+	earliest, err := resolveEarliestFirstStart(ctx, cfg.History.EarliestLedger, tip)
 	if err != nil {
 		return 0, err
 	}
@@ -82,7 +82,7 @@ func validateForm(cfg config.Config) error {
 	}
 	// Form-validate here so validateConfig's numeric path can't hit
 	// chunk.IDFromLedger's sub-genesis panic.
-	if err := validateEarliestForm(cfg.Retention.EarliestLedger); err != nil {
+	if err := validateEarliestForm(cfg.History.EarliestLedger); err != nil {
 		return err
 	}
 	if err := validateCaptiveCore(cfg.CaptiveCore); err != nil {

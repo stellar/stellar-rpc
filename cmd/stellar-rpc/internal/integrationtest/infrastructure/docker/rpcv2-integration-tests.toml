@@ -7,7 +7,7 @@
 [storage]
 data_path = "/var/stellar/rpc-v2"
 
-[retention]
+[history]
 earliest_ledger = "genesis"
 retention_chunks = 0
 

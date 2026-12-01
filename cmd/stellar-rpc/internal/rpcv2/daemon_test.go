@@ -53,7 +53,7 @@ func writeTempConfig(t *testing.T, extra string) (string, string) {
 [storage]
 data_path = %q
 
-[retention]
+[history]
 earliest_ledger = "genesis"
 
 [captive_core]
@@ -386,7 +386,7 @@ func writeTempConfigNow(t *testing.T) (string, string) {
 	body := fmt.Sprintf(`
 [storage]
 data_path = %q
-[retention]
+[history]
 earliest_ledger = "now"
 [captive_core]
 config_path = "/dev/null"
@@ -399,7 +399,7 @@ config_path = "/dev/null"
 func TestRunDaemon_RequiresDataDir(t *testing.T) {
 	configPath := filepath.Join(t.TempDir(), "daemon.toml")
 	require.NoError(t, os.WriteFile(configPath, []byte(`
-[retention]
+[history]
 earliest_ledger = "genesis"
 [captive_core]
 config_path = "/dev/null"
@@ -783,7 +783,7 @@ func TestRunDaemon_NoLakeBackfillsThroughCaptiveCore(t *testing.T) {
 [storage]
 data_path = %q
 
-[retention]
+[history]
 earliest_ledger = "genesis"
 
 [backfill]

@@ -189,7 +189,7 @@ func e2eConfigPath(t *testing.T, dataDir string, retentionChunks uint32) string 
 [storage]
 data_path = %q
 
-[retention]
+[history]
 earliest_ledger = "genesis"
 retention_chunks = %d
 
