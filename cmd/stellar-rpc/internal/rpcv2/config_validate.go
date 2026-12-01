@@ -66,6 +66,11 @@ func validateConfig(
 // no backend, no filesystem. It runs AFTER WithDefaults (pointers non-nil) and
 // BEFORE the daemon opens anything, so a malformed config is rejected without
 // side effects.
+// ValidateForm runs the stateless config checks validateConfig starts with:
+// no catalog, no backend, no filesystem. The rpcv1 config converter uses it to
+// check its output before anything runs on it.
+func ValidateForm(cfg config.Config) error { return validateForm(cfg) }
+
 func validateForm(cfg config.Config) error {
 	if workers := deref(cfg.Backfill.WorkerCount); workers < 1 {
 		return fmt.Errorf("[backfill].worker_count must be >= 1 (got %d) — a zero pool deadlocks executePlan", workers)

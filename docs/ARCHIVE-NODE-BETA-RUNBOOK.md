@@ -70,6 +70,21 @@ The archive node requires two primary configuration files:
 
 These will go in the `/srv/rpc-archive/config/` folder.
 
+**Upgrading an existing rpcv1 node:** an rpcv1 config converts to rpcv2 in one of two ways.
+
+- `stellar-rpc upgrade config.toml` rewrites the file as an rpcv2 config and keeps the original as `config.toml.old`. It refuses to overwrite an existing `.old` unless given `--force`, and refuses a symlinked file, such as a mounted Kubernetes ConfigMap.
+- `--enable-rpcv2 --upgrade-config` (or `STELLAR_RPC_UPGRADE_CONFIG=true`) converts the file in memory at each start and leaves it unchanged, so it works with read-only mounts. It logs the converted config: commit that to your ConfigMap or repository, then drop the flag.
+
+Both read the rpcv1 config file and rpcv1's environment variables. rpcv1 command-line flags are not read; move them into the file first. `upgrade` reads the environment of the shell it runs in, so run it where the service's variables are set, or check the result against them. The conversion:
+
+- keeps rpcv1's retention: `[history].retention_window` is always written, 120960 (seven days) unless the rpcv1 config set another value;
+- puts the rpcv2 data in a `data/` directory next to rpcv1's `DB_PATH`, and leaves rpcv1's data untouched;
+- turns `NETWORK` or a well-known `NETWORK_PASSPHRASE` into `[captive_core].network`, and fails on any other passphrase;
+- warns about each rpcv1 setting rpcv2 has no place for, and leaves it out.
+- writes only what the rpcv1 config set. A config made by rpcv1's `gen-config-file` sets every key, so it also pins the generating machine's CPU-sized values and rpcv1's page sizes; trim those first to take rpcv2's defaults.
+
+The first rpcv2 start backfills into the new store before it is ready. To go back to rpcv1, restore the rpcv1 config and drop `--enable-rpcv2`.
+
 ### 5.1 RPC Configuration (`/srv/rpc-archive/config/rpc-archive.toml`)
 
 **Note:** The RPC server doesn't take its settings from environment variables, including the ones standard Stellar RPC uses (`ENDPOINT`, `NETWORK_PASSPHRASE`, `CAPTIVE_CORE_CONFIG_PATH` and so on). Set its parameters in `rpc-archive.toml`, or pass them as command-line flags named after their TOML path, such as `--service.endpoint=0.0.0.0:8000`.

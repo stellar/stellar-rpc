@@ -28,7 +28,7 @@ type Entry struct {
 
 	// Tests replace the two daemon launches with recorders.
 	startRPCv1 func(cfg *v1config.Config) error
-	startRPCv2 func(configPath string, flags v2config.FlagOverrides) error
+	startRPCv2 func(configPath string, configData []byte, flags v2config.FlagOverrides) error
 }
 
 // genConfigFileUse is the subcommand that prints the mode's compiled defaults.
@@ -111,6 +111,7 @@ func (e *Entry) rootCommand(mode Mode, runErr *error) (*cobra.Command, error) {
 		"run the rpcv2 full-history daemon instead of rpcv1 ("+EnableRPCv2Env+")")
 	flags.Lookup(EnableRPCv2Flag).Hidden = e.DisableRPCv2
 	root.AddCommand(e.versionCommand(mode))
+	root.AddCommand(e.upgradeCommand(runErr))
 	return root, nil
 }
 

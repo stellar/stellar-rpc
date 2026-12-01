@@ -72,6 +72,7 @@ type fakeEntry struct {
 	stdout, stderr bytes.Buffer
 	v1cfg          *v1config.Config
 	v2path         string
+	v2data         []byte
 	v2flags        v2config.FlagOverrides
 	v2calls        int
 }
@@ -92,8 +93,9 @@ func (f *fakeEntry) run(args []string, env map[string]string) int {
 			f.v1cfg = cfg
 			return nil
 		},
-		startRPCv2: func(configPath string, flags v2config.FlagOverrides) error {
+		startRPCv2: func(configPath string, configData []byte, flags v2config.FlagOverrides) error {
 			f.v2path = configPath
+			f.v2data = configData
 			f.v2flags = flags
 			f.v2calls++
 			return nil

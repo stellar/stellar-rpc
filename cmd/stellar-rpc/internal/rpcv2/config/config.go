@@ -612,6 +612,12 @@ func LoadConfigWithFlags(path string, fs FlagOverrides) (Config, error) {
 	if err != nil {
 		return Config{}, fmt.Errorf("read config %q: %w", path, err)
 	}
+	return LoadConfigBytesWithFlags(data, fs)
+}
+
+// LoadConfigBytesWithFlags is LoadConfigWithFlags for a config already in
+// memory, such as one converted from an rpcv1 config at startup.
+func LoadConfigBytesWithFlags(data []byte, fs FlagOverrides) (Config, error) {
 	cfg, err := DecodeConfig(data)
 	if err != nil {
 		return Config{}, err

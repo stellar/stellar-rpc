@@ -1,6 +1,8 @@
 package cli
 
 import (
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -40,6 +42,33 @@ func TestRPCv2TableIn(t *testing.T) {
 			tree, err := toml.Load(tc.content)
 			require.NoError(t, err)
 			assert.Equal(t, tc.want, rpcv2TableIn(tree))
+		})
+	}
+}
+
+func TestIsRPCv1File(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		content string
+		want    bool
+	}{
+		{name: "rpcv1 keys", content: "NETWORK_PASSPHRASE = \"x\"\n", want: true},
+		{
+			name:    "rpcv1 BACKFILL is not rpcv2's [backfill]",
+			content: "NETWORK_PASSPHRASE = \"x\"\nBACKFILL = true\n",
+			want:    true,
+		},
+		{name: "rpcv1 lowercase table", content: "[datastore_config]\ntype = \"GCS\"\n", want: true},
+		{name: "rpcv2 table", content: "[backfill]\nworker_count = 4\n", want: false},
+		{name: "miscased rpcv2 table", content: "ENDPOINT = \"x\"\n[SERVICE]\nendpoint = \"x\"\n", want: false},
+		{name: "empty file", content: "", want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "c.toml")
+			require.NoError(t, os.WriteFile(path, []byte(tc.content), 0o600))
+			got, err := isRPCv1File(path)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got)
 		})
 	}
 }

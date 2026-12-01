@@ -2,6 +2,8 @@ package cli
 
 import (
 	"fmt"
+	"slices"
+	"strings"
 
 	"github.com/pelletier/go-toml"
 )
@@ -43,4 +45,36 @@ func rpcv2TableIn(tree *toml.Tree) string {
 		}
 	}
 	return ""
+}
+
+// isRPCv1File reports whether the TOML file at path is an rpcv1 config: it has
+// an rpcv1-style key (upper case, or one of rpcv1's few tables) and no rpcv2
+// table in any letter case, as rpcv2's decoder matches keys. A key that is not
+// a table, like rpcv1's BACKFILL = true, never counts as an rpcv2 table. A miscased or
+// misspelled rpcv2 file is therefore not mistaken for rpcv1.
+func isRPCv1File(path string) (bool, error) {
+	tree, err := toml.LoadFile(path)
+	if err != nil {
+		return false, err
+	}
+	v1Key := false
+	for _, k := range tree.Keys() {
+		// Only a table counts: rpcv1's top-level BACKFILL = true shares a
+		// name with rpcv2's [backfill].
+		_, isTable := tree.Get(k).(*toml.Tree)
+		for _, t := range rpcv2Tables() {
+			if isTable && strings.EqualFold(k, t) {
+				return false, nil
+			}
+		}
+		if k == strings.ToUpper(k) || slices.Contains(rpcv1Tables(), k) {
+			v1Key = true
+		}
+	}
+	return v1Key, nil
+}
+
+// rpcv1Tables are rpcv1's lower-case tables.
+func rpcv1Tables() []string {
+	return []string{"datastore_config", "buffered_storage_backend_config", "ingest_load_test_config"}
 }

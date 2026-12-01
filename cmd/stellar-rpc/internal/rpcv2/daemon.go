@@ -57,6 +57,11 @@ type Options struct {
 	// Flags carries overrides registered by config.BindFlags; nil = none.
 	Flags config.FlagOverrides
 
+	// ConfigData, when set, is the config itself, and configPath only names it
+	// in messages. The CLI sets it to an rpcv1 config converted in memory
+	// (--upgrade-config), since the file on disk may be read-only.
+	ConfigData []byte
+
 	// OnListen, when set, is called once with the addresses the read server
 	// and the admin server bound. admin is nil when [service].admin_endpoint
 	// is empty. A caller that configured port 0 learns the chosen ports here.
@@ -70,7 +75,9 @@ func RunDaemonWithOptions(ctx context.Context, configPath string, opts Options) 
 	// sampling, core wiring) — runs on the signal-derived ctx, so a drain that
 	// lands mid-startup unwinds with ctx-shaped errors. Classify those as the
 	// clean shutdown they are; a nonzero exit must keep meaning failure.
-	err := runDaemonWith(ctx, configPath, daemonOptions{Logger: opts.Logger, Flags: opts.Flags, OnListen: opts.OnListen})
+	err := runDaemonWith(ctx, configPath, daemonOptions{
+		Logger: opts.Logger, Flags: opts.Flags, OnListen: opts.OnListen, ConfigData: opts.ConfigData,
+	})
 	if ctx.Err() == nil {
 		return err
 	}
@@ -85,6 +92,9 @@ func RunDaemonWithOptions(ctx context.Context, configPath string, opts Options) 
 
 // daemonOptions carries the daemon's injectable seams; production leaves every field zero.
 type daemonOptions struct {
+	// ConfigData, when set, replaces reading configPath; see Options.ConfigData.
+	ConfigData []byte
+
 	// Backend is the bulk ledger source backfill freezes from and samples the tip from.
 	// nil ⇒ runDaemonWith builds it: the bulk lake from [backfill.datastore], else —
 	// with history archives configured — captive core replaying from the archives
@@ -133,7 +143,13 @@ type daemonOptions struct {
 //nolint:cyclop,funlen // linear startup sequence; each branch is one wiring step
 func runDaemonWith(ctx context.Context, configPath string, opts daemonOptions) error {
 	// --- Load + form-validate the config. ---
-	cfg, err := config.LoadConfigWithFlags(configPath, opts.Flags)
+	var cfg config.Config
+	var err error
+	if opts.ConfigData != nil {
+		cfg, err = config.LoadConfigBytesWithFlags(opts.ConfigData, opts.Flags)
+	} else {
+		cfg, err = config.LoadConfigWithFlags(configPath, opts.Flags)
+	}
 	if err != nil {
 		return err
 	}
