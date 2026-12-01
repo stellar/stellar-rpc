@@ -350,8 +350,8 @@ func validateFeeWindows(fs config.FeeStatsMethodConfig) error {
 		name string
 		v    uint32
 	}{
-		{"[service.methods.getFeeStats].classic_window_ledgers", *fs.ClassicWindowLedgers},
-		{"[service.methods.getFeeStats].soroban_window_ledgers", *fs.SorobanWindowLedgers},
+		{"[service.methods.getFeeStats].classic_retention_window", *fs.ClassicRetentionWindow},
+		{"[service.methods.getFeeStats].soroban_retention_window", *fs.SorobanRetentionWindow},
 	}
 	for _, fw := range feeWindows {
 		if fw.v < 1 {

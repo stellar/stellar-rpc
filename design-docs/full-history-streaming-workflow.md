@@ -73,7 +73,7 @@ Every TOML leaf is also settable from the command line:
 - The three paginated methods (getTransactions, getLedgers, getEvents) add `max_limit` / `default_limit`. Two deliberate breaks from v1's page sizes (TODO: revisit under the v2 benchmarking epic): getEvents max is 1000 (the v2 API's spec constant, not v1's 10000), and getLedgers is 20/5 (one item is a full ledger's meta — megabytes each — so v1's 200/50 could produce >100MB responses).
 - getHealth adds `max_healthy_ledger_latency` (default `"30s"`).
 - simulateTransaction adds its worker pool, sized once at startup. The keys keep the ends of v1's `preflight-*` names: `worker_count` (default `GOMAXPROCS`), `worker_queue_size` (default the larger of `GOMAXPROCS` and `max_request_batch_size`), `enable_debug` (default `true`), and `memory_limit` (default `0`, meaning 8 times the network's per-transaction memory limit; any other value must be at least 16000000).
-- getFeeStats adds `classic_window_ledgers` (default `10`) and `soroban_window_ledgers` (default `50`): the sizes, in ledgers (1..1000), of its in-memory fee windows. Live ingestion feeds them (#881), so they size ingestion-time memory rather than request handling.
+- getFeeStats adds `classic_retention_window` (default `10`) and `soroban_retention_window` (default `50`): the sizes, in ledgers (1..1000), of its in-memory fee windows. Live ingestion feeds them (#881), so they size ingestion-time memory rather than request handling.
 - Bare `queue_limit` / `max_execution_duration` keys directly on `[service.methods]` form an optional methods-wide default tier: per-method value → wide default → compiled default.
 - Not here: `friendbot_url`, which arrives with the getNetwork handler.
 

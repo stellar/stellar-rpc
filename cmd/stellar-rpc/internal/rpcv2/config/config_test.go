@@ -34,8 +34,8 @@ default_limit = 40
 
 [service.methods.getFeeStats]
 max_execution_duration = "2s"
-classic_window_ledgers = 20
-soroban_window_ledgers = 60
+classic_retention_window = 20
+soroban_retention_window = 60
 
 [history]
 earliest_ledger = "now"
@@ -93,8 +93,8 @@ func TestParseConfig_FullDocument(t *testing.T) {
 	assert.Equal(t, 30*time.Second, *cfg.Service.MaxRequestExecutionDuration)
 	assert.Equal(t, 3*time.Second, *cfg.Service.RequestExecutionWarningThreshold)
 	assert.Equal(t, uint(4), *cfg.Service.MaxRequestBatchSize)
-	assert.Equal(t, uint32(20), *cfg.Service.Methods.GetFeeStats.ClassicWindowLedgers)
-	assert.Equal(t, uint32(60), *cfg.Service.Methods.GetFeeStats.SorobanWindowLedgers)
+	assert.Equal(t, uint32(20), *cfg.Service.Methods.GetFeeStats.ClassicRetentionWindow)
+	assert.Equal(t, uint32(60), *cfg.Service.Methods.GetFeeStats.SorobanRetentionWindow)
 
 	assert.Equal(t, "now", cfg.History.EarliestLedger)
 	assert.Equal(t, uint32(100), *cfg.History.RetentionChunks)
@@ -189,8 +189,8 @@ func TestParseConfig_ServiceDefaults(t *testing.T) {
 	assert.Equal(t, DefaultMaxJSONConversionBytes, *cfg.Service.MaxJSONConversionBytes)
 	assert.Equal(t, DefaultMaxResponseBytes, *cfg.Service.MaxResponseBytes)
 	assert.Equal(t, DefaultMaxTotalResponseBytes, *cfg.Service.MaxTotalResponseBytes)
-	assert.Equal(t, DefaultClassicWindowLedgers, *cfg.Service.Methods.GetFeeStats.ClassicWindowLedgers)
-	assert.Equal(t, DefaultSorobanWindowLedgers, *cfg.Service.Methods.GetFeeStats.SorobanWindowLedgers)
+	assert.Equal(t, DefaultClassicRetentionWindow, *cfg.Service.Methods.GetFeeStats.ClassicRetentionWindow)
+	assert.Equal(t, DefaultSorobanRetentionWindow, *cfg.Service.Methods.GetFeeStats.SorobanRetentionWindow)
 
 	m := cfg.Service.Methods
 	assert.Nil(t, m.QueueLimit, "the wide-default tier stays unset")
