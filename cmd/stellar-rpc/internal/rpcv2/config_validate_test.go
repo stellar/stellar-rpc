@@ -109,7 +109,7 @@ func TestValidateConfig_AcceptsMinWorkersAndZeroRetries(t *testing.T) {
 func TestValidateConfig_AcceptsTheMinimumSimulationMemoryLimit(t *testing.T) {
 	cat, _ := testCatalog(t)
 	cfg := validCfg(4, 3, "genesis")
-	minimum := uint(limits.MinSimulationMemoryLimit)
+	minimum := config.ByteSize(limits.MinSimulationMemoryLimit)
 	cfg.Service.Methods.SimulateTransaction.MemoryLimit = &minimum
 	_, err := callValidate(t, cfg, cat, downTip())
 	require.NoError(t, err)
@@ -169,13 +169,13 @@ func TestValidateConfig_RejectsMalformedService(t *testing.T) {
 		},
 		{
 			"zero max_json_conversion_bytes",
-			func(c *config.Config) { c.Service.MaxJSONConversionBytes = uintPtr(0) },
+			func(c *config.Config) { c.Service.MaxJSONConversionBytes = new(config.ByteSize(0)) },
 			"max_json_conversion_bytes",
 		},
 		{
 			"max_total_response_bytes under max_json_conversion_bytes",
 			func(c *config.Config) {
-				c.Service.MaxTotalResponseBytes = uintPtr(*c.Service.MaxJSONConversionBytes - 1)
+				c.Service.MaxTotalResponseBytes = new(*c.Service.MaxJSONConversionBytes - 1)
 			},
 			"max_total_response_bytes",
 		},
@@ -275,7 +275,7 @@ func TestValidateConfig_RejectsMalformedService(t *testing.T) {
 		{
 			"memory_limit below the minimum",
 			func(c *config.Config) {
-				c.Service.Methods.SimulateTransaction.MemoryLimit = uintPtr(limits.MinSimulationMemoryLimit - 1)
+				c.Service.Methods.SimulateTransaction.MemoryLimit = new(config.ByteSize(limits.MinSimulationMemoryLimit - 1))
 			},
 			"[service.methods.simulateTransaction].memory_limit must be 0 or at least 16000000 bytes",
 		},

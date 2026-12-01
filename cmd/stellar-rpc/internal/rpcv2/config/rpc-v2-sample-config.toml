@@ -19,6 +19,10 @@
 # --backfill.datastore.params=region=us-east-1 sets one entry, and a list flag
 # replaces the whole list.
 #
+# Byte sizes are a number of bytes or a string with a binary unit, such as
+# "256MiB" (B, KiB, MiB, GiB, TiB). "MB" and the other decimal units are
+# rejected as ambiguous.
+#
 # Durations are strings such as "10s" or "500ms". A bare integer is read as
 # nanoseconds, and durations under 1ms are rejected.
 #
@@ -81,9 +85,9 @@ request_backlog_global_queue_limit = 5000   # in-flight requests, all methods
 max_request_execution_duration = "25s"      # longer requests fail with HTTP 504
 request_execution_warning_threshold = "5s"  # longer requests log a warning
 max_request_batch_size = 10                 # calls in one JSON-RPC batch
-max_json_conversion_bytes = 268435456       # JSON from one XDR value with xdrFormat "json"
+max_json_conversion_bytes = "256MiB"        # JSON from one XDR value with xdrFormat "json"
 max_response_bytes = 0                      # XDR or JSON in one response; pages end early; 0 means no limit
-max_total_response_bytes = 4294967296       # responses held before they are written, all methods together; 0 means no limit
+max_total_response_bytes = "4GiB"           # responses held before they are written, all methods together; 0 means no limit
 
 # Per-method limits. Every method's table has:
 #   queue_limit             Maximum outstanding requests for the method.

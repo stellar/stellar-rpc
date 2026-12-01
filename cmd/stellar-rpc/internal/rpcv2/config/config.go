@@ -75,16 +75,16 @@ type ServiceConfig struct {
 	MaxRequestBatchSize *uint `toml:"max_request_batch_size"`
 	// MaxJSONConversionBytes is the most JSON one XDR value may convert to in
 	// an xdrFormat "json" response. A larger value fails the request.
-	MaxJSONConversionBytes *uint `toml:"max_json_conversion_bytes"`
+	MaxJSONConversionBytes *ByteSize `toml:"max_json_conversion_bytes"`
 	// MaxResponseBytes is the most XDR or JSON one response may carry.
 	// getLedgerEntries fails a larger response; getLedgers, getTransactions,
 	// getEvents and queryEvents end the page early. Zero, the default, means
 	// no limit.
-	MaxResponseBytes *uint `toml:"max_response_bytes"`
+	MaxResponseBytes *ByteSize `toml:"max_response_bytes"`
 	// MaxTotalResponseBytes is the most bytes all responses may hold together
 	// before they are written. While they do, a larger response fails. Zero
 	// means no limit.
-	MaxTotalResponseBytes *uint `toml:"max_total_response_bytes"`
+	MaxTotalResponseBytes *ByteSize `toml:"max_total_response_bytes"`
 
 	Methods MethodsConfig `toml:"methods"`
 }
@@ -113,7 +113,7 @@ type SimulateTransactionMethodConfig struct {
 	// library may hold in a worker process. 0 (the default) means 8 times the
 	// network's per-transaction memory limit, and any other value must be at
 	// least 16000000. Plan for about this limit + 128 MiB per worker.
-	MemoryLimit *uint `toml:"memory_limit"`
+	MemoryLimit *ByteSize `toml:"memory_limit"`
 }
 
 // FeeStatsMethodConfig extends MethodConfig for getFeeStats with the sizes, in
@@ -411,12 +411,12 @@ const (
 	DefaultMaxRequestBatchSize              uint          = 10
 	// DefaultMaxJSONConversionBytes is twice v1's 128 MiB, as the archive
 	// node's minimum RAM is twice v1's.
-	DefaultMaxJSONConversionBytes uint = 256 * 1024 * 1024
+	DefaultMaxJSONConversionBytes ByteSize = 256 * 1024 * 1024
 	// DefaultMaxResponseBytes is no limit, as on v1.
-	DefaultMaxResponseBytes uint = 0
+	DefaultMaxResponseBytes ByteSize = 0
 	// DefaultMaxTotalResponseBytes is two DefaultMaxJSONConversionBytes per CPU
 	// slot on the node's minimum hardware: 8 vCPUs and 32 GiB, 8 GiB of it core's.
-	DefaultMaxTotalResponseBytes uint = 4 * 1024 * 1024 * 1024
+	DefaultMaxTotalResponseBytes ByteSize = 4 * 1024 * 1024 * 1024
 
 	// DefaultMethodQueueLimit and the three below it are the compiled
 	// per-method defaults — the last tier of the methods cascade.
@@ -581,16 +581,16 @@ func (cfg Config) WithDefaults() Config {
 	fillDuration(&svc.MaxRequestExecutionDuration, DefaultMaxRequestExecutionDuration)
 	fillDuration(&svc.RequestExecutionWarningThreshold, DefaultRequestExecutionWarningThreshold)
 	fillUint(&svc.MaxRequestBatchSize, DefaultMaxRequestBatchSize)
-	fillUint(&svc.MaxJSONConversionBytes, DefaultMaxJSONConversionBytes)
-	fillUint(&svc.MaxResponseBytes, DefaultMaxResponseBytes)
-	fillUint(&svc.MaxTotalResponseBytes, DefaultMaxTotalResponseBytes)
+	fillByteSize(&svc.MaxJSONConversionBytes, DefaultMaxJSONConversionBytes)
+	fillByteSize(&svc.MaxResponseBytes, DefaultMaxResponseBytes)
+	fillByteSize(&svc.MaxTotalResponseBytes, DefaultMaxTotalResponseBytes)
 	fillUint32(&svc.Methods.GetFeeStats.ClassicRetentionWindow, DefaultClassicRetentionWindow)
 	fillUint32(&svc.Methods.GetFeeStats.SorobanRetentionWindow, DefaultSorobanRetentionWindow)
 	sim := &svc.Methods.SimulateTransaction
 	fillUint(&sim.WorkerCount, UsableCPUs())
 	fillUint(&sim.WorkerQueueSize, max(UsableCPUs(), *svc.MaxRequestBatchSize))
 	fillBool(&sim.EnableDebug, DefaultSimulationEnableDebug)
-	fillUint(&sim.MemoryLimit, 0)
+	fillByteSize(&sim.MemoryLimit, 0)
 
 	// The port fills FIRST, so setting only http_port moves url with it.
 	ing := &cfg.CaptiveCore
@@ -688,6 +688,12 @@ func fillUint(p **uint, v uint) {
 }
 
 func fillBool(p **bool, v bool) {
+	if *p == nil {
+		*p = &v
+	}
+}
+
+func fillByteSize(p **ByteSize, v ByteSize) {
 	if *p == nil {
 		*p = &v
 	}

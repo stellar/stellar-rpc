@@ -53,6 +53,8 @@ Every TOML leaf is also settable from the command line:
 - `--config-path` stays required — the file is the source of truth, flags are one-off overrides.
 - No environment variables.
 
+**Value formats.** A byte size is a number of bytes or a string with a binary unit: `"256MiB"` (B, KiB, MiB, GiB, TiB). Decimal units such as `MB` are rejected as ambiguous, and so are fractions.
+
 **[service]** — the JSON-RPC read-serving policy (#882; the read server enforces the serving limits — #908 — and live ingestion feeds the `[service.methods.getFeeStats]` windows — #881). Key naming: camelCase only for the JSON-RPC method table names, snake_case elsewhere. Durations are strings (`"10s"`); any duration under 1ms is rejected (a bare TOML integer parses as nanoseconds).
 
 | Key | Type | Default | Description |
@@ -63,9 +65,9 @@ Every TOML leaf is also settable from the command line:
 | `max_request_execution_duration` | duration | `"25s"` | HTTP-layer global timeout. |
 | `request_execution_warning_threshold` | duration | `"5s"` | Slower requests log a warning. |
 | `max_request_batch_size` | uint | `10` | Most calls in one JSON-RPC batch; a larger batch gets one error and none of its calls run. |
-| `max_json_conversion_bytes` | uint | `268435456` (256 MiB) | Most JSON one XDR value may convert to with `xdrFormat: "json"`; a larger value fails the request. |
-| `max_response_bytes` | uint | `0` | Most XDR or JSON one response may carry; `0` = no limit. getLedgerEntries fails a larger response; getLedgers, getTransactions, getEvents and queryEvents end the page early. |
-| `max_total_response_bytes` | uint | `4294967296` (4 GiB) | Most bytes all responses may hold together before they are written; while they do, a response over 4 KiB fails. `0` = no limit; otherwise at least `max_response_bytes` and `max_json_conversion_bytes`. |
+| `max_json_conversion_bytes` | byte size | `"256MiB"` | Most JSON one XDR value may convert to with `xdrFormat: "json"`; a larger value fails the request. |
+| `max_response_bytes` | byte size | `0` | Most XDR or JSON one response may carry; `0` = no limit. getLedgerEntries fails a larger response; getLedgers, getTransactions, getEvents and queryEvents end the page early. |
+| `max_total_response_bytes` | byte size | `"4GiB"` | Most bytes all responses may hold together before they are written; while they do, a response over 4 KiB fails. `0` = no limit; otherwise at least `max_response_bytes` and `max_json_conversion_bytes`. |
 
 **[service.methods.\<methodName\>]** — one table per served method (getHealth, getNetwork, getVersionInfo, getLatestLedger, getTransaction, getTransactions, getLedgers, getEvents, getFeeStats, sendTransaction, simulateTransaction, getLedgerEntries):
 

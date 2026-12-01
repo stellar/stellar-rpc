@@ -69,7 +69,7 @@ func newJSONRPCHandler(cfg config.Config, p handlerParams) jsonrpc.Handler {
 		}
 	}
 
-	xdr2json.SetMaxOutputBytes(deref(cfg.Service.MaxJSONConversionBytes))
+	xdr2json.SetMaxOutputBytes(uint(deref(cfg.Service.MaxJSONConversionBytes)))
 	return jsonrpc.NewHandler(jsonrpc.Params{
 		Daemon:                p.daemon,
 		Logger:                p.logger,
@@ -78,7 +78,7 @@ func newJSONRPCHandler(cfg config.Config, p handlerParams) jsonrpc.Handler {
 		GlobalDurationWarning: deref(cfg.Service.RequestExecutionWarningThreshold),
 		GlobalDurationLimit:   deref(cfg.Service.MaxRequestExecutionDuration),
 		MaxRequestBatchSize:   deref(cfg.Service.MaxRequestBatchSize),
-		MaxTotalResponseBytes: deref(cfg.Service.MaxTotalResponseBytes),
+		MaxTotalResponseBytes: uint(deref(cfg.Service.MaxTotalResponseBytes)),
 	})
 }
 
@@ -99,7 +99,7 @@ func buildHandlerSpecs(cfg config.Config, p handlerParams) []jsonrpc.HandlerSpec
 			GetEventsHandler: eventsapi.NewV1Handler(eventsapi.Limits{
 				MaxLimit:         deref(m.GetEvents.MaxLimit),
 				DefaultLimit:     deref(m.GetEvents.DefaultLimit),
-				MaxResponseBytes: deref(cfg.Service.MaxResponseBytes),
+				MaxResponseBytes: uint(deref(cfg.Service.MaxResponseBytes)),
 			}, p.logger),
 			VersionInfo: methods.VersionInfoReport{
 				Methods:   slices.Sorted(maps.Keys(limitsByMethod(m))),
@@ -120,7 +120,7 @@ func buildHandlerSpecs(cfg config.Config, p handlerParams) []jsonrpc.HandlerSpec
 			DefaultLedgersLimit:      deref(m.GetLedgers.DefaultLimit),
 			MaxTransactionsLimit:     deref(m.GetTransactions.MaxLimit),
 			DefaultTransactionsLimit: deref(m.GetTransactions.DefaultLimit),
-			MaxResponseBytes:         deref(cfg.Service.MaxResponseBytes),
+			MaxResponseBytes:         uint(deref(cfg.Service.MaxResponseBytes)),
 		})
 	specs = append(specs, jsonrpc.HandlerSpec{
 		MethodName: protocol.QueryEventsMethodName,
@@ -141,7 +141,7 @@ func queryEventsLimits(cfg config.Config) eventsapi.QueryEventsLimits {
 		Limits: eventsapi.Limits{
 			MaxLimit:         deref(m.MaxLimit),
 			DefaultLimit:     deref(m.DefaultLimit),
-			MaxResponseBytes: deref(cfg.Service.MaxResponseBytes),
+			MaxResponseBytes: uint(deref(cfg.Service.MaxResponseBytes)),
 		},
 		TermBudget: uint32(min(deref(m.TermBudget), math.MaxUint32)), //nolint:gosec // min clamps it
 	}
