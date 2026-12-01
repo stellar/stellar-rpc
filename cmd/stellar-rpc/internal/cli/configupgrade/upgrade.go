@@ -133,6 +133,8 @@ func isTempCoreFile(path string) bool {
 }
 
 type converter struct {
+	network      string // the rpcv2 network name the config resolved to
+	hasLake      bool   // [backfill.datastore] was written
 	tree         *toml.Tree
 	lookupEnv    func(string) (string, bool)
 	eff, noEnv   *v1config.Config
@@ -248,6 +250,7 @@ func (c *converter) convert() error {
 	if err := c.convertCaptiveCore(); err != nil {
 		return err
 	}
+	c.addPublicLake()
 	c.copy(field{"LOG_LEVEL", func(v *v1config.Config) string {
 		// logrus spells it "warning"; rpcv2 documents "warn".
 		return tomlString(strings.Replace(v.LogLevel.String(), "warning", "warn", 1))
@@ -449,6 +452,7 @@ func (c *converter) convertDatastore() {
 		return
 	}
 	ds := c.eff.DataStoreConfig
+	c.hasLake = true
 	c.out.put("backfill.datastore", "type", tomlString(ds.Type))
 	keys := make([]string, 0, len(ds.Params))
 	for k := range ds.Params {
@@ -458,6 +462,31 @@ func (c *converter) convertDatastore() {
 	for _, k := range keys {
 		c.out.put("backfill.datastore.params", tomlKey(k), tomlString(ds.Params[k]))
 	}
+}
+
+// Mainnet's public data lake on AWS (the AWS Open Data registry's
+// aws-public-blockchain bucket). Its path is stable, unlike testnet's, which
+// moves to a new dated folder on every testnet reset.
+const (
+	publicLakeBucketPath = "aws-public-blockchain/v1.1/stellar/ledgers/pubnet"
+	publicLakeRegion     = "us-east-2"
+)
+
+// addPublicLake gives a mainnet config with no lake of its own the public AWS
+// lake as [backfill.datastore]. Without a lake, rpcv2 backfills by replaying
+// history through captive core, which is far slower; rpcv1 never needed one.
+func (c *converter) addPublicLake() {
+	if c.hasLake || c.network != v2config.NetworkMainnet {
+		return
+	}
+	c.hasLake = true
+	c.out.put("backfill.datastore", "type", tomlString("S3"))
+	c.out.put("backfill.datastore.params", "destination_bucket_path", tomlString(publicLakeBucketPath))
+	c.out.put("backfill.datastore.params", "region", tomlString(publicLakeRegion))
+	c.warnings = append(c.warnings, "added mainnet's public AWS data lake ("+publicLakeBucketPath+
+		") as [backfill.datastore], so backfill downloads history instead of replaying it through captive "+
+		"core; remove that table to replay instead. On EC2 or EKS without AWS credentials, set "+
+		"AWS_EC2_METADATA_DISABLED=true so the SDK reads the public bucket anonymously")
 }
 
 // v1Network maps an rpcv1 NETWORK name to rpcv2's.
@@ -506,6 +535,7 @@ func (c *converter) convertCaptiveCore() error {
 		if !ok {
 			return fmt.Errorf("rpcv1 NETWORK = %q has no rpcv2 equivalent", c.eff.Network)
 		}
+		c.network = name
 		c.set(field{"NETWORK", func(x *v) string { return x.Network }}) // notes an env-set NETWORK
 		c.out.put(cc, "network", tomlString(name))
 		// With NETWORK, rpcv1 ran whichever captive-core config won its
@@ -528,6 +558,7 @@ func (c *converter) convertCaptiveCore() error {
 				"into the file")
 		}
 		name, ok := networkByPassphrase(c.eff.NetworkPassphrase)
+		c.network = name
 		if !ok {
 			return fmt.Errorf("rpcv1 NETWORK_PASSPHRASE = %q is not mainnet, testnet, futurenet or standalone, "+
 				"so rpcv2's [captive_core].network cannot express it; set NETWORK, or convert by hand",
