@@ -629,7 +629,7 @@ func backfillTarget(tip, lastCommitted uint32) int64 {
 
 A pass with no reachable tip fails the run rather than proceeding: the daemon never serves behind an unknown frontier, and the restarted process re-samples (the daemon exits on failure; the orchestrator restarts it), so a transient backend outage self-heals.
 
-`validateConfig` checks the config and, on the first start, resolves and pins `earliest_ledger`. `fail` here rejects startup outright — including a first start whose backend is unreachable at pin time; unlike the per-pass tip sampling, nothing here retries in-process, so the daemon refuses to start rather than run against a wrong or unresolvable pin:
+`validateConfig` checks the config and, on the first start, refuses to start next to an earlier start's data, then resolves and pins `earliest_ledger`. `fail` here rejects startup outright — including a first start whose backend is unreachable at pin time; unlike the per-pass tip sampling, nothing here retries in-process, so the daemon refuses to start rather than run against a wrong or unresolvable pin:
 
 ```go
 func validateConfig(cfg Config) {
@@ -664,7 +664,14 @@ func validateConfig(cfg Config) {
 		return
 	}
 
-	// First start: resolve earliest_ledger, then pin it. "now" and a numeric
+	// First start. A ledger pack or a hot DB already in the data roots means the
+	// catalog's volume is missing, not a new deployment.
+	if hasLedgerPack(cfg.LedgersRoot) || hasHotDB(cfg.HotRoot, cfg.HotWALRoot) {
+		fail("the catalog is new, but the data roots hold an earlier start's data: " +
+			"mount the catalog's volume, or empty the data roots to start over")
+	}
+
+	// Resolve earliest_ledger, then pin it. "now" and a numeric
 	// floor each need a reachable backend — "now" to resolve, a numeric floor to
 	// reject one past the tip (it is pinned immutably, so it can't be checked later).
 	var earliest uint32

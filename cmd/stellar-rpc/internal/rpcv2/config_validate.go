@@ -4,8 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -16,6 +19,7 @@ import (
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/catalog"
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/chunk"
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/config"
+	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/geometry"
 )
 
 // validateConfig is the config gate run before the daemon's run loop: (1) form-validate,
@@ -52,6 +56,9 @@ func validateConfig(
 	}
 
 	// --- 3. First start: resolve, then pin earliest_ledger. ---
+	if err := refuseDataWithoutCatalog(cat.Layout()); err != nil {
+		return 0, err
+	}
 	earliest, err := resolveEarliestFirstStart(ctx, string(cfg.History.EarliestLedger), tip)
 	if err != nil {
 		return 0, err
@@ -60,6 +67,21 @@ func validateConfig(
 		return 0, fmt.Errorf("pin earliest ledger (earliest=%d): %w", earliest, err)
 	}
 	return earliest, nil
+}
+
+// refuseDataWithoutCatalog fails a first start whose ledgers root holds a ledger
+// pack or whose hot roots hold a hot DB, which is what an unmounted catalog
+// volume looks like. Only RPC's own file names count.
+func refuseDataWithoutCatalog(layout geometry.Layout) error {
+	roots := layout.Roots()
+	for root, pattern := range map[string]string{roots.Ledgers: "*/*.pack", roots.Hot: "[0-9]*", roots.HotWAL: "[0-9]*"} {
+		if found, _ := fs.Glob(os.DirFS(root), pattern); len(found) > 0 {
+			return fmt.Errorf("the catalog at %s is new, but %s is from an earlier start: "+
+				"mount the catalog's volume, or empty the data roots to start over",
+				layout.CatalogPath(), filepath.Join(root, found[0]))
+		}
+	}
+	return nil
 }
 
 // validateForm runs every check that needs only the parsed config — no catalog,
