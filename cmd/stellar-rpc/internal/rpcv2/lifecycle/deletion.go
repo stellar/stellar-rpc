@@ -25,6 +25,9 @@ var errReaderInFlight = errors.New("hot handle busy: reader in flight")
 // pendingDeletions collects the destroy steps a run demoted, to run at end of run.
 type pendingDeletions struct {
 	items []deferredDestroy
+	// incomplete marks a run whose scan or demote failed: items may lack
+	// deletions that are due.
+	incomplete bool
 }
 
 type deferredDestroy struct {
@@ -82,25 +85,29 @@ func (p *pendingDeletions) demoteTxHashIndex(cat *catalog.Catalog, cov geometry.
 
 // destroyAll waits the grace period once, then runs every queued destroy. A destroy that
 // fails is logged and left for the next run's scan to re-discover via its still-
-// demoted key.
+// demoted key. It publishes how many failed, zero included. Two cases keep the
+// previous value: a shutdown mid-grace, and an incomplete run with no failure,
+// where a deletion that failed last run may not have been queued.
 func (p *pendingDeletions) destroyAll(ctx context.Context, cfg Config) {
-	if len(p.items) == 0 {
-		return
-	}
-	if cfg.Grace > 0 {
+	if len(p.items) > 0 && cfg.Grace > 0 {
 		select {
 		case <-time.After(cfg.Grace):
 		case <-ctx.Done():
 			return // shutdown: the demoted keys persist for the next run
 		}
 	}
+	failed := 0
 	for _, it := range p.items {
 		if err := it.destroy(); err != nil {
-			observability.MetricsOrNop(cfg.Metrics).FailedDestroy()
+			failed++
 			cfg.Logger.WithError(err).WithField("target", it.label).
 				Warn("lifecycle: deferred destroy skipped; retry next run")
 		}
 	}
+	if p.incomplete && failed == 0 {
+		return
+	}
+	observability.MetricsOrNop(cfg.Metrics).FailedDeletions(failed)
 }
 
 // HandleRetirer is the slice of the registry the discard path uses: unpublish a hot

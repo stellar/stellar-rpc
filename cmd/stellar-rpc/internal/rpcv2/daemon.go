@@ -460,7 +460,7 @@ func newPreflightPool(
 func buildSinks(opts daemonOptions, registry *prometheus.Registry) (observability.Metrics, ingest.MetricSink) {
 	metrics := opts.Metrics
 	if metrics == nil {
-		metrics = observability.NewPrometheusMetrics(registry, host.PrometheusNamespace)
+		metrics = observability.NewPrometheusMetrics(registry, host.StellarPrometheusNamespace)
 	}
 	sink := opts.IngestSink
 	if sink == nil {

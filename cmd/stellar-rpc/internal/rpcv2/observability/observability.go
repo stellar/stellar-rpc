@@ -1,97 +1,88 @@
 package observability
 
 import (
+	"sync/atomic"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 
+	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/chunk"
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/query"
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/rocksdb"
+	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/stores/event"
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/stores/ledger"
+	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/stores/txhash"
 )
 
-// Metrics is the daemon's control-plane sink — the derived-progress gauges plus
-// per-phase wall-clock timings; distinct from the per-data-type ingest.MetricSink.
-// All methods must be safe for concurrent use.
-//
-//nolint:interfacebloat // one method per daemon metric
+// Metrics is the daemon's control-plane sink: node progress, the work left to
+// build immutable files, and the state of the hot tier. It is distinct from the
+// per-data-type ingest.MetricSink. All methods must be safe for concurrent use.
 type Metrics interface {
-	// LastCommitted sets the derived last-committed ledger gauge. Owned by the two
-	// call sites that know the TRUE value: startup/backfill (as history advances)
-	// and the ingestion loop (one atomic gauge set per committed ledger). The tick
-	// must NOT set it — its chunk-aligned lastChunk.LastLedger() would regress the
-	// gauge below a mid-chunk refined last-committed ledger on every restart.
+	// LastCommitted sets the newest committed ledger. Owned by the two call sites
+	// that know the TRUE value: startup/backfill (as history advances) and the
+	// ingestion loop (once per committed ledger). The lifecycle run must NOT set
+	// it — its chunk-aligned value would regress a mid-chunk ledger.
 	LastCommitted(lastCommitted uint32)
 
-	// RetentionFloor sets the effective retention floor gauge (lowest in-window
-	// ledger). Owned by startup/backfill and the lifecycle tick; the floor depends
-	// only on the last complete chunk, so it does not regress in the tick's window.
-	RetentionFloor(retentionFloor uint32)
-
-	// ChunkBoundary counts one ingestion chunk-boundary handoff. The closed chunk
-	// id is logged at the call site; this metric is a plain counter.
-	ChunkBoundary()
+	// LastCommittedCloseTime sets the close time (unix seconds) of the newest
+	// committed ledger. Set once from the stored tip when serving opens, then by
+	// the ingestion loop per ledger; never during startup backfill.
+	LastCommittedCloseTime(unixSeconds int64)
 
 	// LiveHotChunks sets the count of hot-chunk DBs on disk (the hot:chunk key
-	// count). Set at startup and by every lifecycle tick after its destroys.
+	// count). Set once when serving opens, at every chunk boundary, and by every
+	// lifecycle run after its destroys; never during startup backfill.
 	LiveHotChunks(count int)
 
-	// BackfillPass records one completed backfill pass's wall-clock.
-	BackfillPass(d time.Duration)
-	// Freeze records one freeze (plan-and-execute) stage's wall-clock.
-	Freeze(d time.Duration)
-	// BackfillRetry counts one FAILED backfill task attempt that will be
-	// retried. Without it a task that failed twice and succeeded on the third
-	// try is invisible: the failed attempts never reach the cold-chunk
-	// counters, so "no errors" and "retried repeatedly" look identical.
-	BackfillRetry()
+	// ChunksRemaining and TxHashIndexesRemaining set the tasks the current plan
+	// has not finished: chunk builds and index builds. Every plan publishes
+	// both, an empty one as zero — startup backfill and the lifecycle's
+	// per-boundary run alike. The end of startup backfill also sets both to
+	// zero, because a start with nothing to build makes no plan. The chunk
+	// count is exported in ledgers.
+	ChunksRemaining(chunks int)
+	TxHashIndexesRemaining(indexes int)
 
-	// BackfillPlanned and BackfillCompleted track one pass's chunk builds.
-	// Without them a dashboard has no denominator: the two existing progress
-	// gauges do not move inside a pass, and the cold-chunk histogram counts
-	// successful file writes, not completions: a chunk whose later fsync or
-	// catalog flip fails is written, and counted, again.
-	BackfillPlanned(chunks int)
-	BackfillCompleted(chunks int)
+	// TaskRetry counts one failed attempt of a chunk write or an index build,
+	// at the time its retry is scheduled; task is TaskChunk or TaskTxHashIndex.
+	// The last failed attempt gets no count — no retry is scheduled. A shutdown
+	// during the wait cancels a retry that is already counted.
+	TaskRetry(task string)
 
-	// Rebuild records one index rebuild's wall-clock, spanning all retry attempts
-	// (up to MaxRetries+1) and their inter-attempt backoff sleeps in one sample.
+	// Rebuild records one index build's wall-clock, from its start to its
+	// commit. A failed build, a skipped build (the index is there already), the
+	// cleanup after the commit, and backoff sleeps are not in the value.
 	Rebuild(d time.Duration)
-	// Discard counts the hot DBs a tick retired and records the stage wall-clock.
-	Discard(count int, d time.Duration)
-	// Prune counts swept artifacts and records the sweep's wall-clock.
-	Prune(count int, d time.Duration)
 
-	// FailedDestroy counts one deferred destroy that failed and was left for the
-	// next lifecycle run's scan — most commonly a hot handle whose close found a
-	// reader still in flight. A handle stuck forever recounts every run, so a
-	// climbing counter is the stuck-handle alarm the logs alone cannot raise.
-	FailedDestroy()
+	// FailedDeletions sets how many deferred destroys failed in the lifecycle
+	// run that just ended — most commonly a hot handle with a reader still in
+	// flight. It counts destroy steps, not files: a batch of chunk artifacts is
+	// one step.
+	FailedDeletions(count int)
 
 	// TxIndexInconsistency counts one lookup where an exact (hot) transaction
 	// index disagreed with the ledger store — the index named a ledger that
-	// lacks the transaction or cannot be served. Any count means corruption
-	// operators should see.
+	// lacks the transaction or cannot be served.
 	TxIndexInconsistency()
+
+	// Freeze reports one plan-and-execute wall-clock. Not a Prometheus metric
+	// (the lifecycle logs it); the benchmark report reads it.
+	Freeze(d time.Duration)
 }
 
 // NopMetrics discards every signal — the default when a config carries no Metrics.
 type NopMetrics struct{}
 
-func (NopMetrics) LastCommitted(uint32)       {}
-func (NopMetrics) RetentionFloor(uint32)      {}
-func (NopMetrics) ChunkBoundary()             {}
-func (NopMetrics) LiveHotChunks(int)          {}
-func (NopMetrics) BackfillPass(time.Duration) {}
-func (NopMetrics) Freeze(time.Duration)       {}
-func (NopMetrics) BackfillRetry()             {}
-func (NopMetrics) BackfillPlanned(int)        {}
-func (NopMetrics) BackfillCompleted(int)      {}
-func (NopMetrics) Rebuild(time.Duration)      {}
-func (NopMetrics) Discard(int, time.Duration) {}
-func (NopMetrics) Prune(int, time.Duration)   {}
-func (NopMetrics) FailedDestroy()             {}
-func (NopMetrics) TxIndexInconsistency()      {}
+func (NopMetrics) LastCommitted(uint32)         {}
+func (NopMetrics) LastCommittedCloseTime(int64) {}
+func (NopMetrics) LiveHotChunks(int)            {}
+func (NopMetrics) ChunksRemaining(int)          {}
+func (NopMetrics) TxHashIndexesRemaining(int)   {}
+func (NopMetrics) TaskRetry(string)             {}
+func (NopMetrics) Rebuild(time.Duration)        {}
+func (NopMetrics) FailedDeletions(int)          {}
+func (NopMetrics) TxIndexInconsistency()        {}
+func (NopMetrics) Freeze(time.Duration)         {}
 
 // MetricsOrNop returns m, or NopMetrics{} when nil, so call sites never nil-check.
 func MetricsOrNop(m Metrics) Metrics {
@@ -101,171 +92,182 @@ func MetricsOrNop(m Metrics) Metrics {
 	return m
 }
 
-// subsystem is the Prometheus subsystem for the daemon's control-plane metrics,
-// distinct from ingest's so the families never collide in one registry.
-const subsystem = "fullhistory_streaming"
+// The control-plane metrics sit in two groups. "ingest" is shared with the
+// per-data-type sink (ingest.NewPrometheusSink): node progress and the work
+// left to build immutable files. "storage" is what is on disk and whether reads
+// found it sound.
+const (
+	subsystemIngest  = "ingest"
+	subsystemStorage = "storage"
+)
 
-// phaseBuckets time the daemon's phase actions (1ms … ~74h, ×4 per bucket).
-// Same base and factor as ingest's coldStageBuckets so the boundaries align on
-// one dashboard; three buckets wider because a full-history pass runs for days.
-//
-//nolint:gochecknoglobals // fixed bucket layout, read-only
-var phaseBuckets = prometheus.ExponentialBuckets(0.001, 4, 15)
+// Values of the reason label on storage_integrity_errors_total.
+const (
+	reasonChunkUnavailable       = "chunk_unavailable"
+	reasonLedgerFileMissing      = "ledgers_file_missing"
+	reasonEventsFileMissing      = "events_file_missing"
+	reasonTxHashIndexFileMissing = "txhash_index_file_missing"
+	reasonHotTxIndexMismatch     = "db_txhash_mismatch"
+	reasonHotStoreClosed         = "db_closed"
+)
+
+// Values of the task label on ingest_task_retries_total.
+const (
+	TaskChunk       = "chunk"
+	TaskTxHashIndex = "txhash_index"
+)
+
+// unsetGauge is a gauge with no series until its first Set. A plain gauge
+// exports 0 from registration, which reads as a real value: zero ledgers
+// remaining before the first plan reads as a finished backfill.
+type unsetGauge struct {
+	gauge prometheus.Gauge
+	set   atomic.Bool
+}
+
+func (u *unsetGauge) Set(v float64) {
+	u.gauge.Set(v)
+	u.set.Store(true)
+}
+
+func (u *unsetGauge) Describe(ch chan<- *prometheus.Desc) { u.gauge.Describe(ch) }
+
+func (u *unsetGauge) Collect(ch chan<- prometheus.Metric) {
+	if u.set.Load() {
+		u.gauge.Collect(ch)
+	}
+}
 
 // PrometheusMetrics is the production Metrics sink (constructed via NewPrometheusMetrics).
 type PrometheusMetrics struct {
-	// Gauges — absolute, last-write-wins.
-	lastCommitted  prometheus.Gauge
-	retentionFloor prometheus.Gauge
-	liveHotChunks  prometheus.Gauge
-
-	// Counters — monotonic tallies.
-	chunkBoundaries        prometheus.Counter
-	backfillRetries        prometheus.Counter
-	backfillPlanned        prometheus.Gauge
-	backfillCompleted      prometheus.Gauge
-	discarded              prometheus.Counter
-	pruned                 prometheus.Counter
-	failedDestroys         prometheus.Counter
-	txIndexInconsistencies prometheus.Counter
-
-	// Durations — per-phase wall-clock histogram, keyed by phase label.
-	phaseDuration *prometheus.HistogramVec
+	latestLedger           *unsetGauge
+	latestLedgerCloseTime  *unsetGauge
+	ledgersRemaining       *unsetGauge
+	txHashIndexesRemaining *unsetGauge
+	txHashIndexLastBuild   *unsetGauge
+	taskRetries            *prometheus.CounterVec
+	hotChunks              *unsetGauge
+	failedDeletions        *unsetGauge
+	hotTxIndexMismatches   prometheus.Counter
 }
-
-// Phase labels for the per-phase duration histogram.
-const (
-	phaseBackfillPass = "backfill_pass"
-	phaseFreeze       = "freeze"
-	phaseRebuild      = "rebuild"
-	phaseDiscard      = "discard"
-	phasePrune        = "prune"
-)
 
 // NewPrometheusMetrics builds a PrometheusMetrics and MustRegisters its collectors.
 func NewPrometheusMetrics(registry *prometheus.Registry, namespace string) *PrometheusMetrics {
-	gauge := func(name, help string) prometheus.Gauge {
+	gauge := func(subsystem, name, help string) prometheus.Gauge {
 		return prometheus.NewGauge(prometheus.GaugeOpts{
 			Namespace: namespace, Subsystem: subsystem, Name: name, Help: help,
 		})
 	}
-	counter := func(name, help string) prometheus.Counter {
-		return prometheus.NewCounter(prometheus.CounterOpts{
-			Namespace: namespace, Subsystem: subsystem, Name: name, Help: help,
-		})
+	// One family, one series per reason. Each reason should stay at zero, so one
+	// alert rule covers the family: increase > 0.
+	integrityErrors := func(reason string) prometheus.CounterOpts {
+		return prometheus.CounterOpts{
+			Namespace: namespace, Subsystem: subsystemStorage, Name: "integrity_errors_total",
+			Help: "reads that found storage in a state the design rules out, by reason: " +
+				"chunk_unavailable (no store serves a chunk inside the served range), " +
+				"ledgers_file_missing, events_file_missing, txhash_index_file_missing " +
+				"(an immutable file the catalog holds is not on disk), " +
+				"db_txhash_mismatch (a hot transaction index names a ledger without the transaction), " +
+				"db_closed (an operation on a hot database that deferred deletion had closed); " +
+				"the three file_missing reasons count each failed open, when a reader opens the file: " +
+				"one missing file can count more than once, and a missing file that no reader opens has no count",
+			ConstLabels: prometheus.Labels{"reason": reason},
+		}
+	}
+	// Five reasons are tallied as package-level atomics in the store and
+	// routing packages, below any metrics plumbing. CounterFuncs export them.
+	integrityErrorsFunc := func(reason string, read func() uint64) prometheus.CounterFunc {
+		return prometheus.NewCounterFunc(integrityErrors(reason), func() float64 { return float64(read()) })
 	}
 
 	m := &PrometheusMetrics{
-		lastCommitted: gauge("last_committed_ledger", "highest ledger durably committed"),
-		retentionFloor: gauge("retention_floor_ledger",
-			"retention POLICY floor — the lowest ledger policy allows. Not coverage: on a "+
-				"fresh full-history start it sits above last_committed_ledger for the whole "+
-				"first backfill, because nothing is on disk yet"),
-		liveHotChunks: gauge("live_hot_chunks", "count of hot-chunk DBs currently on disk"),
-		backfillPlanned: gauge("backfill_chunks_planned",
-			"chunk builds the current backfill pass planned"),
-		backfillCompleted: gauge("backfill_chunks_completed",
-			"chunk builds the current backfill pass has finished"),
-		chunkBoundaries: counter("chunk_boundaries_total", "ingestion chunk-boundary handoffs"),
-		backfillRetries: counter("backfill_task_retries_total", "backfill task attempts that failed and were retried"),
-		discarded: counter("discarded_hot_chunks_total", "hot DBs demoted by the discard stage "+
-			"(a chunk whose deferred destroy stays reader-busy recounts on later runs)"),
-		pruned: counter("pruned_artifacts_total", "artifacts swept by the prune stage (below-floor artifacts, "+
-			"transient index debris, in-retention demotions, and redundant txhash keys)"),
-		failedDestroys: counter("failed_destroys_total", "deferred destroys that failed and were left for the "+
-			"next lifecycle run (a stuck hot handle recounts every run)"),
-		txIndexInconsistencies: counter("tx_index_inconsistencies_total", "lookups where an exact hot tx index "+
-			"disagreed with the ledger store (any count means corruption)"),
-		phaseDuration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
-			Namespace: namespace, Subsystem: subsystem,
-			Name: "phase_duration_seconds", Help: "wall-clock of a daemon phase action",
-			Buckets: phaseBuckets,
-		}, []string{"phase"}),
+		latestLedger: &unsetGauge{gauge: gauge(subsystemIngest, "local_latest_ledger",
+			"sequence number of the latest ledger this node has stored "+
+				"(no value until startup reads it from disk; during the first startup backfill "+
+				"it shows the ledger before the earliest ledger of the node)")},
+		latestLedgerCloseTime: &unsetGauge{gauge: gauge(subsystemIngest, "local_latest_ledger_close_timestamp_seconds",
+			"close time, in unix seconds, of the latest ledger this node has stored "+
+				"(no value until startup backfill ends and the node starts to serve)")},
+		ledgersRemaining: &unsetGauge{gauge: gauge(subsystemIngest, "ledgers_remaining",
+			"ledgers the node has still to write to immutable files, in steps of 10,000: "+
+				"high during startup backfill, and 10,000 for some minutes each time 10,000 "+
+				"new ledgers are complete (the node already serves those ledgers, so it is not a lag); "+
+				"during startup backfill a 0 is not final, because a new plan can follow it; "+
+				"no value until the first plan of this process, "+
+				"or until startup backfill ends with nothing to build")},
+		txHashIndexesRemaining: &unsetGauge{gauge: gauge(subsystemIngest, "txhash_indexes_remaining",
+			"transaction hash index builds the current plan has still to finish "+
+				"(one index is a file that finds the ledger of a transaction hash, for a range of chunks); "+
+				"no value until the first plan of this process, "+
+				"or until startup backfill ends with nothing to build")},
+		txHashIndexLastBuild: &unsetGauge{gauge: gauge(subsystemIngest, "txhash_index_last_build_duration_seconds",
+			"wall-clock of the latest successful transaction hash index build "+
+				"(no value until the first one in this process)")},
+		taskRetries: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Namespace: namespace, Subsystem: subsystemIngest, Name: "task_retries_total",
+			Help: "failed attempts of a chunk write or a transaction hash index build " +
+				"for which a retry was scheduled, by task " +
+				"(the last failed attempt is not counted: the node stops)",
+		}, []string{"task"}),
+		hotChunks: &unsetGauge{gauge: gauge(subsystemStorage, "rocksdb_chunks",
+			"chunks (a chunk is 10,000 consecutive ledgers) that have a RocksDB database on disk, "+
+				"including any that wait for deletion "+
+				"(no value until startup backfill ends and the node starts to serve)")},
+		failedDeletions: &unsetGauge{gauge: gauge(subsystemStorage, "failed_deletions",
+			"deletion steps that failed in the latest lifecycle run and wait for the next run; "+
+				"one step is one RocksDB chunk, one transaction hash index, or one batch of immutable files, "+
+				"and a batch counts as 1 for any number of files "+
+				"(no value until the first run of this process that tried its deletions)")},
+		hotTxIndexMismatches: prometheus.NewCounter(integrityErrors(reasonHotTxIndexMismatch)),
 	}
 
-	// Three serving-invariant counters are tallied where their condition is
-	// detected — deep in the store and routing packages, below any metrics
-	// plumbing — as package-level atomics. CounterFuncs export them; each
-	// should flatline at zero, so one alert rule per family is "rate > 0".
-	counterFunc := func(name, help string, read func() uint64) prometheus.CounterFunc {
-		return prometheus.NewCounterFunc(prometheus.CounterOpts{
-			Namespace: namespace, Subsystem: subsystem, Name: name, Help: help,
-		}, func() float64 { return float64(read()) })
-	}
+	// Both series export zero from the start, so "no retry" is a value.
+	m.taskRetries.WithLabelValues(TaskChunk)
+	m.taskRetries.WithLabelValues(TaskTxHashIndex)
 
 	registry.MustRegister(
-		m.lastCommitted, m.retentionFloor, m.liveHotChunks,
-		m.chunkBoundaries, m.backfillRetries, m.backfillPlanned, m.backfillCompleted, m.discarded, m.pruned,
-		m.failedDestroys, m.txIndexInconsistencies,
-		m.phaseDuration,
-		counterFunc("store_ops_after_deferred_close_total",
-			"operations refused because deferred deletion had closed the store "+
-				"(each one is a caller that outlived the deletion grace period)",
-			rocksdb.DeferredCloseOps),
-		counterFunc("unavailable_chunk_resolves_total",
-			"reads that found no serving store for a chunk "+
-				"(unreachable within the serving model; any count is an alarm)",
-			query.UnavailableResolves),
-		counterFunc("missing_cold_pack_opens_total",
-			"cold ledger packs whose file was gone on first read "+
-				"(routing only opens packs the catalog snapshot holds; any count is an alarm)",
-			ledger.MissingPackOpens),
-		prometheus.NewGaugeFunc(prometheus.GaugeOpts{
-			Namespace: namespace, Subsystem: subsystem, Name: "open_snapshots",
-			Help: "RocksDB snapshots currently held, across all stores " +
-				"(request-scoped, so a floor that stops returning to zero is a leaked read view)",
-		}, func() float64 { return float64(rocksdb.OpenSnapshots()) }),
+		m.latestLedger, m.latestLedgerCloseTime,
+		m.ledgersRemaining, m.txHashIndexesRemaining, m.txHashIndexLastBuild, m.taskRetries,
+		m.hotChunks, m.failedDeletions,
+		m.hotTxIndexMismatches,
+		integrityErrorsFunc(reasonChunkUnavailable, query.UnavailableResolves),
+		integrityErrorsFunc(reasonLedgerFileMissing, ledger.MissingPackOpens),
+		integrityErrorsFunc(reasonEventsFileMissing, event.MissingFileOpens),
+		integrityErrorsFunc(reasonTxHashIndexFileMissing, txhash.MissingIndexOpens),
+		integrityErrorsFunc(reasonHotStoreClosed, rocksdb.DeferredCloseOps),
 	)
 	return m
 }
 
 func (m *PrometheusMetrics) LastCommitted(lastCommitted uint32) {
-	m.lastCommitted.Set(float64(lastCommitted))
+	m.latestLedger.Set(float64(lastCommitted))
 }
 
-func (m *PrometheusMetrics) RetentionFloor(retentionFloor uint32) {
-	m.retentionFloor.Set(float64(retentionFloor))
+func (m *PrometheusMetrics) LastCommittedCloseTime(unixSeconds int64) {
+	m.latestLedgerCloseTime.Set(float64(unixSeconds))
 }
 
-func (m *PrometheusMetrics) ChunkBoundary() { m.chunkBoundaries.Inc() }
+func (m *PrometheusMetrics) LiveHotChunks(count int) { m.hotChunks.Set(float64(count)) }
 
-func (m *PrometheusMetrics) LiveHotChunks(count int) { m.liveHotChunks.Set(float64(count)) }
-
-func (m *PrometheusMetrics) BackfillPass(d time.Duration) {
-	m.phaseDuration.WithLabelValues(phaseBackfillPass).Observe(d.Seconds())
+// ChunksRemaining exports the count in ledgers.
+func (m *PrometheusMetrics) ChunksRemaining(chunks int) {
+	m.ledgersRemaining.Set(float64(chunks) * float64(chunk.LedgersPerChunk))
 }
 
-func (m *PrometheusMetrics) Freeze(d time.Duration) {
-	m.phaseDuration.WithLabelValues(phaseFreeze).Observe(d.Seconds())
+func (m *PrometheusMetrics) TxHashIndexesRemaining(indexes int) {
+	m.txHashIndexesRemaining.Set(float64(indexes))
 }
 
-func (m *PrometheusMetrics) BackfillRetry() { m.backfillRetries.Inc() }
+func (m *PrometheusMetrics) TaskRetry(task string) { m.taskRetries.WithLabelValues(task).Inc() }
 
-func (m *PrometheusMetrics) BackfillPlanned(chunks int) { m.backfillPlanned.Set(float64(chunks)) }
+func (m *PrometheusMetrics) Rebuild(d time.Duration) { m.txHashIndexLastBuild.Set(d.Seconds()) }
 
-func (m *PrometheusMetrics) BackfillCompleted(chunks int) { m.backfillCompleted.Set(float64(chunks)) }
+func (m *PrometheusMetrics) FailedDeletions(count int) { m.failedDeletions.Set(float64(count)) }
 
-func (m *PrometheusMetrics) Rebuild(d time.Duration) {
-	m.phaseDuration.WithLabelValues(phaseRebuild).Observe(d.Seconds())
-}
+func (m *PrometheusMetrics) TxIndexInconsistency() { m.hotTxIndexMismatches.Inc() }
 
-func (m *PrometheusMetrics) Discard(count int, d time.Duration) {
-	if count > 0 {
-		m.discarded.Add(float64(count))
-	}
-	m.phaseDuration.WithLabelValues(phaseDiscard).Observe(d.Seconds())
-}
-
-func (m *PrometheusMetrics) FailedDestroy() { m.failedDestroys.Inc() }
-
-func (m *PrometheusMetrics) TxIndexInconsistency() { m.txIndexInconsistencies.Inc() }
-
-func (m *PrometheusMetrics) Prune(count int, d time.Duration) {
-	if count > 0 {
-		m.pruned.Add(float64(count))
-	}
-	m.phaseDuration.WithLabelValues(phasePrune).Observe(d.Seconds())
-}
+// Freeze is not exported: the lifecycle logs it.
+func (*PrometheusMetrics) Freeze(time.Duration) {}
 
 // compile-time interface check.
 var _ Metrics = (*PrometheusMetrics)(nil)

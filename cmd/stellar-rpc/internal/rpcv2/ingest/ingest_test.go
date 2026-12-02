@@ -934,8 +934,6 @@ func TestPrometheusSink_Metrics(t *testing.T) {
 		"test_ingest_chunk_duration_seconds",
 		"test_ingest_chunk_writer_duration_seconds",
 		"test_ingest_chunk_items_total",
-		"test_ingest_chunk_stage_duration_seconds",
-		"test_ingest_chunk_extract_duration_seconds",
 	}, names)
 	assert.Equal(t, map[string]float64{"ledgers": 1, "txhash": 5, "events": 3}, items)
 	assert.Equal(t, map[string]float64{"ledgers": 0, "txhash": 40, "events": 100}, chunkItems)

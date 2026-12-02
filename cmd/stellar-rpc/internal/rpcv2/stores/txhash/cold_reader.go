@@ -7,12 +7,26 @@ package txhash
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"sync/atomic"
 
 	"github.com/stellar/streamhash"
 
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/stores"
 )
+
+// missingIndexOpens counts cold txhash index files that were gone at open. The
+// lookup only opens the index of a coverage the catalog snapshot holds as
+// frozen, and a superseded index outlives the deletion grace period, so each
+// count is a file deleted underneath a reader that outlived that period — or a
+// build/metadata bug.
+//
+//nolint:gochecknoglobals // one tally across all readers; read-only outside this file
+var missingIndexOpens atomic.Uint64
+
+// MissingIndexOpens returns the process-wide count of cold txhash index opens
+// that found no file.
+func MissingIndexOpens() uint64 { return missingIndexOpens.Load() }
 
 // ColdReader serves point lookups against one cold txhash index file.
 //
@@ -34,6 +48,9 @@ type ColdReader struct {
 func OpenColdReader(path string) (*ColdReader, error) {
 	idx, err := streamhash.OpenPayload(path)
 	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			missingIndexOpens.Add(1)
+		}
 		return nil, fmt.Errorf("txhash: open cold index %s: %w", path, err)
 	}
 	// A wider payload would silently truncate to a wrong seq in Get;

@@ -340,31 +340,35 @@ func TestExecutePlan_ContextCancelUnblocksParkedIndexBuild(t *testing.T) {
 		"a parked index build must bail via gctx, never run on a chunk that never froze")
 }
 
-// The real index-build path emits exactly one Rebuild per index build.
-func TestExecutePlan_ReportsRebuildPerIndexBuild(t *testing.T) {
+// A retry that only repeats the cleanup does not replace the build time: the
+// first attempt builds the index and then fails, and the second attempt finds
+// the index and skips the build.
+func TestExecutePlan_RetryAfterBuildKeepsTheBuildTime(t *testing.T) {
 	cat, _ := smallTxHashIndexCatalog(t, 4)
 	rec := newRecordingMetrics()
+	freezeChunkBin(t, cat, 0, []txEntry{{hashAt(900), seqIn(0, 1)}})
 
-	plan := Plan{
-		ChunkBuilds: []ChunkBuild{
-			{Chunk: 0, Artifacts: catalog.AllArtifacts()},
-			{Chunk: 1, Artifacts: catalog.AllArtifacts()},
-			{Chunk: 4, Artifacts: catalog.AllArtifacts()},
-		},
-		IndexBuilds: []IndexBuild{
-			{Index: 0, Lo: 0, Hi: 1}, // 2 chunks folded
-			{Index: 1, Lo: 4, Hi: 4}, // 1 chunk folded
-		},
+	base := ExecConfig{Catalog: cat, Logger: silentLogger(), Metrics: rec}
+	buildCfg := base.buildConfig()
+	b := IndexBuild{Index: 0, Lo: 0, Hi: 0}
+	var attempts atomic.Int32
+	cfg := base
+	cfg.Workers = 2
+	cfg.MaxRetries = 1
+	cfg.retryBackoff = time.Nanosecond
+	cfg.runIndex = func(ctx context.Context, b IndexBuild) error {
+		if err := buildThenSweep(ctx, b, buildCfg); err != nil {
+			return err
+		}
+		if attempts.Add(1) == 1 {
+			return errors.New("fails after the build")
+		}
+		return nil
 	}
+	require.NoError(t, executePlan(context.Background(), Plan{IndexBuilds: []IndexBuild{b}}, cfg))
 
-	cfg := ExecConfig{
-		Catalog: cat, Logger: silentLogger(), Workers: 4, Metrics: rec,
-		runChunk: func(context.Context, ChunkBuild) error { return nil },
-		runIndex: func(context.Context, IndexBuild) error { return nil },
-	}
-	require.NoError(t, executePlan(context.Background(), plan, cfg))
-
-	require.Len(t, rec.rebuild, 2, "one Rebuild reported per index build")
+	require.EqualValues(t, 2, attempts.Load())
+	require.Len(t, rec.rebuild, 1, "only the attempt that built the index reports a time")
 }
 
 // ---------------------------------------------------------------------------

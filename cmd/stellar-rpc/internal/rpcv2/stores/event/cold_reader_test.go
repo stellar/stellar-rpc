@@ -369,6 +369,60 @@ func TestColdReader_OpenMissingEventsPack(t *testing.T) {
 	assert.Error(t, err, "missing events.pack must surface from the first metadata access")
 }
 
+// Routing only opens the files of a chunk the snapshot holds as frozen, so a
+// missing one must count — once per file, however often the reader is asked.
+func TestMissingFileOpens_CountsEachAbsentFileOnce(t *testing.T) {
+	const chunkID = chunk.ID(0)
+	for _, tc := range []struct {
+		name   string
+		remove func(chunk.ID) string
+		read   func(*ColdReader) error
+	}{
+		{"events.pack", EventsPackName, func(cr *ColdReader) error {
+			_, err := cr.EventCount()
+			return err
+		}},
+		{"index.pack", IndexPackName, func(cr *ColdReader) error {
+			_, _, err := cr.LookupKeys(context.Background(), []TermKey{{}}, everyID)
+			return err
+		}},
+		{"index.hash", IndexHashName, func(cr *ColdReader) error {
+			_, _, err := cr.LookupKeys(context.Background(), []TermKey{{}}, everyID)
+			return err
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir, _ := buildColdFixture(t, chunkID, 2, 1)
+			require.NoError(t, os.Remove(filepath.Join(dir, tc.remove(chunkID))))
+
+			before := MissingFileOpens()
+			cr, err := OpenColdReader(chunkID, ColdDirs{Data: dir, Index: dir}, ColdReaderOptions{})
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = cr.Close() })
+
+			require.Error(t, tc.read(cr))
+			require.Error(t, tc.read(cr), "the failed open is cached")
+			assert.Equal(t, before+1, MissingFileOpens())
+		})
+	}
+}
+
+// A complete chunk counts nothing.
+func TestMissingFileOpens_IgnoresPresentFiles(t *testing.T) {
+	const chunkID = chunk.ID(0)
+	dir, _ := buildColdFixture(t, chunkID, 2, 1)
+
+	before := MissingFileOpens()
+	cr, err := OpenColdReader(chunkID, ColdDirs{Data: dir, Index: dir}, ColdReaderOptions{})
+	require.NoError(t, err)
+	_, err = cr.EventCount()
+	require.NoError(t, err)
+	_, _, err = cr.LookupKeys(context.Background(), []TermKey{{}}, everyID)
+	require.NoError(t, err)
+	require.NoError(t, cr.Close())
+	assert.Equal(t, before, MissingFileOpens())
+}
+
 func TestColdReader_OpenMissingIndexHash(t *testing.T) {
 	const chunkID = chunk.ID(0)
 	dir, _ := buildColdFixture(t, chunkID, 2, 1)

@@ -17,6 +17,21 @@ func TestOpenColdReader_NonExistentErrors(t *testing.T) {
 	assert.Error(t, err)
 }
 
+// The lookup only opens the index of a coverage the snapshot holds as frozen,
+// so a missing file must count; an index that is there must not.
+func TestMissingIndexOpens_CountsAbsentFileOnly(t *testing.T) {
+	before := MissingIndexOpens()
+	_, err := OpenColdReader(filepath.Join(t.TempDir(), "missing.idx"))
+	require.Error(t, err)
+	assert.Equal(t, before+1, MissingIndexOpens())
+
+	idxPath, _ := buildColdFixture(t, 4)
+	r, err := OpenColdReader(idxPath)
+	require.NoError(t, err)
+	require.NoError(t, r.Close())
+	assert.Equal(t, before+1, MissingIndexOpens())
+}
+
 func TestColdReader_GetHitAndMiss(t *testing.T) {
 	idxPath, entries := buildColdFixture(t, 64)
 

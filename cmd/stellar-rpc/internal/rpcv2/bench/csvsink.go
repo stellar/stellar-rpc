@@ -27,7 +27,7 @@ const (
 // driver.csv row labels.
 const (
 	driverBackfillWall = "backfill_wall" // cold: RunBackfill's plan-and-execute wall
-	driverIndexRebuild = "index_rebuild" // cold: one txhash index build, including its eager sweep
+	driverIndexRebuild = "index_rebuild" // cold: one txhash index build, up to its commit
 	driverChunkTotal   = "chunk_total"   // cold: one successful WriteColdChunk attempt
 	driverTotalSuffix  = "_total"        // cold: "<type>_total", per-chunk ingester total
 	driverColdExtract  = "cold_extract"  // cold: the per-ledger ExtractLedgerTxParts walk, shared by all types
@@ -118,13 +118,14 @@ type rowKey struct {
 // are suppressed.
 //
 // Of the observability signals, csvSink records Freeze and Rebuild, tracks
-// LastCommitted (a pace_lag sample in a paced run), and drops the rest. Prune
-// fires from each index build's eager sweep, but Rebuild already includes that
-// wall.
+// LastCommitted (a pace_lag sample in a paced run), and drops the rest through
+// the embedded NopMetrics.
 //
 // All methods are safe for concurrent use: the backfill scheduler runs several
 // chunk freezes against one sink.
 type csvSink struct {
+	observability.NopMetrics
+
 	mu   sync.Mutex
 	rows map[rowKey]*series
 
@@ -187,19 +188,7 @@ func (s *csvSink) Freeze(d time.Duration) {
 	s.observe(fileDriver, driverBackfillWall, d, 0)
 }
 
-// BackfillRetry is a no-op here: a benchmark runs with MaxRetries 0, so the
-// scheduler never notifies a retry, and the report's timings are per-stage
-// rather than per-attempt.
-func (*csvSink) BackfillRetry() {}
-
-// BackfillPlanned and BackfillCompleted are the daemon's live progress gauges;
-// a benchmark reports its own totals from the CSV, so it ignores them.
-func (*csvSink) BackfillPlanned(int) {}
-
-func (*csvSink) BackfillCompleted(int) {}
-
-// Rebuild records one txhash index build's wall-clock (including its eager
-// post-build sweep).
+// Rebuild records one txhash index build's wall-clock, up to its commit.
 func (s *csvSink) Rebuild(d time.Duration) {
 	s.observe(fileDriver, driverIndexRebuild, d, 0)
 }
@@ -212,22 +201,6 @@ func (s *csvSink) LastCommitted(lastCommitted uint32) {
 		s.recordPaceLag(lastCommitted)
 	}
 }
-
-func (s *csvSink) RetentionFloor(uint32) {}
-
-func (s *csvSink) ChunkBoundary() {}
-
-func (s *csvSink) LiveHotChunks(int) {}
-
-func (s *csvSink) BackfillPass(time.Duration) {}
-
-func (s *csvSink) Discard(int, time.Duration) {}
-
-func (s *csvSink) Prune(int, time.Duration) {}
-
-func (s *csvSink) FailedDestroy() {}
-
-func (s *csvSink) TxIndexInconsistency() {}
 
 // observe appends one sample to the (file, row) series.
 func (s *csvSink) observe(fileName, rowName string, d time.Duration, items int) {

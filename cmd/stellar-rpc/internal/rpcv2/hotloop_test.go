@@ -351,9 +351,13 @@ func TestRunIngestionLoop_AdvancesLatestLedger(t *testing.T) {
 	cfg, _ := loopConfig(t, stream, cat, first)
 	registry := query.NewRegistry(cat, geometry.NewRetention(0, 0))
 	cfg.Registry = registry
+	rec := newRecordingMetrics()
+	cfg.Metrics = rec
 
 	require.Error(t, runIngestionLoop(context.Background(), cfg))
 
+	assert.Equal(t, []int64{int64(first) * 7, int64(first+1) * 7, int64(first+2) * 7}, rec.closeTimeSeq(),
+		"the loop sets the close-time gauge per committed ledger")
 	assert.Equal(t, first+2, registry.LatestLedger(), "the latest ledger advanced to the last committed one")
 	view, err := registry.NewReadView()
 	require.NoError(t, err)
@@ -385,6 +389,8 @@ func TestRunIngestionLoop_BoundaryNotifiesCompletedChunk(t *testing.T) {
 		c1.FirstLedger(): rpcv2test.ZeroTxLCMBytes(t, c1.FirstLedger()), // a ledger in chunk 1
 	}, endErr: errors.New("end")}
 	cfg, rec := loopConfig(t, stream, cat, resume)
+	metrics := newRecordingMetrics()
+	cfg.Metrics = metrics
 
 	done := make(chan error, 1)
 	go func() {
@@ -399,6 +405,9 @@ func TestRunIngestionLoop_BoundaryNotifiesCompletedChunk(t *testing.T) {
 	}
 
 	assert.Equal(t, 1, rec.count(), "one boundary wake was published")
+	// No lifecycle runs here, so the boundary is the only writer: the completed
+	// chunk's DB and the next chunk's DB are both on disk.
+	assert.Equal(t, []int{2}, metrics.liveHotChunksSeq(), "the boundary counts the hot chunks")
 	lastComplete, err := cat.LastCompleteChunk()
 	require.NoError(t, err)
 	assert.Equal(t, int64(c), lastComplete, "the derivable frontier names the completed chunk")

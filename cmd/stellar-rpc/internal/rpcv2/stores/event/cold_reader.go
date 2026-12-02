@@ -44,6 +44,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"iter"
 	"math"
 	"path/filepath"
@@ -57,6 +58,28 @@ import (
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/packfile"
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/stores"
 )
+
+// missingFileOpens counts cold event files (events.pack, index.pack,
+// index.hash) that were gone when a reader opened them. Routing only opens the
+// files of a chunk the catalog snapshot holds as frozen, so each count is a
+// file deleted underneath a reader that outlived the deletion grace period —
+// or a freeze/metadata bug.
+//
+//nolint:gochecknoglobals // one tally across all readers; read-only outside this file
+var missingFileOpens atomic.Uint64
+
+// MissingFileOpens returns the process-wide count of cold event file opens
+// that found no file.
+func MissingFileOpens() uint64 { return missingFileOpens.Load() }
+
+// countIfMissing tallies err when it is a missing file. One reader counts each
+// of its files once: the events.pack and index.pack sites sit behind a
+// sync.OnceValues, and the index.hash site runs once, when the reader opens.
+func countIfMissing(err error) {
+	if errors.Is(err, fs.ErrNotExist) {
+		missingFileOpens.Add(1)
+	}
+}
 
 // ColdReader is the read side of a frozen Chunk. Implements
 // Reader.
@@ -163,6 +186,7 @@ func OpenColdReader(chunkID chunk.ID, dirs ColdDirs, opts ColdReaderOptions) (*C
 		// openMPHF already wraps its errors with the path; pass them
 		// through so the path isn't printed twice.
 		m, err := openMPHF(indexHashPath)
+		countIfMissing(err)
 		ch <- mphfResult{idx: m, err: err}
 	}()
 	c.waitMPHF = sync.OnceValues(func() (*mphf, error) {
@@ -181,6 +205,7 @@ func OpenColdReader(chunkID chunk.ID, dirs ColdDirs, opts ColdReaderOptions) (*C
 		// consult the index pair and stay valid against events.pack's own checks.
 		tr, terr := c.index.Trailer()
 		if terr != nil {
+			countIfMissing(terr)
 			return indexLayout{}, fmt.Errorf("events: open %s: %w", indexPackPath, terr)
 		}
 		if tr.Format != indexPackFormat {
@@ -636,6 +661,7 @@ func (c *ColdReader) All(ctx context.Context) iter.Seq2[Payload, error] {
 func (c *ColdReader) loadMeta(eventsPath string) (coldMeta, error) {
 	tr, err := c.events.Trailer()
 	if err != nil {
+		countIfMissing(err)
 		return coldMeta{}, fmt.Errorf("events: open %s: %w", eventsPath, err)
 	}
 	// Check the trailer's Format before touching any record: a

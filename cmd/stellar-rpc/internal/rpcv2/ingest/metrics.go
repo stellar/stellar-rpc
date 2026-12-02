@@ -30,22 +30,6 @@ const (
 	stageFinalize  = "finalize"   // per-chunk commit (pack trailer, index build, .bin write)
 )
 
-// coldStagePairs is the set of (data_type, stage) pairs the cold path actually
-// emits — the six real ones, not a cross-product. A sink pre-resolves exactly
-// these, so it registers no series no code path can feed. txhash's per-ledger
-// work is a cheap truncate-append that folds into its ColdIngest total (its
-// stage cost is the finalize sort + .bin write).
-//
-//nolint:gochecknoglobals // fixed label set, read-only
-var coldStagePairs = []struct{ dataType, stage string }{
-	{dataTypeLedgers, stageWrite},
-	{dataTypeLedgers, stageFinalize},
-	{dataTypeTxhash, stageFinalize},
-	{dataTypeEvents, stageTermIndex},
-	{dataTypeEvents, stageWrite},
-	{dataTypeEvents, stageFinalize},
-}
-
 // MetricSink receives ingest timing and volume signals. Ingesters report their
 // own per-call latency / item counts (they know the item count); the
 // per-tier services report aggregate per-ledger (hot) and per-chunk (cold)
@@ -167,10 +151,6 @@ var (
 	hotBuckets = []float64{.001, .0025, .005, .0075, .01, .015, .025, .05, .1, .25, .5, 1, 2.5, 5, 10}
 	// 1s … ~34min, doubling.
 	coldBuckets = prometheus.ExponentialBuckets(1, 2, 12)
-	// Cold STAGE observations (also the shared extract walk) span per-ledger
-	// sub-stages (sub-millisecond appends) through the per-chunk finalize
-	// (minutes): 1ms … ~70min, ×4 per bucket.
-	coldStageBuckets = prometheus.ExponentialBuckets(0.001, 4, 12)
 )
 
 // PrometheusSink is a MetricSink that records into Prometheus collectors. It is
@@ -193,13 +173,8 @@ type PrometheusSink struct {
 	cold map[string]prometheus.Observer
 	// Item counters of the cold writers, keyed by data type like cold.
 	coldItems map[string]prometheus.Counter
-	// Per-cold-stage durations, pre-resolved for the six real (data_type, stage)
-	// pairs only (coldStagePairs), keyed "dataType/stage".
-	coldStage map[string]prometheus.Observer
 	// Aggregate per-chunk cold wall-clock (one successful WriteColdChunk attempt).
 	coldChunkTotal prometheus.Observer
-	// The shared per-ledger extract walk — ledger-scoped, label-less.
-	coldExtract prometheus.Observer
 }
 
 // NewPrometheusSink builds a PrometheusSink and MustRegisters its collectors on
@@ -231,7 +206,7 @@ func NewPrometheusSink(registry *prometheus.Registry, namespace string) *Prometh
 		Namespace: namespace, Subsystem: metricsSubsystem,
 		Name: "chunk_writer_duration_seconds",
 		Help: "wall-clock one data type's writer spent on one successfully written chunk (all its " +
-			"ledger writes plus finalize; excludes the ledger read and chunk_extract_duration_seconds); " +
+			"ledger writes plus finalize; excludes the ledger read and the shared extract step); " +
 			"a failed attempt is not recorded",
 		Buckets: coldBuckets,
 	}, []string{labelDataType})
@@ -247,39 +222,20 @@ func NewPrometheusSink(registry *prometheus.Registry, namespace string) *Prometh
 	coldChunkTotal := prometheus.NewHistogram(prometheus.HistogramOpts{
 		Namespace: namespace, Subsystem: metricsSubsystem,
 		Name: "chunk_duration_seconds",
-		Help: "wall-clock of one successful attempt to write the immutable files of one chunk, " +
+		Help: "wall-clock of one successful attempt to write the immutable files of one chunk " +
+			"(a chunk is 10,000 consecutive ledgers), " +
 			"during backfill or freeze (ledger read, extract, all writers; not the fsync and " +
 			"catalog update that follow); a failed attempt is not recorded",
 		Buckets: coldBuckets,
 	})
 
-	coldStageVec := prometheus.NewHistogramVec(prometheus.HistogramOpts{
-		Namespace: namespace, Subsystem: metricsSubsystem,
-		Name: "chunk_stage_duration_seconds",
-		Help: "wall-clock of one stage of a chunk writer (write and term_index: one sample per " +
-			"ledger; finalize: one per chunk); samples are recorded as the write runs, so they include " +
-			"failed attempts, which chunk_writer_duration_seconds does not",
-		Buckets: coldStageBuckets,
-	}, []string{labelDataType, "stage"})
-
-	coldExtract := prometheus.NewHistogram(prometheus.HistogramOpts{
-		Namespace: namespace, Subsystem: metricsSubsystem,
-		Name: "chunk_extract_duration_seconds",
-		Help: "wall-clock to read the transaction parts out of one ledger during a chunk write " +
-			"(one sample per ledger; shared by the txhash and events writers); samples are recorded " +
-			"as the write runs, so they include failed attempts",
-		Buckets: coldStageBuckets,
-	})
-
 	registry.MustRegister(hotLedger, hotPhaseDurVec, hotItemsVec,
-		coldDuration, coldItemsVec, coldChunkTotal, coldStageVec, coldExtract)
+		coldDuration, coldItemsVec, coldChunkTotal)
 
 	sink := &PrometheusSink{
 		cold:           make(map[string]prometheus.Observer, 3),
 		coldItems:      make(map[string]prometheus.Counter, 3),
-		coldStage:      make(map[string]prometheus.Observer, len(coldStagePairs)),
 		coldChunkTotal: coldChunkTotal,
-		coldExtract:    coldExtract,
 		hotLedger:      hotLedger,
 	}
 	// Hot phases: one child per phase, indexed by the phase value.
@@ -292,10 +248,6 @@ func NewPrometheusSink(registry *prometheus.Registry, namespace string) *Prometh
 	for _, dataType := range []string{dataTypeLedgers, dataTypeTxhash, dataTypeEvents} {
 		sink.cold[dataType] = coldDuration.WithLabelValues(dataType)
 		sink.coldItems[dataType] = coldItemsVec.WithLabelValues(dataType)
-	}
-	// Cold stages: only the six real (data_type, stage) pairs.
-	for _, k := range coldStagePairs {
-		sink.coldStage[k.dataType+"/"+k.stage] = coldStageVec.WithLabelValues(k.dataType, k.stage)
 	}
 	return sink
 }
@@ -326,16 +278,10 @@ func (p *PrometheusSink) ColdChunkTotal(d time.Duration) {
 	p.coldChunkTotal.Observe(d.Seconds())
 }
 
-// ColdExtract records the shared per-ledger walk's duration (the partial walk
-// on failure — a phase that blocked then failed is signal). The item count is
-// not exported to Prometheus; it exists on the interface for the CSV bench sink
-// and tests.
-func (p *PrometheusSink) ColdExtract(d time.Duration, _ int) {
-	p.coldExtract.Observe(d.Seconds())
-}
+// ColdExtract and IngestStage export nothing. Each gives one sample per ledger
+// in a burst at a chunk write and then none for hours, so a rate or a percentile
+// from them is not reliable. The signals stay on the interface for the CSV bench
+// sink and tests.
+func (p *PrometheusSink) ColdExtract(time.Duration, int) {}
 
-// IngestStage records the per-stage cold duration. The per-stage item counts are
-// not exported to Prometheus; they exist on the interface for the CSV bench sink.
-func (p *PrometheusSink) IngestStage(dataType, stage string, d time.Duration, _ int) {
-	p.coldStage[dataType+"/"+stage].Observe(d.Seconds())
-}
+func (p *PrometheusSink) IngestStage(string, string, time.Duration, int) {}
