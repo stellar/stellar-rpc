@@ -75,7 +75,7 @@ func NewColdIndexBuilder(chunkID chunk.ID, bucketDir string, secret [stores.Secr
 	}
 }
 
-// Add indexes one event's terms. Event ids must not decrease across calls.
+// Add indexes one event's terms. Event ids must increase across calls.
 func (b *ColdIndexBuilder) Add(eventID uint32, terms *Terms) error {
 	if b.written {
 		return errors.New("events: index already written")

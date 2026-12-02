@@ -511,16 +511,27 @@ func uniqueTopicTerm(id uint32) Term {
 // A slab spills in the background, and a failed spill fails the build at
 // its next spill or at Write.
 func TestColdIndexBuilder_FailedSpillFailsTheBuild(t *testing.T) {
-	dir := t.TempDir()
-	// A file where the runs directory belongs fails every spill.
-	require.NoError(t, os.WriteFile(filepath.Join(dir, IndexRunsDirName(indexTestChunkID)), nil, 0o600))
-	b := NewColdIndexBuilder(indexTestChunkID, dir, testIndexSecret)
-	var err error
-	for id := uint32(0); id <= 2*hotSlabEvents && err == nil; id++ {
-		err = b.Add(id, termsOf("\x01"))
+	blocked := func(t *testing.T) *ColdIndexBuilder {
+		t.Helper()
+		dir := t.TempDir()
+		// A file where the runs directory belongs fails every spill.
+		require.NoError(t, os.WriteFile(filepath.Join(dir, IndexRunsDirName(indexTestChunkID)), nil, 0o600))
+		return NewColdIndexBuilder(indexTestChunkID, dir, testIndexSecret)
 	}
-	require.ErrorContains(t, err, "spill index slab 0")
-	require.NoError(t, b.Close())
+	t.Run("at the next spill", func(t *testing.T) {
+		builder := blocked(t)
+		var err error
+		for id := uint32(0); id <= 2*hotSlabEvents && err == nil; id++ {
+			err = builder.Add(id, termsOf("\x01"))
+		}
+		require.ErrorContains(t, err, "spill index slab 0")
+		require.NoError(t, builder.Close())
+	})
+	t.Run("at Write", func(t *testing.T) {
+		builder := blocked(t)
+		require.NoError(t, builder.Add(0, termsOf("\x01")))
+		require.ErrorContains(t, builder.Write(context.Background()), "spill index slab 0")
+	})
 }
 
 func TestColdIndexBuilder_RemovesRuns(t *testing.T) {
