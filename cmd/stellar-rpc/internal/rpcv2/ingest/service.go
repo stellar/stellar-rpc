@@ -75,11 +75,11 @@ type LedgerResult struct {
 // than serve fee stats that silently miss a ledger.
 func (s *HotService) Ingest(seq uint32, lcmView xdr.LedgerCloseMetaView) (LedgerResult, error) {
 	pending := s.db.StartCompress(seq, lcmView)
+	defer pending.Discard()
 	walkStart := time.Now()
 	txParts, err := sdkingest.ExtractLedgerTxParts(lcmView)
 	walkDur := time.Since(walkStart)
 	if err != nil {
-		pending.Discard()
 		// The walk failed before any batch opened: the extract phase is the only
 		// one that ran, mirroring hotchunk's own pre-batch failures.
 		s.sink.HotPhase(hotchunk.PhaseExtract, walkDur, 0)

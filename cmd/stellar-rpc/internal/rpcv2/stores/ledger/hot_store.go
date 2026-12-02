@@ -50,8 +50,9 @@ type Entry struct {
 type HotStore struct {
 	store *rocksdb.Store
 	dec   *zstd.Decompressor
-	// comp compresses every ledger into buf, which keeps the largest
-	// compressed ledger's capacity for the next one.
+	// comp compresses every ledger into buf, which keeps its capacity for the
+	// next one: a little over the largest raw ledger so far, since Encode sizes
+	// it for zstd's worst case.
 	comp     *zstd.Compressor
 	buf      []byte
 	inFlight atomic.Bool
