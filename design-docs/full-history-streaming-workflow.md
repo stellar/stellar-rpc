@@ -322,7 +322,7 @@ func resolve(cfg Config, rangeStart, rangeEnd ChunkID) Plan {
 
 ### The primitives
 
-`processChunk` writes a chunk's requested artifacts through the [one write protocol](#one-write-protocol), from the source `backfillSource` picks. Its hot-DB branch is what lets the lifecycle freeze a just-closed chunk from its own hot DB, on the same path as a cold backfill. A complete hot DB already holds every artifact's content, so the freeze reads no ledger stream, only the chunk's last ledgers from the DB itself: the pack is a copy of the compressed ledgers, the `.bin` a merge of the sealed tx-hash files and the rows after them, rebuilt from the ledgers after the last seal, and the events files a copy of the sealed events data and index slabs, with the events after the last data window derived from their ledgers again and those after the last slab indexed again. Every other source is a ledger stream the writers drain. Both write the same bytes.
+`processChunk` writes a chunk's requested artifacts through the [one write protocol](#one-write-protocol), from the source `backfillSource` picks. Its hot-DB branch is what lets the lifecycle freeze a just-closed chunk from its own hot DB, on the same path as a cold backfill. A complete hot DB already holds every artifact's content, so the freeze reads no ledger stream, only the chunk's last ledgers from the DB itself: the pack is a copy of the compressed ledgers, the `.bin` a merge of the sealed tx-hash files and the rows after them, rebuilt from the ledgers after the last seal, and the events files a copy of the sealed events data and index slabs, with the events after the last data window derived from their ledgers again and those after the last slab indexed again. Every other source is a ledger stream the writers drain. Both write the same bytes. The hot DB is only a copy of the chunk, so if the freeze fails on it, from corrupt data or a bug, the chunk is built from the next source instead, as if it had no hot DB.
 
 ```go
 func processChunk(cfg Config, chunk ChunkID, artifacts ArtifactSet) error {
@@ -339,8 +339,12 @@ func processChunk(cfg Config, chunk ChunkID, artifacts ArtifactSet) error {
 	batch.Commit()
 
 	if hot, ok := source.(*HotDB); ok {
-		freezeFromHotDB(hot, chunk, artifacts) // copies and merges the hot DB's CFs
-	} else {
+		source = nil
+		if err := freezeFromHotDB(hot, chunk, artifacts); err != nil { // copies and merges the hot DB's CFs
+			source = streamSource(cfg, chunk, artifacts) // as if the chunk had no hot DB
+		}
+	}
+	if source != nil {
 		w := newArtifactWriters(chunk, artifacts)
 		for seq := chunkFirstLedger(chunk); seq <= chunkLastLedger(chunk); seq++ {
 			w.Add(source.GetLedger(seq))
@@ -373,13 +377,19 @@ func backfillSource(cfg Config, chunk ChunkID, artifacts ArtifactSet) (LedgerSou
 		}
 		db.Close() // incomplete: stale leftover — close and fall through; the discard scan owns it
 	}
-	if cat.State(chunk, Ledgers) == Frozen && !artifacts.Has(Ledgers) {
-		return packReader(chunk), nil // re-derive locally
+	return streamSource(cfg, chunk, artifacts), nil
+}
+
+// streamSource is the source after the hot DB, and the one a hot DB the freeze
+// fails on gives way to.
+func streamSource(cfg Config, chunk ChunkID, artifacts ArtifactSet) LedgerSource {
+	if cfg.Catalog.State(chunk, Ledgers) == Frozen && !artifacts.Has(Ledgers) {
+		return packReader(chunk) // re-derive locally
 	}
 	// Backfill backend: the only source for a chunk with no local copy. If its
 	// tip lags below this chunk, wait for coverage.
 	waitForBackendCoverage(cfg, chunk) // bounded; a timeout fails the task
-	return backfillBackend(cfg), nil    // BSB by default
+	return backfillBackend(cfg)         // BSB by default
 }
 ```
 

@@ -8,6 +8,7 @@ import (
 
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/catalog"
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/chunk"
+	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/geometry"
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/rocksdb"
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/stores/hotchunk"
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/stores/ledger"
@@ -85,4 +86,26 @@ func TestBackfillSource_HotReadyButDirMissing(t *testing.T) {
 	_, _, _, err := backfillSource(context.Background(), c, catalog.AllArtifacts(), cfg)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "won't open")
+}
+
+// TestProcessChunk_RefusedHotDBBuildsFromBulk: a hot DB the freeze refuses gives
+// way to the bulk backend, so the chunk still freezes.
+func TestProcessChunk_RefusedHotDBBuildsFromBulk(t *testing.T) {
+	cat, _ := testCatalog(t)
+	cfg := testProcessConfig(t, cat)
+	bulk := zeroTxBackend(t)
+	cfg.Backend = bulk
+
+	chunkID := chunk.ID(0)
+	// Complete by its frontier, but holding only the last ledger, so the freeze
+	// refuses it.
+	seedReadyHotChunk(t, cat, chunkID, chunkID.LastLedger())
+
+	require.NoError(t, processChunk(context.Background(), chunkID, catalog.AllArtifacts(), cfg))
+	require.Equal(t, int32(1), bulk.rawCalls.Load())
+	for _, kind := range geometry.AllKinds() {
+		state, err := cat.State(chunkID, kind)
+		require.NoError(t, err)
+		require.Equal(t, geometry.StateFrozen, state, "kind %s", kind)
+	}
 }
