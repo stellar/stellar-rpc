@@ -310,7 +310,7 @@ func TestRunDaemon_StoragePathOverridesHonored(t *testing.T) {
 	assert.Equal(t, hotOverride, layout.HotRoot())
 	assert.Equal(t, hotWALOverride, layout.HotWALRoot())
 	assert.Equal(t, geometry.HotDirs{
-		DB: filepath.Join(hotWALOverride, cid.String()), SST: filepath.Join(hotOverride, cid.String()),
+		DB: filepath.Join(hotOverride, cid.String()), WAL: filepath.Join(hotWALOverride, cid.String()),
 	}, layout.HotChunkDirs(cid))
 	assert.Equal(t, scratchOverride, layout.ScratchRoot())
 	assert.Equal(t, filepath.Join(ledgersOverride, cid.BucketID(), cid.String()+".pack"),

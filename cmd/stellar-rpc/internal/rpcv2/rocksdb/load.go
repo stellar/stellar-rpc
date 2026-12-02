@@ -11,22 +11,18 @@ import (
 )
 
 // loadDirName is where LoadSorted builds a file before RocksDB takes it: a
-// subdirectory of the directory the store's data files go in. RocksDB does not
-// scan it, and it is on the same volume, so RocksDB takes the file by hard link.
+// subdirectory of the store's own directory, which RocksDB does not scan.
 const loadDirName = "loading"
-
-// loadDir is where LoadSorted builds its files.
-func (s *Store) loadDir() string { return filepath.Join(s.dataDir, loadDirName) }
 
 // removeUnfinishedLoads deletes the files LoadSorted was still building when
 // the last process stopped. Only the holder of the DB lock may remove them,
 // so a read-only open leaves them.
-func (s *Store) removeUnfinishedLoads() {
+func (s *Store) removeUnfinishedLoads(dir string) {
 	if s.cfg.ReadOnly {
 		return
 	}
-	if err := os.RemoveAll(s.loadDir()); err != nil {
-		s.cfg.Logger.WithError(err).Warnf("rocksdb: removing unfinished load files in %s", s.loadDir())
+	if err := os.RemoveAll(filepath.Join(dir, loadDirName)); err != nil {
+		s.cfg.Logger.WithError(err).Warnf("rocksdb: removing unfinished load files in %s", dir)
 	}
 }
 
@@ -66,7 +62,7 @@ func (s *Store) LoadSorted(cf string, entries iter.Seq2[Entry, error]) error {
 }
 
 func (s *Store) loadSorted(cf string, cfh *grocksdb.ColumnFamilyHandle, entries iter.Seq2[Entry, error]) error {
-	dir := s.loadDir()
+	dir := filepath.Join(s.cfg.Path, loadDirName)
 	if err := os.MkdirAll(dir, dirPerm); err != nil {
 		return err
 	}

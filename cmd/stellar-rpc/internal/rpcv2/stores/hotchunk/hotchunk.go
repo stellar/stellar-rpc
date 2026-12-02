@@ -91,7 +91,7 @@ func config(dirs geometry.HotDirs, logger *supportlog.Entry, readOnly, mustExist
 	maps.Copy(perCF, txhash.CFOptions())
 	return rocksdb.Config{
 		Path:           dirs.DB,
-		SSTDir:         dirs.SST,
+		WalDir:         dirs.WAL,
 		ColumnFamilies: ColumnFamilies(),
 		Logger:         logger,
 		Tuning:         dbTuning(),
@@ -190,7 +190,7 @@ func openReady(
 func open(
 	dirs geometry.HotDirs, chunkID chunk.ID, catalogSecret [32]byte, logger *supportlog.Entry, readOnly, mustExist bool,
 ) (*DB, error) {
-	if dirs.DB == "" || dirs.SST == "" {
+	if dirs.DB == "" || dirs.WAL == "" {
 		return nil, stores.ErrInvalidConfig
 	}
 	if logger == nil {

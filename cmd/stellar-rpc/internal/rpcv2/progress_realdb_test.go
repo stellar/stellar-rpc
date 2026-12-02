@@ -22,7 +22,7 @@ func seedLedgersCF(t *testing.T, cat *catalog.Catalog, c chunk.ID, entries ...le
 	dirs := cat.Layout().HotChunkDirs(c)
 	store, err := rocksdb.New(rocksdb.Config{
 		Path:           dirs.DB,
-		SSTDir:         dirs.SST,
+		WalDir:         dirs.WAL,
 		ColumnFamilies: hotchunk.ColumnFamilies(),
 		Logger:         silentLogger(),
 	})

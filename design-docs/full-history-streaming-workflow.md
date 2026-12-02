@@ -97,8 +97,8 @@ Every TOML leaf is also settable from the command line:
 | `events_index` | `{data_path}/events/index` | events `index.pack` + `index.hash` |
 | `txhashes` | `{data_path}/txhash/raw` | transient `.bin` files |
 | `txhash_index` | `{data_path}/txhash/index` | the `.idx` files, of the window still being rebuilt and of each terminal window |
-| `hot` | `{data_path}/hot` | the per-chunk hot RocksDB databases' data files |
-| `hot_wal` | `{data_path}/hot-wal` | the same databases' WAL, MANIFEST and other small files, which every ledger commit waits on |
+| `hot` | `{data_path}/hot` | the per-chunk hot RocksDB databases, all but their WAL |
+| `hot_wal` | `{data_path}/hot-wal` | the same databases' WAL, which every ledger commit waits on |
 | `scratch` | `{data_path}/scratch` | build scratch |
 
 **[backfill]**
@@ -171,8 +171,8 @@ Chunk-level files group into buckets of 1,000 chunks (`bucket_id = chunk_id / 10
 ```
 {data_path}/
 ├── catalog/rocksdb/                                  ← catalog (WAL always on)
-├── hot/{chunk:08d}/                               ← per-chunk hot RocksDB's data files (transient)
-├── hot-wal/{chunk:08d}/                           ← the same RocksDB's WAL, MANIFEST and other small files
+├── hot/{chunk:08d}/                               ← per-chunk hot RocksDB, all but its WAL (transient)
+├── hot-wal/{chunk:08d}/                           ← the same RocksDB's WAL
 ├── scratch/{chunk:08d}-index.runs/                ← while the events key is "freezing": the index build's spilled slabs and their merge, removed before the key flips
 ├── ledgers/{bucket:05d}/{chunk:08d}.pack
 ├── events/
@@ -185,7 +185,7 @@ Chunk-level files group into buckets of 1,000 chunks (`bucket_id = chunk_id / 10
 
 ### The chunk hot DB
 
-During ingestion the daemon maintains **one hot RocksDB per chunk**, its data files at `{storage.hot}/{chunk:08d}/` and its WAL and MANIFEST at `{storage.hot_wal}/{chunk:08d}/` (every ledger commit waits on an fsync there, so that root can sit on a volume with no bulk traffic), holding everything for that chunk not yet materialized to cold artifacts. The data types are column families of the one instance:
+During ingestion the daemon maintains **one hot RocksDB per chunk**, at `{storage.hot}/{chunk:08d}/` with its WAL at `{storage.hot_wal}/{chunk:08d}/` (every ledger commit waits on an fsync there, so that root can sit on a volume with no bulk traffic), holding everything for that chunk not yet materialized to cold artifacts. The data types are column families of the one instance:
 
 | Column family | Holds | Serves |
 |---|---|---|

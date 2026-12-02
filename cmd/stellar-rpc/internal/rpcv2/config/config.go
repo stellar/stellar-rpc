@@ -306,8 +306,8 @@ type StorageConfig struct {
 	EventsIndex string `toml:"events_index"` // immutable events index root
 	Txhashes    string `toml:"txhashes"`     // transient txhash .bin root
 	TxhashIndex string `toml:"txhash_index"` // txhash .idx root
-	Hot         string `toml:"hot"`          // hot DBs' data files root
-	HotWAL      string `toml:"hot_wal"`      // hot DBs' WAL and MANIFEST root
+	Hot         string `toml:"hot"`          // hot DBs' root
+	HotWAL      string `toml:"hot_wal"`      // hot DBs' WAL root
 	Scratch     string `toml:"scratch"`      // build scratch root
 }
 

@@ -1404,7 +1404,7 @@ func TestHotService_EmitsEveryPhaseOnFailedApply(t *testing.T) {
 	t.Cleanup(func() { _ = db.Close() })
 	// A file where the events index wants its load directory makes every
 	// seal fail.
-	require.NoError(t, os.WriteFile(filepath.Join(dirs.SST, "loading"), nil, 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(dirs.DB, "loading"), nil, 0o600))
 
 	sink := &testSink{}
 	svc := NewHotService(db, nil, sink)

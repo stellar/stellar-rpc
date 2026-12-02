@@ -63,7 +63,7 @@ func TestKeyToPathBijection(t *testing.T) {
 		Data: "/data/events/data/00005", Index: "/data/events/index/00005", Scratch: "/data/scratch",
 	}, l.EventsColdDirs(5350))
 	require.Nil(t, l.scratchPaths(5350, KindLedgers))
-	require.Equal(t, HotDirs{DB: "/data/hot-wal/00005350", SST: "/data/hot/00005350"}, l.HotChunkDirs(5350))
+	require.Equal(t, HotDirs{DB: "/data/hot/00005350", WAL: "/data/hot-wal/00005350"}, l.HotChunkDirs(5350))
 
 	// A window still being rebuilt and its terminal index share the window's
 	// directory; their file names differ in hi.

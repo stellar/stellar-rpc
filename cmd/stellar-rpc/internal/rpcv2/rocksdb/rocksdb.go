@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"iter"
-	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -21,8 +20,6 @@ import (
 	"github.com/linxGnu/grocksdb"
 
 	supportlog "github.com/stellar/go-stellar-sdk/support/log"
-
-	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/durable"
 )
 
 var (
@@ -80,12 +77,12 @@ type Config struct {
 	// Created (with parents) by New if missing.
 	Path string
 
-	// SSTDir, if set, is where the store's data files go, so they can sit on
-	// another volume than Path, which then keeps only RocksDB's own files: the
-	// WAL, the MANIFEST and the others every write waits on. Every open of the
-	// store must pass the same value: RocksDB deletes data files it finds in
-	// SSTDir that its MANIFEST doesn't list.
-	SSTDir string
+	// WalDir, if set, is where the store's WAL goes, so the writes every commit
+	// waits on can sit on another volume than Path, which keeps the data files,
+	// the MANIFEST and RocksDB's other files. Every open of the store must pass
+	// the same value: an open that looks for the WAL elsewhere misses the
+	// writes it holds.
+	WalDir string
 
 	// ColumnFamilies — full CF list, fixed for the store's lifetime.
 	// nil or [] means default-CF only. "default" is implicitly added
@@ -131,9 +128,6 @@ type Config struct {
 // grocksdb's LOCK by design.
 type Store struct {
 	cfg Config
-	// dataDir is the absolute directory the data files go in: cfg.SSTDir, or
-	// the store's own directory when that is empty.
-	dataDir string
 
 	db        *grocksdb.DB
 	opts      *grocksdb.Options
@@ -704,17 +698,17 @@ func (s *Store) constructAndOpen() error {
 	if err != nil {
 		return fmt.Errorf("rocksdb: canonicalize path %s: %w", s.cfg.Path, err)
 	}
-	dataPath := cmp.Or(s.cfg.SSTDir, s.cfg.Path)
-	dataDir, err := filepath.Abs(dataPath)
+	walPath := cmp.Or(s.cfg.WalDir, s.cfg.Path)
+	walDir, err := filepath.Abs(walPath)
 	if err != nil {
-		return fmt.Errorf("rocksdb: canonicalize path %s: %w", dataPath, err)
+		return fmt.Errorf("rocksdb: canonicalize path %s: %w", walPath, err)
 	}
 	creating := !s.cfg.ReadOnly && !s.cfg.MustExist
 	// Only a plain read-write open (create-if-missing) creates directories.
 	// Read-only and must-exist opens require the DB to exist, and a missing
 	// directory fails them instead of RocksDB recreating it, say on an
 	// unmounted volume's mount point.
-	for _, dir := range []string{abs, dataDir} {
+	for _, dir := range []string{abs, walDir} {
 		if creating {
 			err = os.MkdirAll(dir, dirPerm)
 		} else {
@@ -738,9 +732,7 @@ func (s *Store) constructAndOpen() error {
 	}
 
 	s.applyTuning(opts, cfNames, cfOpts)
-	dbPath := grocksdb.NewDBPath(dataDir, math.MaxUint64)
-	opts.SetDBPaths([]*grocksdb.DBPath{dbPath})
-	dbPath.Destroy()
+	opts.SetWalDir(walDir)
 
 	start := time.Now()
 	var (
@@ -754,16 +746,6 @@ func (s *Store) constructAndOpen() error {
 		db, cfHandles, err = grocksdb.OpenDbForReadOnlyColumnFamilies(opts, abs, cfNames, cfOpts, false)
 	} else {
 		db, cfHandles, err = grocksdb.OpenDbColumnFamilies(opts, abs, cfNames, cfOpts)
-		// The flush that replays a crashed run's WAL into a data file at open
-		// fsyncs the file but not its directory, then deletes the WAL.
-		if err == nil {
-			if err = durable.FsyncDir(dataDir); err != nil {
-				for _, h := range cfHandles {
-					h.Destroy()
-				}
-				db.Close()
-			}
-		}
 	}
 	elapsed := time.Since(start)
 	if err != nil {
@@ -786,8 +768,7 @@ func (s *Store) constructAndOpen() error {
 		return fmt.Errorf("rocksdb: open %s: %w", abs, err)
 	}
 
-	s.dataDir = dataDir
-	s.removeUnfinishedLoads()
+	s.removeUnfinishedLoads(abs)
 
 	s.db = db
 	s.opts = opts
@@ -808,7 +789,7 @@ func (s *Store) constructAndOpen() error {
 	s.wo.DisableWAL(false)
 	s.wo.SetSync(true)
 
-	logOpenState(s.cfg.Logger, abs, s, elapsed)
+	logOpenState(s.cfg.Logger, abs, walDir, s, elapsed)
 	return nil
 }
 
@@ -927,13 +908,13 @@ func (s *Store) applySharedTableOptions(cfNames []string, cfOpts []*grocksdb.Opt
 // logOpenState emits one Info line summarizing on-disk state and
 // open elapsed. Diagnoses slow restarts: big WAL → replay; high L0
 // → pending compaction; large memtable → crash with unflushed data.
-func logOpenState(log *supportlog.Entry, abs string, s *Store, elapsed time.Duration) {
+func logOpenState(log *supportlog.Entry, abs, walDir string, s *Store, elapsed time.Duration) {
 	// These are per-CF properties; a DB-level GetProperty resolves against the
 	// always-empty default CF, so sum each across every CF instead.
 	memtable := s.sumUintPropertyCF("rocksdb.cur-size-active-mem-table")
 	l0Count := s.sumUintPropertyCF("rocksdb.num-files-at-level0")
 	sstSize := s.sumUintPropertyCF("rocksdb.total-sst-files-size")
-	walSize := walDirSize(abs) // DB-level: one WAL spans all CFs.
+	walSize := walDirSize(walDir) // DB-level: one WAL spans all CFs.
 
 	log.Infof(
 		"[ROCKSDB:OPEN] path=%s elapsed=%s WAL size=%s L0 file count=%d data size=%s memtable size=%s",

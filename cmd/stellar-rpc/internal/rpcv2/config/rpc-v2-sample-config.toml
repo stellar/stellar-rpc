@@ -53,8 +53,8 @@ data_path = "/var/stellar/rpc-v2"
 #events_index = ""   # {data_path}/events/index     (event indexes)
 #txhashes = ""       # {data_path}/txhash/raw       (unindexed tx hashes)
 #txhash_index = ""   # {data_path}/txhash/index     (txhash indexes)
-#hot = ""            # {data_path}/hot              (recent chunks' data files)
-#hot_wal = ""        # {data_path}/hot-wal          (recent chunks' WAL and MANIFEST)
+#hot = ""            # {data_path}/hot              (recent chunks' hot DBs)
+#hot_wal = ""        # {data_path}/hot-wal          (the hot DBs' WAL)
 #scratch = ""        # {data_path}/scratch          (build scratch)
 
 # -----------------------------------------------------------------------------

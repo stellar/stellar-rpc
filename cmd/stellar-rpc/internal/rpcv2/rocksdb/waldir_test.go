@@ -8,8 +8,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func sstDirConfig(dbDir, sstDir string) Config {
-	return Config{Path: dbDir, SSTDir: sstDir, ColumnFamilies: []string{"written", "loaded"}, Logger: silentLogger()}
+func walDirConfig(dbDir, walDir string) Config {
+	return Config{Path: dbDir, WalDir: walDir, ColumnFamilies: []string{"written", "loaded"}, Logger: silentLogger()}
 }
 
 func filesMatching(t *testing.T, dir, pattern string) []string {
@@ -19,24 +19,24 @@ func filesMatching(t *testing.T, dir, pattern string) []string {
 	return files
 }
 
-func TestNew_SSTDirHoldsTheDataFiles(t *testing.T) {
+func TestNew_WalDirHoldsTheWAL(t *testing.T) {
 	root := t.TempDir()
-	dbDir, sstDir := filepath.Join(root, "db"), filepath.Join(root, "sst")
-	cfg := sstDirConfig(dbDir, sstDir)
+	dbDir, walDir := filepath.Join(root, "db"), filepath.Join(root, "wal")
+	cfg := walDirConfig(dbDir, walDir)
 
 	s, err := New(cfg)
 	require.NoError(t, err)
 	require.NoError(t, s.Put("written", []byte("k"), []byte("v")))
 	require.NoError(t, s.Flush())
 	require.NoError(t, s.LoadSorted("loaded", pairs("a", "b")))
-	require.NotEmpty(t, filesMatching(t, dbDir, "*.log"), "the WAL")
+	require.NotEmpty(t, filesMatching(t, walDir, "*.log"), "the WAL")
+	require.Empty(t, filesMatching(t, dbDir, "*.log"))
 	require.NoError(t, s.Close())
 
-	require.Len(t, filesMatching(t, sstDir, "*.sst"), 2, "the flushed and the loaded file")
-	require.Empty(t, filesMatching(t, dbDir, "*.sst"))
+	require.Len(t, filesMatching(t, dbDir, "*.sst"), 2, "the flushed and the loaded file")
 	require.FileExists(t, filepath.Join(dbDir, "CURRENT"))
 	require.NotEmpty(t, filesMatching(t, dbDir, "MANIFEST-*"))
-	require.Empty(t, filesMatching(t, filepath.Join(sstDir, loadDirName), "*"))
+	require.Empty(t, filesMatching(t, filepath.Join(dbDir, loadDirName), "*"))
 
 	for _, reopen := range []Config{{MustExist: true}, {ReadOnly: true}} {
 		reopenCfg := cfg
@@ -49,25 +49,24 @@ func TestNew_SSTDirHoldsTheDataFiles(t *testing.T) {
 	}
 }
 
-// A DB that lists no data file, like a new one or one whose data is still
-// only in its WAL, would open without its data directory and recreate that
-// directory, say on an unmounted volume's mount point. The open must fail
+// RocksDB recreates a missing WAL directory and opens without the writes the
+// WAL held, say on an unmounted volume's mount point. The open must fail
 // instead.
-func TestNew_MissingSSTDirFailsTheOpen(t *testing.T) {
+func TestNew_MissingWalDirFailsTheOpen(t *testing.T) {
 	root := t.TempDir()
-	dbDir, sstDir := filepath.Join(root, "db"), filepath.Join(root, "sst")
-	cfg := sstDirConfig(dbDir, sstDir)
+	dbDir, walDir := filepath.Join(root, "db"), filepath.Join(root, "wal")
+	cfg := walDirConfig(dbDir, walDir)
 
 	s, err := New(cfg)
 	require.NoError(t, err)
 	require.NoError(t, s.Close())
-	require.NoError(t, os.RemoveAll(sstDir))
+	require.NoError(t, os.RemoveAll(walDir))
 
 	for _, reopen := range []Config{{MustExist: true}, {ReadOnly: true}} {
 		reopenCfg := cfg
 		reopenCfg.MustExist, reopenCfg.ReadOnly = reopen.MustExist, reopen.ReadOnly
 		_, err := New(reopenCfg)
 		require.ErrorIs(t, err, os.ErrNotExist)
-		require.NoDirExists(t, sstDir)
+		require.NoDirExists(t, walDir)
 	}
 }

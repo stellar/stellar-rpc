@@ -490,7 +490,7 @@ func TestIngestLedger_FailedApplyIsCommitted(t *testing.T) {
 	t.Cleanup(func() { _ = db.Close() })
 	// A file where the events index wants its load directory makes every
 	// seal fail.
-	require.NoError(t, os.WriteFile(filepath.Join(dirs.SST, "loading"), nil, 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(dirs.DB, "loading"), nil, 0o600))
 
 	// The first ledger fills index slab 0, whose seal fails; the second
 	// reaches the next slab boundary and learns of it.

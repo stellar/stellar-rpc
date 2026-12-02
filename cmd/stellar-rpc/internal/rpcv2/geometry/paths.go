@@ -15,8 +15,8 @@ import (
 //
 //	{root}/
 //	├── catalog/rocksdb/
-//	├── hot/{chunk:08d}/                     (a hot DB's data files)
-//	├── hot-wal/{chunk:08d}/                 (a hot DB's WAL, MANIFEST and other small files)
+//	├── hot/{chunk:08d}/                     (a hot DB's data files, MANIFEST and other files)
+//	├── hot-wal/{chunk:08d}/                 (a hot DB's WAL)
 //	├── scratch/{chunk:08d}-index.runs/      (while a chunk's events index is built)
 //	├── ledgers/{bucket:05d}/{chunk:08d}.pack
 //	├── events/
@@ -93,26 +93,25 @@ func (l Layout) TxHashIndex() TxHashIndexLayout { return l.txhash }
 // CatalogPath is the meta-store RocksDB directory.
 func (l Layout) CatalogPath() string { return l.roots.Catalog }
 
-// HotRoot is the root of the hot DBs' data files.
+// HotRoot is the root of the hot DBs' directories.
 func (l Layout) HotRoot() string { return l.roots.Hot }
 
-// HotWALRoot is the root of the hot DBs' own directories: each one's WAL,
-// MANIFEST and the other files every commit waits on.
+// HotWALRoot is the root of the hot DBs' WALs, which every commit waits on.
 func (l Layout) HotWALRoot() string { return l.roots.HotWAL }
 
-// HotDirs are a hot DB's two directories: DB is its RocksDB directory (the WAL,
-// the MANIFEST and the other small files), and SST is where its data files go.
+// HotDirs are a hot DB's two directories: DB is its RocksDB directory (the data
+// files, the MANIFEST and the other files), and WAL is where its WAL goes.
 type HotDirs struct {
 	DB  string
-	SST string
+	WAL string
 }
 
 // All is both directories.
-func (d HotDirs) All() []string { return []string{d.DB, d.SST} }
+func (d HotDirs) All() []string { return []string{d.DB, d.WAL} }
 
 // HotChunkDirs are a chunk's hot DB directories.
 func (l Layout) HotChunkDirs(c chunk.ID) HotDirs {
-	return HotDirs{DB: filepath.Join(l.roots.HotWAL, c.String()), SST: filepath.Join(l.roots.Hot, c.String())}
+	return HotDirs{DB: filepath.Join(l.roots.Hot, c.String()), WAL: filepath.Join(l.roots.HotWAL, c.String())}
 }
 
 // ScratchRoot is where builds keep what they remove before their key flips.

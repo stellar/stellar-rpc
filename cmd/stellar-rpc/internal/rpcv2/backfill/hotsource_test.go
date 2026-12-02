@@ -25,7 +25,7 @@ func seedReadyHotChunk(t *testing.T, cat *catalog.Catalog, c chunk.ID, top uint3
 	dirs := cat.Layout().HotChunkDirs(c)
 	store, err := rocksdb.New(rocksdb.Config{
 		Path:           dirs.DB,
-		SSTDir:         dirs.SST,
+		WalDir:         dirs.WAL,
 		ColumnFamilies: hotchunk.ColumnFamilies(),
 		Logger:         silentLogger(),
 	})
