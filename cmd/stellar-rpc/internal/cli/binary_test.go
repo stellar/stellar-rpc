@@ -48,7 +48,7 @@ func runBinary(t *testing.T, env []string, args ...string) (int, string) {
 	// the mode or the config file for the test.
 	for _, kv := range os.Environ() {
 		name, _, _ := strings.Cut(kv, "=")
-		if name != EnableRPCv2Env && name != ConfigPathEnv && name != legacyConfigPathEnv {
+		if name != StorageEngineEnv && name != removedEnableEnv && name != ConfigPathEnv && name != legacyConfigPathEnv {
 			cmd.Env = append(cmd.Env, kv)
 		}
 	}
@@ -72,12 +72,12 @@ func TestBinaryVersion(t *testing.T) {
 	assert.True(t, strings.HasPrefix(out, "stellar-rpc "), out)
 	assert.Contains(t, out, "mode: rpcv1")
 
-	code, out = runBinary(t, nil, "--enable-rpcv2", "version")
+	code, out = runBinary(t, nil, "--storage-engine=rocksdb", "version")
 	assert.Equal(t, 0, code, out)
 	assert.True(t, strings.HasPrefix(out, "stellar-rpc "), out)
 	assert.Contains(t, out, "mode: rpcv2")
 
-	code, out = runBinary(t, []string{EnableRPCv2Env + "=true"}, "version")
+	code, out = runBinary(t, []string{StorageEngineEnv + "=rocksdb"}, "version")
 	assert.Equal(t, 0, code, out)
 	assert.Contains(t, out, "mode: rpcv2")
 }
@@ -86,10 +86,10 @@ func TestBinaryHelp(t *testing.T) {
 	code, out := runBinary(t, nil, "--help")
 	assert.Equal(t, 0, code, out)
 	assert.Contains(t, out, "--stellar-core-url")
-	assert.Contains(t, out, "--enable-rpcv2")
+	assert.Contains(t, out, "--storage-engine")
 	assert.NotContains(t, out, "--storage.default_data_dir")
 
-	code, out = runBinary(t, nil, "--enable-rpcv2", "--help")
+	code, out = runBinary(t, nil, "--storage-engine", "rocksdb", "--help")
 	assert.Equal(t, 0, code, out)
 	assert.Contains(t, out, "--storage.default_data_dir")
 	assert.Contains(t, out, "--config-path")
@@ -102,7 +102,7 @@ func TestBinaryRefusesRPCv2ConfigInRPCv1Mode(t *testing.T) {
 	code, out := runBinary(t, nil, "--config-path", path)
 	assert.Equal(t, 1, code, out)
 	assert.Contains(t, out, "rpcv2 config")
-	assert.Contains(t, out, "--enable-rpcv2")
+	assert.Contains(t, out, "--storage-engine=rocksdb")
 	assert.Contains(t, out, "[storage]")
 	assert.NotContains(t, out, "starting Stellar RPC", "the daemon must not start")
 
@@ -112,7 +112,7 @@ func TestBinaryRefusesRPCv2ConfigInRPCv1Mode(t *testing.T) {
 }
 
 func TestBinaryRPCv2RequiresConfigFile(t *testing.T) {
-	code, out := runBinary(t, nil, "--enable-rpcv2")
+	code, out := runBinary(t, nil, "--storage-engine=rocksdb")
 	assert.Equal(t, 1, code, out)
 	assert.Contains(t, out, "--config-path")
 	assert.Contains(t, out, ConfigPathEnv)

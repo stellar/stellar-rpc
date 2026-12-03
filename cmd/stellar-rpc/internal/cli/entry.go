@@ -23,7 +23,7 @@ type Entry struct {
 	Stdout    io.Writer
 	Stderr    io.Writer
 
-	// DisableRPCv2 refuses rpcv2 mode and hides --enable-rpcv2.
+	// DisableRPCv2 refuses rpcv2 mode and hides --storage-engine.
 	DisableRPCv2 bool
 
 	// Tests replace the two daemon launches with recorders.
@@ -107,9 +107,9 @@ func (e *Entry) rootCommand(mode Mode, runErr *error) (*cobra.Command, error) {
 	// registered here so cobra accepts it and, unless rpcv2 is disabled,
 	// --help lists it.
 	flags := root.PersistentFlags()
-	flags.Bool(EnableRPCv2Flag, mode == ModeRPCv2,
-		"run the rpcv2 full-history daemon instead of rpcv1 ("+EnableRPCv2Env+")")
-	flags.Lookup(EnableRPCv2Flag).Hidden = e.DisableRPCv2
+	flags.String(StorageEngineFlag, mode.engine(),
+		EngineSQLite+" runs rpcv1; "+EngineRocksDB+" runs the rpcv2 full-history daemon ("+StorageEngineEnv+")")
+	flags.Lookup(StorageEngineFlag).Hidden = e.DisableRPCv2
 	root.AddCommand(e.versionCommand(mode))
 	return root, nil
 }

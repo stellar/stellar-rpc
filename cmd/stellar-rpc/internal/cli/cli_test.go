@@ -14,7 +14,9 @@ import (
 )
 
 const (
-	enableFlag     = "--" + EnableRPCv2Flag
+	engineFlag     = "--" + StorageEngineFlag
+	rocksdbFlag    = engineFlag + "=" + EngineRocksDB
+	sqliteFlag     = engineFlag + "=" + EngineSQLite
 	configPathFlag = "--" + ConfigPathFlag
 	versionUse     = "version"
 	trueValue      = "true"
@@ -35,20 +37,22 @@ func TestSelectMode(t *testing.T) {
 		want Mode
 	}{
 		{name: "default is rpcv1", want: ModeRPCv1},
-		{name: "flag selects rpcv2", args: []string{enableFlag}, want: ModeRPCv2},
-		{name: "flag=true selects rpcv2", args: []string{"--enable-rpcv2=true"}, want: ModeRPCv2},
-		{name: "flag=false selects rpcv1", args: []string{"--enable-rpcv2=false"}, want: ModeRPCv1},
-		{name: "flag after subcommand", args: []string{versionUse, enableFlag}, want: ModeRPCv2},
-		{name: "env selects rpcv2", env: map[string]string{EnableRPCv2Env: trueValue}, want: ModeRPCv2},
-		{name: "env false selects rpcv1", env: map[string]string{EnableRPCv2Env: "0"}, want: ModeRPCv1},
-		{name: "empty env is unset", env: map[string]string{EnableRPCv2Env: ""}, want: ModeRPCv1},
+		{name: "rocksdb selects rpcv2", args: []string{rocksdbFlag}, want: ModeRPCv2},
+		{name: "sqlite selects rpcv1", args: []string{sqliteFlag}, want: ModeRPCv1},
+		{name: "value as the next argument", args: []string{"--storage-engine", "rocksdb"}, want: ModeRPCv2},
+		{name: "flag after subcommand", args: []string{versionUse, rocksdbFlag}, want: ModeRPCv2},
+		{name: "last flag wins", args: []string{rocksdbFlag, sqliteFlag}, want: ModeRPCv1},
+		{name: "env selects rpcv2", env: map[string]string{StorageEngineEnv: EngineRocksDB}, want: ModeRPCv2},
+		{name: "env sqlite selects rpcv1", env: map[string]string{StorageEngineEnv: EngineSQLite}, want: ModeRPCv1},
+		{name: "empty env is unset", env: map[string]string{StorageEngineEnv: ""}, want: ModeRPCv1},
 		{
-			name: "flag false wins over env true",
-			args: []string{"--enable-rpcv2=false"},
-			env:  map[string]string{EnableRPCv2Env: trueValue},
+			name: "flag wins over env",
+			args: []string{sqliteFlag},
+			env:  map[string]string{StorageEngineEnv: EngineRocksDB},
 			want: ModeRPCv1,
 		},
-		{name: "args after -- are not flags", args: []string{"--", enableFlag}, want: ModeRPCv1},
+		{name: "args after -- are not flags", args: []string{"--", rocksdbFlag}, want: ModeRPCv1},
+		{name: "empty removed env is ignored", env: map[string]string{removedEnableEnv: ""}, want: ModeRPCv1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, err := SelectMode(tc.args, envOf(tc.env))
@@ -58,12 +62,24 @@ func TestSelectMode(t *testing.T) {
 	}
 }
 
-func TestSelectModeRejectsNonBooleans(t *testing.T) {
-	_, err := SelectMode([]string{"--enable-rpcv2=yes"}, envOf(nil))
-	require.ErrorContains(t, err, enableFlag)
+func TestSelectModeRejectsUnknownEngines(t *testing.T) {
+	_, err := SelectMode([]string{"--storage-engine=postgres"}, envOf(nil))
+	require.ErrorContains(t, err, "want sqlite or rocksdb")
 
-	_, err = SelectMode(nil, envOf(map[string]string{EnableRPCv2Env: "yes"}))
-	require.ErrorContains(t, err, EnableRPCv2Env)
+	_, err = SelectMode(nil, envOf(map[string]string{StorageEngineEnv: "RocksDB"}))
+	require.ErrorContains(t, err, StorageEngineEnv)
+
+	_, err = SelectMode([]string{"--storage-engine"}, envOf(nil))
+	require.ErrorContains(t, err, "needs a value")
+}
+
+func TestSelectModeNamesTheReplacementForTheRemovedSwitch(t *testing.T) {
+	for _, args := range [][]string{{"--enable-rpcv2"}, {"--enable-rpcv2=false"}, {versionUse, "--enable-rpcv2=true"}} {
+		_, err := SelectMode(args, envOf(nil))
+		require.ErrorContains(t, err, "--enable-rpcv2 was removed: pass --storage-engine=rocksdb", args)
+	}
+	_, err := SelectMode(nil, envOf(map[string]string{removedEnableEnv: trueValue}))
+	require.ErrorContains(t, err, "STELLAR_RPC_ENABLE_RPCV2 was removed: set STELLAR_RPC_STORAGE_ENGINE=rocksdb")
 }
 
 // fakeEntry runs the entry with both daemons replaced by recorders.
@@ -156,9 +172,9 @@ func TestRPCv2ConfigPath(t *testing.T) {
 		args []string
 		env  map[string]string
 	}{
-		{name: "flag", args: []string{enableFlag, configPathFlag, path}},
-		{name: "env", args: []string{enableFlag}, env: map[string]string{ConfigPathEnv: path}},
-		{name: "mode from env", env: map[string]string{EnableRPCv2Env: trueValue, ConfigPathEnv: path}},
+		{name: "flag", args: []string{rocksdbFlag, configPathFlag, path}},
+		{name: "env", args: []string{rocksdbFlag}, env: map[string]string{ConfigPathEnv: path}},
+		{name: "mode from env", env: map[string]string{StorageEngineEnv: EngineRocksDB, ConfigPathEnv: path}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := &fakeEntry{}
@@ -173,7 +189,7 @@ func TestRPCv2ConfigPath(t *testing.T) {
 
 func TestRPCv2RequiresConfigFile(t *testing.T) {
 	f := &fakeEntry{}
-	require.Equal(t, 1, f.run([]string{enableFlag}, nil))
+	require.Equal(t, 1, f.run([]string{rocksdbFlag}, nil))
 	assert.Equal(t, 0, f.v2calls)
 	assert.Contains(t, f.stderr.String(), configPathFlag)
 	assert.Contains(t, f.stderr.String(), ConfigPathEnv)
@@ -189,7 +205,7 @@ func TestRPCv2IgnoresRPCv1EnvVars(t *testing.T) {
 	}
 
 	f := &fakeEntry{}
-	require.Equal(t, 0, f.run([]string{enableFlag}, env), f.stderr.String())
+	require.Equal(t, 0, f.run([]string{rocksdbFlag}, env), f.stderr.String())
 	assert.Equal(t, path, f.v2path, "the old config path env var must not win in rpcv2 mode")
 }
 
@@ -203,7 +219,7 @@ func TestRPCv1RefusesRPCv2Config(t *testing.T) {
 
 			out := f.stderr.String()
 			assert.Contains(t, out, "rpcv2 config")
-			assert.Contains(t, out, enableFlag)
+			assert.Contains(t, out, rocksdbFlag)
 			assert.Contains(t, out, "["+table+"]")
 			assert.Contains(t, out, path)
 		})
@@ -265,7 +281,7 @@ func TestOnlyTheSelectedModeFlagsExist(t *testing.T) {
 
 	t.Run("rpcv1 flag in rpcv2 mode", func(t *testing.T) {
 		f := &fakeEntry{}
-		require.Equal(t, 1, f.run([]string{enableFlag, "--stellar-core-url=http://x"}, nil))
+		require.Equal(t, 1, f.run([]string{rocksdbFlag, "--stellar-core-url=http://x"}, nil))
 		assert.Contains(t, f.stderr.String(), "unknown flag: --stellar-core-url")
 		assert.Equal(t, 0, f.v2calls)
 	})
@@ -277,7 +293,7 @@ func TestHelpShowsOneMode(t *testing.T) {
 		require.Equal(t, 0, f.run([]string{"--help"}, nil), f.stderr.String())
 		help := f.stdout.String()
 		assert.Contains(t, help, "--stellar-core-url")
-		assert.Contains(t, help, enableFlag)
+		assert.Contains(t, help, engineFlag)
 		assert.Contains(t, help, genConfigFileUse)
 		assert.NotContains(t, help, "--storage.default_data_dir")
 		assert.NotContains(t, help, "--print-runtime-config")
@@ -286,12 +302,12 @@ func TestHelpShowsOneMode(t *testing.T) {
 
 	t.Run("rpcv2", func(t *testing.T) {
 		f := &fakeEntry{}
-		require.Equal(t, 0, f.run([]string{enableFlag, "--help"}, nil), f.stderr.String())
+		require.Equal(t, 0, f.run([]string{rocksdbFlag, "--help"}, nil), f.stderr.String())
 		help := f.stdout.String()
 		assert.Contains(t, help, "--storage.default_data_dir")
 		assert.Contains(t, help, "--print-runtime-config")
 		assert.Contains(t, help, configPathFlag)
-		assert.Contains(t, help, enableFlag)
+		assert.Contains(t, help, engineFlag)
 		assert.Contains(t, help, genConfigFileUse)
 		assert.Contains(t, help, "bench")
 		assert.NotContains(t, help, "--stellar-core-url")
@@ -303,12 +319,12 @@ func TestVersionNamesTheMode(t *testing.T) {
 	f := &fakeEntry{}
 	require.Equal(t, 0, f.run([]string{versionUse}, nil), f.stderr.String())
 	assert.Contains(t, f.stdout.String(), "mode: rpcv1")
-	assert.Contains(t, f.stdout.String(), enableFlag)
+	assert.Contains(t, f.stdout.String(), rocksdbFlag)
 
 	f = &fakeEntry{}
-	require.Equal(t, 0, f.run([]string{enableFlag, versionUse}, nil), f.stderr.String())
+	require.Equal(t, 0, f.run([]string{rocksdbFlag, versionUse}, nil), f.stderr.String())
 	assert.Contains(t, f.stdout.String(), "mode: rpcv2")
-	assert.Contains(t, f.stdout.String(), "--enable-rpcv2=false")
+	assert.Contains(t, f.stdout.String(), sqliteFlag)
 }
 
 func TestDisableRPCv2(t *testing.T) {
@@ -316,14 +332,14 @@ func TestDisableRPCv2(t *testing.T) {
 
 	t.Run("refuses rpcv2", func(t *testing.T) {
 		f := &fakeEntry{disableRPCv2: true}
-		require.Equal(t, 1, f.run([]string{enableFlag, configPathFlag, path}, nil))
+		require.Equal(t, 1, f.run([]string{rocksdbFlag, configPathFlag, path}, nil))
 		assert.Contains(t, f.stderr.String(), "rpcv2 is not available in this build")
 		assert.Equal(t, 0, f.v2calls)
 	})
 
 	t.Run("runs rpcv1", func(t *testing.T) {
 		f := &fakeEntry{disableRPCv2: true}
-		require.Equal(t, 0, f.run([]string{"--enable-rpcv2=false"}, nil), f.stderr.String())
+		require.Equal(t, 0, f.run([]string{sqliteFlag}, nil), f.stderr.String())
 		assert.NotNil(t, f.v1cfg)
 	})
 
@@ -331,7 +347,7 @@ func TestDisableRPCv2(t *testing.T) {
 		for _, args := range [][]string{{"--help"}, {versionUse}} {
 			f := &fakeEntry{disableRPCv2: true}
 			require.Equal(t, 0, f.run(args, nil), f.stderr.String())
-			assert.NotContains(t, f.stdout.String(), enableFlag, args)
+			assert.NotContains(t, f.stdout.String(), "--"+StorageEngineFlag, args)
 		}
 	})
 
@@ -339,7 +355,7 @@ func TestDisableRPCv2(t *testing.T) {
 		f := &fakeEntry{disableRPCv2: true}
 		require.Equal(t, 1, f.run([]string{configPathFlag, path}, nil))
 		assert.Contains(t, f.stderr.String(), "rpcv2 config")
-		assert.NotContains(t, f.stderr.String(), enableFlag)
+		assert.NotContains(t, f.stderr.String(), engineFlag)
 	})
 }
 
@@ -353,7 +369,7 @@ func TestGenConfigFilePrintsTheModeDefaults(t *testing.T) {
 
 	t.Run("rpcv2", func(t *testing.T) {
 		f := &fakeEntry{}
-		require.Equal(t, 0, f.run([]string{enableFlag, genConfigFileUse}, nil), f.stderr.String())
+		require.Equal(t, 0, f.run([]string{rocksdbFlag, genConfigFileUse}, nil), f.stderr.String())
 		cfg, err := v2config.ParseConfig(f.stdout.Bytes())
 		require.NoError(t, err)
 		// The TOML round trip turns a nil map or slice into an empty one.

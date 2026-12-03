@@ -2,7 +2,7 @@
 
 `bench` measures the ingestion and the read handlers of the rpcv2 daemon. It
 is a subcommand of the `stellar-rpc` binary in rpcv2 mode only. Select the mode
-with `--enable-rpcv2` or `STELLAR_RPC_ENABLE_RPCV2=true`. Release builds cannot
+with `--storage-engine=rocksdb` or `STELLAR_RPC_STORAGE_ENGINE=rocksdb`. Release builds cannot
 run rpcv2, so build with `RPCV2=true`.
 
 | Command | Does |
@@ -13,9 +13,9 @@ run rpcv2, so build with `RPCV2=true`.
 
 ```
 make build-stellar-rpc RPCV2=true
-./stellar-rpc --enable-rpcv2 bench ingest cold --pack-dir PACKS \
+./stellar-rpc --storage-engine=rocksdb bench ingest cold --pack-dir PACKS \
     --start-chunk 6000 --num-chunks 2 --cold-out-dir /data/cold --out out/ingest
-./stellar-rpc --enable-rpcv2 bench query --data-dir /data/cold \
+./stellar-rpc --storage-engine=rocksdb bench query --data-dir /data/cold \
     --types ledgers,txhash --target-rps 10,100 --out out/query
 ```
 

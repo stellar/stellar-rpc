@@ -2,7 +2,6 @@ package cli
 
 import (
 	"fmt"
-	"strconv"
 	"strings"
 )
 
@@ -27,19 +26,37 @@ func (m Mode) String() string {
 	}
 }
 
+// engine is the --storage-engine value that selects m.
+func (m Mode) engine() string {
+	if m == ModeRPCv2 {
+		return EngineRocksDB
+	}
+	return EngineSQLite
+}
+
 // howToSwitch tells an operator how to select the other mode.
 func (m Mode) howToSwitch() string {
 	if m == ModeRPCv2 {
-		return "pass --" + EnableRPCv2Flag + "=false to run rpcv1"
+		return "pass --" + StorageEngineFlag + "=" + EngineSQLite + " to run rpcv1"
 	}
-	return "pass --" + EnableRPCv2Flag + " to run rpcv2"
+	return "pass --" + StorageEngineFlag + "=" + EngineRocksDB + " to run rpcv2"
 }
 
 const (
-	// EnableRPCv2Flag selects rpcv2. It is a flag and an environment variable,
-	// never a TOML key, because the mode decides which parser reads the file.
-	EnableRPCv2Flag = "enable-rpcv2"
-	EnableRPCv2Env  = "STELLAR_RPC_ENABLE_RPCV2"
+	// StorageEngineFlag selects the daemon: sqlite runs rpcv1, rocksdb runs
+	// rpcv2. It is a flag and an environment variable, never a TOML key,
+	// because the mode decides which parser reads the file.
+	StorageEngineFlag = "storage-engine"
+	StorageEngineEnv  = "STELLAR_RPC_STORAGE_ENGINE"
+	EngineSQLite      = "sqlite"
+	EngineRocksDB     = "rocksdb"
+
+	// removedEnableFlag and removedEnableEnv selected rpcv2 before
+	// --storage-engine. They now fail with the replacement instead of being
+	// ignored: an ignored STELLAR_RPC_ENABLE_RPCV2=true would start rpcv1
+	// against an rpcv2 config.
+	removedEnableFlag = "enable-rpcv2"
+	removedEnableEnv  = "STELLAR_RPC_ENABLE_RPCV2"
 
 	// ConfigPathFlag names the config file in both modes.
 	ConfigPathFlag = "config-path"
@@ -53,38 +70,55 @@ const (
 // any command is built. A flag wins over the environment variable, and the
 // last flag wins. Arguments after "--" are not flags.
 func SelectMode(args []string, lookupEnv func(string) (string, bool)) (Mode, error) {
-	mode := ModeRPCv1
-	if value, ok := lookupEnv(EnableRPCv2Env); ok && value != "" {
-		enabled, err := strconv.ParseBool(value)
-		if err != nil {
-			return 0, fmt.Errorf("%s=%q: want true or false", EnableRPCv2Env, value)
-		}
-		mode = modeFor(enabled)
+	if value, ok := lookupEnv(removedEnableEnv); ok && value != "" {
+		return 0, fmt.Errorf("%s was removed: set %s=%s for rpcv2 (or %s for rpcv1)",
+			removedEnableEnv, StorageEngineEnv, EngineRocksDB, EngineSQLite)
 	}
+	mode := ModeRPCv1
+	if value, ok := lookupEnv(StorageEngineEnv); ok && value != "" {
+		m, err := modeFor(value)
+		if err != nil {
+			return 0, fmt.Errorf("%s=%q: %w", StorageEngineEnv, value, err)
+		}
+		mode = m
+	}
+	needValue := false // the previous argument was a bare --storage-engine
 	for _, arg := range args {
-		if arg == "--" {
+		if !needValue && arg == "--" {
 			break
 		}
-		if arg == "--"+EnableRPCv2Flag {
-			mode = ModeRPCv2
-			continue
+		if !needValue && (arg == "--"+removedEnableFlag || strings.HasPrefix(arg, "--"+removedEnableFlag+"=")) {
+			return 0, fmt.Errorf("--%s was removed: pass --%s=%s for rpcv2 (or %s for rpcv1)",
+				removedEnableFlag, StorageEngineFlag, EngineRocksDB, EngineSQLite)
 		}
-		value, ok := strings.CutPrefix(arg, "--"+EnableRPCv2Flag+"=")
-		if !ok {
-			continue
+		value := arg
+		if !needValue {
+			var ok bool
+			if value, ok = strings.CutPrefix(arg, "--"+StorageEngineFlag+"="); !ok {
+				needValue = arg == "--"+StorageEngineFlag
+				continue
+			}
 		}
-		enabled, err := strconv.ParseBool(value)
+		needValue = false
+		m, err := modeFor(value)
 		if err != nil {
-			return 0, fmt.Errorf("--%s=%q: want true or false", EnableRPCv2Flag, value)
+			return 0, fmt.Errorf("--%s=%q: %w", StorageEngineFlag, value, err)
 		}
-		mode = modeFor(enabled)
+		mode = m
+	}
+	if needValue {
+		return 0, fmt.Errorf("--%s needs a value: %s or %s", StorageEngineFlag, EngineSQLite, EngineRocksDB)
 	}
 	return mode, nil
 }
 
-func modeFor(rpcv2 bool) Mode {
-	if rpcv2 {
-		return ModeRPCv2
+func modeFor(engine string) (Mode, error) {
+	switch engine {
+	case EngineSQLite:
+		return ModeRPCv1, nil
+	case EngineRocksDB:
+		return ModeRPCv2, nil
+	default:
+		return 0, fmt.Errorf("want %s or %s", EngineSQLite, EngineRocksDB)
 	}
-	return ModeRPCv1
 }

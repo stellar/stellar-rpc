@@ -75,7 +75,7 @@ STRIP_BITCODE = $(LLVM_OBJCOPY) --remove-section=.llvmbc --remove-section=.llvmc
 STELLAR_RPC_BINARY := stellar-rpc
 
 # build-stellar-rpc builds every release binary, and rpcv2 is not released yet,
-# so its binary refuses --enable-rpcv2 unless built with RPCV2=true.
+# so its binary refuses --storage-engine=rocksdb unless built with RPCV2=true.
 RPCV2 ?= false
 
 # The static zstd and RocksDB archives, in the same prefixes CI installs via
@@ -154,7 +154,7 @@ build-native-libs: $(ZSTD_HOME)/lib/libzstd.a $(ROCKSDB_HOME)/lib/librocksdb.a
 build-stellar-rpc: build-libs build-native-libs
 	go build -ldflags="${GOLDFLAGS} -X 'main.rpcv2=${RPCV2}'" -o ${STELLAR_RPC_BINARY} -trimpath -v ./cmd/stellar-rpc
 	./scripts/check-link.sh ${STELLAR_RPC_BINARY}
-	[ "${RPCV2}" = true ] || ./${STELLAR_RPC_BINARY} --enable-rpcv2 version 2>&1 | grep -q 'not available in this build'
+	[ "${RPCV2}" = true ] || ./${STELLAR_RPC_BINARY} --storage-engine=rocksdb version 2>&1 | grep -q 'not available in this build'
 
 # Override for feature branches, e.g. `make go-check-branch BASE=origin/feature/full-history`.
 BASE ?= origin/main

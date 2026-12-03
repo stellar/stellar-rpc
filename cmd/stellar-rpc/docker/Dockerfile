@@ -27,7 +27,7 @@ ARG GO_VERSION
 RUN test -n "$GO_VERSION" || (echo "GO_VERSION build arg is required" && exit 1)
 ARG RUST_TOOLCHAIN_VERSION=stable
 ARG REPOSITORY_VERSION
-# false builds a binary that refuses --enable-rpcv2, the same as every release.
+# false builds a binary that refuses --storage-engine=rocksdb, the same as every release.
 # The package builder never sets it; only an explicit rpcv2 image build does.
 ARG RPCV2=false
 
