@@ -3,9 +3,11 @@ package config
 import (
 	"bytes"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"time"
 
 	"github.com/pelletier/go-toml"
@@ -14,6 +16,7 @@ import (
 	"github.com/stellar/go-stellar-sdk/support/datastore"
 
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/backfill"
+	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/chunk"
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/geometry"
 )
 
@@ -75,16 +78,16 @@ type ServiceConfig struct {
 	MaxRequestBatchSize *uint `toml:"max_request_batch_size"`
 	// MaxJSONConversionBytes is the most JSON one XDR value may convert to in
 	// an xdrFormat "json" response. A larger value fails the request.
-	MaxJSONConversionBytes *uint `toml:"max_json_conversion_bytes"`
+	MaxJSONConversionBytes *ByteSize `toml:"max_json_conversion_bytes"`
 	// MaxResponseBytes is the most XDR or JSON one response may carry.
 	// getLedgerEntries fails a larger response; getLedgers, getTransactions,
 	// getEvents and queryEvents end the page early. Zero, the default, means
 	// no limit.
-	MaxResponseBytes *uint `toml:"max_response_bytes"`
+	MaxResponseBytes *ByteSize `toml:"max_response_bytes"`
 	// MaxTotalResponseBytes is the most bytes all responses may hold together
 	// before they are written. While they do, a larger response fails. Zero
 	// means no limit.
-	MaxTotalResponseBytes *uint `toml:"max_total_response_bytes"`
+	MaxTotalResponseBytes *ByteSize `toml:"max_total_response_bytes"`
 
 	Methods MethodsConfig `toml:"methods"`
 }
@@ -113,7 +116,7 @@ type SimulateTransactionMethodConfig struct {
 	// library may hold in a worker process. 0 (the default) means 8 times the
 	// network's per-transaction memory limit, and any other value must be at
 	// least 16000000. Plan for about this limit + 128 MiB per worker.
-	MemoryLimit *uint `toml:"memory_limit"`
+	MemoryLimit *ByteSize `toml:"memory_limit"`
 }
 
 // FeeStatsMethodConfig extends MethodConfig for getFeeStats with the sizes, in
@@ -231,18 +234,56 @@ type HealthMethodConfig struct {
 	MaxHealthyLedgerLatency *time.Duration `toml:"max_healthy_ledger_latency"`
 }
 
-// HistoryConfig is [history]: how much ledger history this daemon keeps. Its
-// two keys are the inputs to the retention floor:
-// floor = max(sliding(retention_chunks), earliest_ledger).
+// HistoryConfig is [history] — the two inputs to the retention floor:
+// floor = max(sliding(retention_window), earliest_ledger).
+//
+// Storage works in 10,000-ledger chunks, so both values are rounded to chunk
+// boundaries, in the direction that never keeps less than asked: the window
+// up, the earliest ledger down.
 type HistoryConfig struct {
 	// Earliest ledger this daemon will ever have data for: "genesis", "now", or a
-	// chunk-aligned decimal ledger. PINNED — written on first start
-	// (PinEarliestLedger) and validated-or-abort on every restart, so it can never
-	// change once data exists. Default "genesis".
-	EarliestLedger string `toml:"earliest_ledger"`
+	// ledger number, quoted or not. A number is rounded down to the first ledger
+	// of its chunk. PINNED — written on first start (PinEarliestLedger) and
+	// validated-or-abort on every restart, so it can never change once data
+	// exists. Default "genesis".
+	EarliestLedger EarliestLedger `toml:"earliest_ledger"`
 
-	// Retention window in chunks; 0 = full history. Default 0.
-	RetentionChunks *uint32 `toml:"retention_chunks"`
+	// RetentionWindow is how many recent ledgers to keep (v1's
+	// history-retention-window); 0 = full history. Default 0. It is rounded up
+	// to whole chunks, and the node also keeps the chunk in progress.
+	RetentionWindow *uint32 `toml:"retention_window"`
+}
+
+// MaxRetentionWindow is the largest retention_window whose rounded-up ledger
+// count still fits a uint32, the unit getHealth and getVersionInfo report in.
+const MaxRetentionWindow = math.MaxUint32 / chunk.LedgersPerChunk * chunk.LedgersPerChunk
+
+// RetentionChunks is RetentionWindow rounded up to whole chunks: the number of
+// complete chunks the node keeps. 0 means full history.
+func (r HistoryConfig) RetentionChunks() uint32 {
+	if r.RetentionWindow == nil {
+		return 0
+	}
+	n := (uint64(*r.RetentionWindow) + uint64(chunk.LedgersPerChunk) - 1) / uint64(chunk.LedgersPerChunk)
+	return uint32(n) //nolint:gosec // at most MaxUint32/LedgersPerChunk + 1
+}
+
+// EarliestLedger is [history].earliest_ledger: "genesis", "now", or a ledger
+// number. The file may write the number as a TOML integer (10002) or a string
+// ("10002"); both decode to the decimal string.
+type EarliestLedger string
+
+// UnmarshalTOML accepts a TOML string or integer.
+func (e *EarliestLedger) UnmarshalTOML(v any) error {
+	switch x := v.(type) {
+	case string:
+		*e = EarliestLedger(x)
+	case int64:
+		*e = EarliestLedger(strconv.FormatInt(x, 10))
+	default:
+		return fmt.Errorf("earliest_ledger must be \"genesis\", \"now\" or a ledger number; got %v", v)
+	}
+	return nil
 }
 
 // StorageConfig is [storage]: the data root plus one optional path per on-disk
@@ -411,12 +452,12 @@ const (
 	DefaultMaxRequestBatchSize              uint          = 10
 	// DefaultMaxJSONConversionBytes is twice v1's 128 MiB, as the archive
 	// node's minimum RAM is twice v1's.
-	DefaultMaxJSONConversionBytes uint = 256 * 1024 * 1024
+	DefaultMaxJSONConversionBytes ByteSize = 256 * 1024 * 1024
 	// DefaultMaxResponseBytes is no limit, as on v1.
-	DefaultMaxResponseBytes uint = 0
+	DefaultMaxResponseBytes ByteSize = 0
 	// DefaultMaxTotalResponseBytes is two DefaultMaxJSONConversionBytes per CPU
 	// slot on the node's minimum hardware: 8 vCPUs and 32 GiB, 8 GiB of it core's.
-	DefaultMaxTotalResponseBytes uint = 4 * 1024 * 1024 * 1024
+	DefaultMaxTotalResponseBytes ByteSize = 4 * 1024 * 1024 * 1024
 
 	// DefaultMethodQueueLimit and the three below it are the compiled
 	// per-method defaults — the last tier of the methods cascade.
@@ -534,11 +575,31 @@ func ParseConfig(data []byte) (Config, error) {
 // value on first start; and the removed chunks_per_txhash_index key (and its
 // whole [layout] section) is rejected, not silently ignored.
 func DecodeConfig(data []byte) (Config, error) {
+	// Invalid TOML skips this check: the decoder below reports it.
+	if tree, err := toml.LoadBytes(data); err == nil {
+		if err := rejectRetentionChunks(tree); err != nil {
+			return Config{}, fmt.Errorf("parse config: %w", err)
+		}
+	}
 	var cfg Config
 	if err := toml.NewDecoder(bytes.NewReader(data)).Strict(true).Decode(&cfg); err != nil {
 		return Config{}, fmt.Errorf("parse config: %w", err)
 	}
 	return cfg, nil
+}
+
+// rejectRetentionChunks explains the one removed key whose replacement takes a
+// different unit: copying retention_chunks = 13 to retention_window = 13 would
+// silently keep 13 ledgers instead of 130,000.
+func rejectRetentionChunks(tree *toml.Tree) error {
+	// Older configs have the key under [history] or, before that, [retention].
+	for _, table := range []string{"history", "retention"} {
+		if v := tree.GetPath([]string{table, "retention_chunks"}); v != nil {
+			return fmt.Errorf("[%s].retention_chunks is now [history].retention_window, counted in ledgers: "+
+				"retention_chunks = %v is retention_window = %v0000", table, v, v)
+		}
+	}
+	return nil
 }
 
 // WithDefaults returns a copy of cfg with every documented default filled for
@@ -559,9 +620,9 @@ func (cfg Config) WithDefaults() Config {
 		v := DefaultRetryLimit
 		cfg.Backfill.RetryLimit = &v
 	}
-	if cfg.History.RetentionChunks == nil {
+	if cfg.History.RetentionWindow == nil {
 		v := uint32(0)
-		cfg.History.RetentionChunks = &v
+		cfg.History.RetentionWindow = &v
 	}
 	if cfg.History.EarliestLedger == "" {
 		cfg.History.EarliestLedger = DefaultEarliestLedger
@@ -581,16 +642,16 @@ func (cfg Config) WithDefaults() Config {
 	fillDuration(&svc.MaxRequestExecutionDuration, DefaultMaxRequestExecutionDuration)
 	fillDuration(&svc.RequestExecutionWarningThreshold, DefaultRequestExecutionWarningThreshold)
 	fillUint(&svc.MaxRequestBatchSize, DefaultMaxRequestBatchSize)
-	fillUint(&svc.MaxJSONConversionBytes, DefaultMaxJSONConversionBytes)
-	fillUint(&svc.MaxResponseBytes, DefaultMaxResponseBytes)
-	fillUint(&svc.MaxTotalResponseBytes, DefaultMaxTotalResponseBytes)
+	fillByteSize(&svc.MaxJSONConversionBytes, DefaultMaxJSONConversionBytes)
+	fillByteSize(&svc.MaxResponseBytes, DefaultMaxResponseBytes)
+	fillByteSize(&svc.MaxTotalResponseBytes, DefaultMaxTotalResponseBytes)
 	fillUint32(&svc.Methods.GetFeeStats.ClassicRetentionWindow, DefaultClassicRetentionWindow)
 	fillUint32(&svc.Methods.GetFeeStats.SorobanRetentionWindow, DefaultSorobanRetentionWindow)
 	sim := &svc.Methods.SimulateTransaction
 	fillUint(&sim.WorkerCount, UsableCPUs())
 	fillUint(&sim.WorkerQueueSize, max(UsableCPUs(), *svc.MaxRequestBatchSize))
 	fillBool(&sim.EnableDebug, DefaultSimulationEnableDebug)
-	fillUint(&sim.MemoryLimit, 0)
+	fillByteSize(&sim.MemoryLimit, 0)
 
 	// The port fills FIRST, so setting only http_port moves url with it.
 	ing := &cfg.CaptiveCore
@@ -688,6 +749,12 @@ func fillUint(p **uint, v uint) {
 }
 
 func fillBool(p **bool, v bool) {
+	if *p == nil {
+		*p = &v
+	}
+}
+
+func fillByteSize(p **ByteSize, v ByteSize) {
 	if *p == nil {
 		*p = &v
 	}

@@ -847,3 +847,18 @@ func TestNewLogger(t *testing.T) {
 	_, err = newLogger(config.LogConfig{Level: "bogus", Format: "text"})
 	require.Error(t, err)
 }
+
+func TestRetentionRounding(t *testing.T) {
+	window := func(w uint32) *uint32 { return &w }
+
+	notes := retentionRounding(config.HistoryConfig{RetentionWindow: window(120960), EarliestLedger: "15000"},
+		10002, 130000)
+	require.Len(t, notes, 2)
+	assert.Contains(t, notes[0], "retention_window = 120960 was rounded up to 130000")
+	assert.Contains(t, notes[1], "earliest_ledger = 15000 was rounded down to 10002")
+
+	assert.Empty(t, retentionRounding(config.HistoryConfig{RetentionWindow: window(130000), EarliestLedger: "10002"},
+		10002, 130000), "aligned values are not rounded")
+	assert.Empty(t, retentionRounding(config.HistoryConfig{RetentionWindow: window(0), EarliestLedger: "genesis"},
+		2, 0), "full history and genesis are not rounded")
+}

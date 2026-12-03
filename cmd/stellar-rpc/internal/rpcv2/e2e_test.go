@@ -191,7 +191,7 @@ data_path = %q
 
 [history]
 earliest_ledger = "genesis"
-retention_chunks = %d
+retention_window = %d
 
 [captive_core]
 config_path = "/dev/null"
@@ -199,7 +199,7 @@ config_path = "/dev/null"
 [log]
 level = "error"
 format = "text"
-`, dataDir, retentionChunks)
+`, dataDir, retentionChunks*chunk.LedgersPerChunk)
 	require.NoError(t, os.WriteFile(cfgPath, []byte(body), 0o644))
 	return cfgPath
 }
@@ -289,7 +289,7 @@ func TestE2E_DaemonLifecycle_FirstStartIngestFreezeLookupRestartPrune(t *testing
 	const c2 = chunk.ID(2)
 
 	// Cross TWO chunk boundaries so chunks 0 AND 1 both freeze, leaving chunk 2 as
-	// the live (un-frozen) chunk. That layout lets a later retention_chunks=1 run
+	// the live (un-frozen) chunk. That layout lets a later one-chunk retention_window run
 	// prune chunk 0 (wholly below the floor) while chunk 1 survives.
 	c0First := c0.FirstLedger()
 	c1First := c1.FirstLedger()
@@ -470,7 +470,7 @@ func TestE2E_DaemonLifecycle_FirstStartIngestFreezeLookupRestartPrune(t *testing
 	waitClean(t, cancel2, done2)
 
 	// =====================================================================
-	// STEP 6 — retention prune. Re-run with retention_chunks = 1: the floor anchors
+	// STEP 6 — retention prune. Re-run with a one-chunk retention_window: the floor anchors
 	// at chunk 1, so chunk 0 (frozen + folded) falls WHOLLY below it and the prune
 	// scan sweeps its files + keys, while chunk 1 (the floor chunk) survives. A read
 	// of a pruned chunk-0 hash is then not-found (no coverage to resolve it).

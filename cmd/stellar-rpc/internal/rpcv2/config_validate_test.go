@@ -27,7 +27,7 @@ const wantNanosecondHint = "nanoseconds"
 func validCfg(workers, maxRetries int, earliest string) config.Config {
 	return config.Config{
 		Storage:     config.StorageConfig{DataPath: "/data"},
-		History:     config.HistoryConfig{EarliestLedger: earliest},
+		History:     config.HistoryConfig{EarliestLedger: config.EarliestLedger(earliest)},
 		Backfill:    config.BackfillConfig{WorkerCount: &workers, RetryLimit: &maxRetries},
 		CaptiveCore: config.CaptiveCoreConfig{ConfigPath: "/cc"},
 	}.WithDefaults()
@@ -109,7 +109,7 @@ func TestValidateConfig_AcceptsMinWorkersAndZeroRetries(t *testing.T) {
 func TestValidateConfig_AcceptsTheMinimumSimulationMemoryLimit(t *testing.T) {
 	cat, _ := testCatalog(t)
 	cfg := validCfg(4, 3, "genesis")
-	minimum := uint(limits.MinSimulationMemoryLimit)
+	minimum := config.ByteSize(limits.MinSimulationMemoryLimit)
 	cfg.Service.Methods.SimulateTransaction.MemoryLimit = &minimum
 	_, err := callValidate(t, cfg, cat, downTip())
 	require.NoError(t, err)
@@ -130,7 +130,6 @@ func TestValidateConfig_RejectsMalformed(t *testing.T) {
 		{"negative retry_limit", validCfg(4, -1, "genesis"), "retry_limit"},
 		{"bogus earliest string", validCfg(4, 3, "yesterday"), "earliest_ledger"},
 		{"sub-genesis numeric floor", validCfg(4, 3, "1"), "earliest_ledger"},
-		{"misaligned numeric floor", validCfg(4, 3, "12345"), "earliest_ledger"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -169,13 +168,13 @@ func TestValidateConfig_RejectsMalformedService(t *testing.T) {
 		},
 		{
 			"zero max_json_conversion_bytes",
-			func(c *config.Config) { c.Service.MaxJSONConversionBytes = uintPtr(0) },
+			func(c *config.Config) { c.Service.MaxJSONConversionBytes = new(config.ByteSize(0)) },
 			"max_json_conversion_bytes",
 		},
 		{
 			"max_total_response_bytes under max_json_conversion_bytes",
 			func(c *config.Config) {
-				c.Service.MaxTotalResponseBytes = uintPtr(*c.Service.MaxJSONConversionBytes - 1)
+				c.Service.MaxTotalResponseBytes = new(*c.Service.MaxJSONConversionBytes - 1)
 			},
 			"max_total_response_bytes",
 		},
@@ -275,7 +274,7 @@ func TestValidateConfig_RejectsMalformedService(t *testing.T) {
 		{
 			"memory_limit below the minimum",
 			func(c *config.Config) {
-				c.Service.Methods.SimulateTransaction.MemoryLimit = uintPtr(limits.MinSimulationMemoryLimit - 1)
+				c.Service.Methods.SimulateTransaction.MemoryLimit = new(config.ByteSize(limits.MinSimulationMemoryLimit - 1))
 			},
 			"[service.methods.simulateTransaction].memory_limit must be 0 or at least 16000000 bytes",
 		},
@@ -587,4 +586,38 @@ func TestValidateConfig_AllowsGetEventsV1CapAboveTheV2Ceiling(t *testing.T) {
 
 	_, err := callValidate(t, cfg, cat, readyTip(chunk.ID(10).FirstLedger()))
 	require.NoError(t, err)
+}
+
+func TestValidateConfig_UnalignedEarliestRoundsDownAndSurvivesRestart(t *testing.T) {
+	cat, _ := testCatalog(t)
+	asked := chunk.ID(3).FirstLedger() + 4321 // inside chunk 3
+	tip := readyTip(chunk.ID(50).FirstLedger())
+
+	earliest, err := callValidate(t, validCfg(4, 3, itoa(asked)), cat, tip)
+	require.NoError(t, err)
+	assert.Equal(t, chunk.ID(3).FirstLedger(), earliest, "rounded down to its chunk start")
+	requireEarliestPin(t, cat, chunk.ID(3).FirstLedger())
+
+	// Restarting with the same unaligned number is not a change.
+	_, err = callValidate(t, validCfg(4, 3, itoa(asked)), cat, tip)
+	require.NoError(t, err)
+
+	// A number in another chunk is.
+	_, err = callValidate(t, validCfg(4, 3, itoa(chunk.ID(4).FirstLedger()+1)), cat, tip)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "earliest_ledger changed")
+}
+
+func TestValidateConfig_RejectsOversizedRetentionWindow(t *testing.T) {
+	cat, _ := testCatalog(t)
+	cfg := validCfg(4, 3, "genesis")
+	w := config.MaxRetentionWindow + 1
+	cfg.History.RetentionWindow = &w
+	_, err := callValidate(t, cfg, cat, downTip())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "retention_window")
+
+	w = config.MaxRetentionWindow
+	_, err = callValidate(t, cfg, cat, downTip())
+	require.NoError(t, err, "the maximum itself is fine")
 }

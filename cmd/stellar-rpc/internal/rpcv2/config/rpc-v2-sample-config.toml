@@ -19,6 +19,10 @@
 # --backfill.datastore.params=region=us-east-1 sets one entry, and a list flag
 # replaces the whole list.
 #
+# Byte sizes are a number of bytes or a string with a binary unit, such as
+# "256MiB" (B, KiB, MiB, GiB, TiB). "MB" and the other decimal units are
+# rejected as ambiguous.
+#
 # Durations are strings such as "10s" or "500ms". A bare integer is read as
 # nanoseconds, and durations under 1ms are rejected.
 #
@@ -52,17 +56,23 @@ data_path = "/var/stellar/rpc-v2"
 # [history]: how much ledger history this daemon keeps
 # -----------------------------------------------------------------------------
 [history]
+# Storage works in chunks of 10,000 ledgers, starting at ledger 2. Both keys
+# below are rounded to chunk boundaries, in the direction that never keeps
+# less than you asked for.
+#
 # The earliest ledger this daemon will store: "genesis", "now" (the start of
-# the chunk holding the network tip at first start), or the first ledger of a
-# chunk as a quoted number. Chunks are 10,000 ledgers starting at ledger 2, so
-# the numbers are "2", "10002", "20002" and so on. The value is fixed at first
-# start, and changing it later fails startup until the data directory is
-# wiped ("now" never fails a restart; it keeps the fixed value). Set it here
-# rather than with a flag, so every restart sees the same value.
+# the chunk holding the network tip at first start), or a ledger number such
+# as 50000000. A number is rounded down to the first ledger of its chunk. The
+# value is fixed at first start, and changing it later fails startup until the
+# data directory is wiped ("now" never fails a restart; it keeps the fixed
+# value). Set it here rather than with a flag, so every restart sees the same
+# value.
 earliest_ledger = "genesis"
-# Keep the most recent N complete chunks; 0 keeps everything. With both keys
-# set, the later of the two starting points wins.
-retention_chunks = 0
+# Keep at least the most recent N ledgers, like v1's history-retention-window;
+# 0 keeps everything. N is rounded up to whole chunks, and the chunk in
+# progress is kept too, so 120960 (about 7 days) keeps 130,000 to 139,999
+# ledgers. With both keys set, the later of the two starting points wins.
+retention_window = 0
 
 # -----------------------------------------------------------------------------
 # [service]: JSON-RPC serving
@@ -81,9 +91,9 @@ request_backlog_global_queue_limit = 5000   # in-flight requests, all methods
 max_request_execution_duration = "25s"      # longer requests fail with HTTP 504
 request_execution_warning_threshold = "5s"  # longer requests log a warning
 max_request_batch_size = 10                 # calls in one JSON-RPC batch
-max_json_conversion_bytes = 268435456       # JSON from one XDR value with xdrFormat "json"
+max_json_conversion_bytes = "256MiB"        # JSON from one XDR value with xdrFormat "json"
 max_response_bytes = 0                      # XDR or JSON in one response; pages end early; 0 means no limit
-max_total_response_bytes = 4294967296       # responses held before they are written, all methods together; 0 means no limit
+max_total_response_bytes = "4GiB"           # responses held before they are written, all methods together; 0 means no limit
 
 # Per-method limits. Every method's table has:
 #   queue_limit             Maximum outstanding requests for the method.

@@ -67,6 +67,8 @@ func BindFlags(fs *pflag.FlagSet) {
 			fs.Int64(path, 0, usage)
 		case kindDuration:
 			fs.Duration(path, 0, usage)
+		case kindByteSize:
+			fs.String(path, "", usage+` (bytes, or a size such as "256MiB")`)
 		case kindStringSlice:
 			fs.StringSlice(path, nil, usage)
 		case kindStringMap:
@@ -119,6 +121,11 @@ func setLeaf(f reflect.Value, path string, fs FlagOverrides) error {
 		v, err = fs.GetInt64(path)
 	case kindDuration:
 		v, err = fs.GetDuration(path)
+	case kindByteSize:
+		var s string
+		if s, err = fs.GetString(path); err == nil {
+			v, err = ParseByteSize(s)
+		}
 	case kindStringSlice:
 		v, err = fs.GetStringSlice(path)
 	case kindStringMap:
@@ -176,6 +183,7 @@ const (
 	kindInt
 	kindInt64
 	kindDuration
+	kindByteSize
 	kindStringSlice
 	kindStringMap
 )
@@ -192,6 +200,9 @@ func leafKind(t reflect.Type) kind {
 	}
 	if t == durationType() {
 		return kindDuration
+	}
+	if t == reflect.TypeFor[ByteSize]() {
+		return kindByteSize
 	}
 	switch t.Kind() {
 	case reflect.String:
