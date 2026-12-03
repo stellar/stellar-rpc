@@ -118,8 +118,9 @@ The buffered-storage stream that downloads ledger objects from the datastore is 
 
 | Key | Type | Default | Description |
 |---|---|---|---|
-| `config_path` | string | **required** | Path to the CaptiveStellarCore config file. Must define `NETWORK_PASSPHRASE`. |
-| `history_archive_urls` | []string | **required** | History-archive URLs for the SDK's archive client. Not derivable from the captive-core file, whose `[HISTORY.*]` entries are shell commands. |
+| `network` | string | unset | `"mainnet"` (or v1's `"pubnet"`), `"testnet"`, `"futurenet"` or `"standalone"`. Sets the network passphrase; for the first three, also the defaults for `config_path` (the SDK's built-in captive-core config) and `history_archive_urls`. As in v1, `history_archive_urls` that differ from the preset's, or a `config_path` file on another network, fail startup. |
+| `config_path` | string | **required** unless `network` is mainnet, testnet or futurenet | Path to the CaptiveStellarCore config file. Must define `NETWORK_PASSPHRASE` unless `network` is set. |
+| `history_archive_urls` | []string | **required** unless `network` is mainnet, testnet or futurenet | History-archive URLs for the SDK's archive client. Not derivable from the captive-core file, whose `[HISTORY.*]` entries are shell commands. |
 | `binary_path` | string | `stellar-core` on `PATH` | Path to the stellar-core binary. |
 | `storage_path` | string | `{data_path}/captive-core` | Captive core's working directory. |
 | `http_port` | uint | `11626` | Core's admin HTTP port, where sendTransaction submits. Base for `url`. |

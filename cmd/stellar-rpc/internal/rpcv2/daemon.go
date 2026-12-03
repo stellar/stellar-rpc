@@ -191,8 +191,12 @@ func runDaemonWith(ctx context.Context, configPath string, opts daemonOptions) e
 	// --- The history-archive pool: the no-lake backfill source's frontier. nil
 	// when a bulk lake is configured (unused there) or no URLs are set. ---
 	var pool rootHASGetter
-	if cfg.Backfill.DataStore.Type == "" && len(cfg.CaptiveCore.HistoryArchiveURLs) > 0 {
-		pool, err = newArchivePool(ctx, cfg.CaptiveCore.HistoryArchiveURLs, logger)
+	archiveURLs := core.archiveURLs
+	if len(archiveURLs) == 0 {
+		archiveURLs = cfg.CaptiveCore.HistoryArchiveURLs // an injected opener resolves none
+	}
+	if cfg.Backfill.DataStore.Type == "" && len(archiveURLs) > 0 {
+		pool, err = newArchivePool(ctx, archiveURLs, logger)
 		if err != nil {
 			return err
 		}
@@ -387,6 +391,10 @@ type resolvedCore struct {
 	// binaryPath is the resolved stellar-core binary. Empty for an injected
 	// opener, which makes corestate report no core version.
 	binaryPath string
+
+	// archiveURLs are the resolved history archives: [captive_core]'s, else the
+	// [captive_core].network preset's. Empty for an injected opener.
+	archiveURLs []string
 }
 
 // resolveCore returns the injected opener (tests use it for both roles) or the
@@ -555,11 +563,11 @@ type captiveCoreOpener struct {
 }
 
 // newCaptiveCoreOpeners resolves the captive-core config. The
-// [captive_core].config_path file is the source of truth for core-side settings:
-// NETWORK_PASSPHRASE is read back from it, and the binary defaults to the one on
-// PATH. Only the history-archive URLs come from [captive_core], since the file's
-// [HISTORY.*] entries are shell commands, not URLs. The toml params mirror the
-// v1 daemon (strict, unified events, soroban diagnostic/meta enforcement) so the
+// [captive_core].config_path file is the source of truth for core-side
+// settings: NETWORK_PASSPHRASE is read back from it, and the binary defaults
+// to the one on PATH. [captive_core].network may stand in for the file and
+// the archive URLs; see resolveCoreNetwork. The toml params mirror the v1
+// daemon (strict, unified events, soroban diagnostic/meta enforcement) so the
 // ingested meta suits the events + txhash stores. Core's four HTTP-server
 // settings are the exception: [captive_core] owns those, see applyHTTPServers.
 //
@@ -568,27 +576,21 @@ type captiveCoreOpener struct {
 func newCaptiveCoreOpeners(
 	ing config.CaptiveCoreConfig, dataDir string, logger *supportlog.Entry,
 ) (resolvedCore, error) {
-	if ing.ConfigPath == "" {
-		return resolvedCore{}, errors.New("[captive_core].config_path is required for live ingestion")
-	}
-	if len(ing.HistoryArchiveURLs) == 0 {
-		return resolvedCore{}, errors.New("[captive_core].history_archive_urls is required for live ingestion")
-	}
-
-	// Read the file ONCE: both openers are built from these bytes, so they cannot
-	// describe two different networks if the file changes underneath us.
-	data, err := os.ReadFile(ing.ConfigPath)
+	coreNet, err := resolveCoreNetwork(ing)
 	if err != nil {
-		return resolvedCore{}, fmt.Errorf("read [captive_core].config_path %q: %w", ing.ConfigPath, err)
+		return resolvedCore{}, err
 	}
-	var peek coreFilePeek
-	if perr := toml.Unmarshal(data, &peek); perr != nil {
-		return resolvedCore{}, fmt.Errorf("parse [captive_core].config_path %q: %w", ing.ConfigPath, perr)
+	data, src, passphrase, archiveURLs := coreNet.data, coreNet.src, coreNet.passphrase, coreNet.archiveURLs
+	if !coreNet.builtIn {
+		// The built-in configs are the SDK's, not the operator's, so there is
+		// no file to tell them to edit.
+		coreNet.peek.warnHTTPSettingsOverridden(ing, logger)
 	}
-	if peek.NetworkPassphrase == "" {
-		return resolvedCore{}, fmt.Errorf("[captive_core].config_path %q must define NETWORK_PASSPHRASE", ing.ConfigPath)
-	}
-	peek.warnHTTPSettingsOverridden(ing, logger)
+	logger.WithFields(supportlog.F{
+		"network":              ing.Network,
+		"captive_core_config":  src,
+		"history_archive_urls": archiveURLs,
+	}).Info("resolved the captive-core network")
 
 	// stellar-core binary: explicit path, else the one on PATH (RPC daemon default).
 	binaryPath := ing.BinaryPath
@@ -609,22 +611,22 @@ func newCaptiveCoreOpeners(
 	// One set of params for both openers; the HTTP settings are applied per toml
 	// below, not passed here.
 	params := ledgerbackend.CaptiveCoreTomlParams{
-		HistoryArchiveURLs: ing.HistoryArchiveURLs,
-		NetworkPassphrase:  peek.NetworkPassphrase,
+		HistoryArchiveURLs: archiveURLs,
+		NetworkPassphrase:  passphrase,
 		Strict:             true,
 		EmitVerboseMeta:    true, // matches the meta flags galexie writes the datalake with
 		CoreBinaryPath:     binaryPath,
 	}
 
 	backfillOpener, err := newCaptiveCoreOpener(
-		ing, data, params, binaryPath, storagePath, peek.NetworkPassphrase, logger)
+		src, data, params, binaryPath, storagePath, passphrase, logger)
 	if err != nil {
 		return resolvedCore{}, err
 	}
 	disableHTTPServers(backfillOpener.config.Toml)
 
 	liveOpener, err := newCaptiveCoreOpener(
-		ing, data, params, binaryPath, storagePath, peek.NetworkPassphrase, logger)
+		src, data, params, binaryPath, storagePath, passphrase, logger)
 	if err != nil {
 		return resolvedCore{}, err
 	}
@@ -633,9 +635,71 @@ func newCaptiveCoreOpeners(
 	return resolvedCore{
 		live:              liveOpener,
 		backfill:          backfillOpener,
-		networkPassphrase: peek.NetworkPassphrase,
+		networkPassphrase: passphrase,
 		binaryPath:        binaryPath,
+		archiveURLs:       archiveURLs,
 	}, nil
+}
+
+// coreNetwork is the captive-core config and network a daemon runs with, after
+// [captive_core].network's preset fills what the operator left unset.
+type coreNetwork struct {
+	data        []byte // the captive-core config, read once
+	src         string // where data came from, for error messages
+	builtIn     bool   // data is the SDK's built-in config for the network
+	peek        coreFilePeek
+	passphrase  string
+	archiveURLs []string
+}
+
+// resolveCoreNetwork applies [captive_core].network. For mainnet, testnet and
+// futurenet it supplies the SDK's built-in config when config_path is unset
+// and the archives when history_archive_urls is unset, and every preset pins
+// the passphrase: a file naming another network is an error. validateForm
+// already rejected unknown names and archive URLs that contradict the preset.
+func resolveCoreNetwork(ing config.CaptiveCoreConfig) (coreNetwork, error) {
+	preset, _ := config.LookupNetwork(ing.Network)
+	const presetNetworks = "mainnet, testnet or futurenet"
+	n := coreNetwork{archiveURLs: ing.HistoryArchiveURLs}
+	if len(n.archiveURLs) == 0 {
+		n.archiveURLs = preset.HistoryArchiveURLs
+	}
+	if len(n.archiveURLs) == 0 {
+		return coreNetwork{}, errors.New("[captive_core].history_archive_urls is required for live ingestion " +
+			"unless [captive_core].network is " + presetNetworks)
+	}
+
+	// Read the file ONCE: both openers are built from these bytes, so they
+	// cannot describe two different networks if the file changes underneath us.
+	n.src = fmt.Sprintf("[captive_core].config_path %q", ing.ConfigPath)
+	switch {
+	case ing.ConfigPath != "":
+		var err error
+		if n.data, err = os.ReadFile(ing.ConfigPath); err != nil {
+			return coreNetwork{}, fmt.Errorf("read %s: %w", n.src, err)
+		}
+	case preset.CoreConfig != nil:
+		n.data, n.builtIn = preset.CoreConfig, true
+		n.src = fmt.Sprintf("the built-in %s captive-core config", ing.Network)
+	default:
+		return coreNetwork{}, errors.New("[captive_core].config_path is required for live ingestion " +
+			"unless [captive_core].network is " + presetNetworks)
+	}
+	if err := toml.Unmarshal(n.data, &n.peek); err != nil {
+		return coreNetwork{}, fmt.Errorf("parse %s: %w", n.src, err)
+	}
+
+	n.passphrase = n.peek.NetworkPassphrase
+	switch {
+	case preset.Passphrase != "" && n.passphrase != "" && n.passphrase != preset.Passphrase:
+		return coreNetwork{}, fmt.Errorf("%s sets NETWORK_PASSPHRASE %q, but [captive_core].network = %q is %q",
+			n.src, n.passphrase, ing.Network, preset.Passphrase)
+	case preset.Passphrase != "":
+		n.passphrase = preset.Passphrase
+	case n.passphrase == "":
+		return coreNetwork{}, fmt.Errorf("%s must define NETWORK_PASSPHRASE, or set [captive_core].network", n.src)
+	}
+	return n, nil
 }
 
 // disableHTTPServers strips core's two HTTP servers from a toml, so a core run
@@ -723,19 +787,19 @@ func applyHTTPServers(coreToml *ledgerbackend.CaptiveCoreToml, ing config.Captiv
 // the file again and could see a different NETWORK_PASSPHRASE than the caller
 // peeked, surfacing as the SDK's confusing mismatch error.
 func newCaptiveCoreOpener(
-	ing config.CaptiveCoreConfig, data []byte, params ledgerbackend.CaptiveCoreTomlParams,
+	src string, data []byte, params ledgerbackend.CaptiveCoreTomlParams,
 	binaryPath, storagePath, networkPassphrase string, logger *supportlog.Entry,
 ) (*captiveCoreOpener, error) {
 	coreToml, err := ledgerbackend.NewCaptiveCoreTomlFromData(data, params)
 	if err != nil {
-		return nil, fmt.Errorf("invalid captive-core toml %q: %w", ing.ConfigPath, err)
+		return nil, fmt.Errorf("invalid captive-core toml in %s: %w", src, err)
 	}
 	return &captiveCoreOpener{
 		config: ledgerbackend.CaptiveCoreConfig{
 			BinaryPath:         binaryPath,
 			StoragePath:        storagePath,
 			NetworkPassphrase:  networkPassphrase,
-			HistoryArchiveURLs: ing.HistoryArchiveURLs,
+			HistoryArchiveURLs: params.HistoryArchiveURLs,
 			Log:                logger.WithField("subservice", "stellar-core"),
 			Toml:               coreToml,
 			UserAgent:          "stellar-rpc-fullhistory",

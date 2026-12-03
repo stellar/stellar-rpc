@@ -7,11 +7,15 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/pelletier/go-toml"
 
+	"github.com/stellar/go-stellar-sdk/ingest/ledgerbackend"
+	"github.com/stellar/go-stellar-sdk/network"
 	protocol "github.com/stellar/go-stellar-sdk/protocols/rpc"
 	"github.com/stellar/go-stellar-sdk/support/datastore"
 
@@ -367,13 +371,24 @@ func (d DataStoreConfig) SDKConfig(networkPassphrase string) datastore.DataStore
 // hold (notably NETWORK_PASSPHRASE, read back at startup); the keys here are
 // the things that don't live in that file.
 type CaptiveCoreConfig struct {
+	// Network is a shorthand for a well-known network: "mainnet" (or v1's
+	// "pubnet"), "testnet", "futurenet" or "standalone" (v1's network option). For the first three it
+	// supplies the network passphrase, a built-in captive-core config (the
+	// default for ConfigPath) and the history archives (the default for
+	// HistoryArchiveURLs). "standalone" supplies only the passphrase. As in
+	// v1, explicit HistoryArchiveURLs that differ from the preset's fail
+	// startup, and so does a ConfigPath file whose NETWORK_PASSPHRASE names
+	// another network. A ConfigPath file on the same network is fine: it is
+	// how an operator brings their own quorum set. Empty (the default) takes the network from the ConfigPath file.
+	Network string `toml:"network"`
 	// ConfigPath is the path to the CaptiveStellarCore (stellar-core) config
-	// file. Required for live ingestion. Must define NETWORK_PASSPHRASE.
+	// file. Required for live ingestion unless Network supplies a built-in
+	// config. Must define NETWORK_PASSPHRASE unless Network is set.
 	ConfigPath string `toml:"config_path"`
 	// HistoryArchiveURLs are the plain history-archive URLs the SDK reads
-	// checkpoints from. Required for live ingestion (not derivable from the
-	// captive-core file's [HISTORY.*] get-commands), and the backfill
-	// source when there is no lake.
+	// checkpoints from, and the backfill source when there is no lake.
+	// Required for live ingestion unless Network supplies them. They are not
+	// derivable from the captive-core file's [HISTORY.*] get-commands.
 	HistoryArchiveURLs []string `toml:"history_archive_urls"`
 	// BinaryPath is the path to the stellar-core binary. Optional —
 	// defaults to the "stellar-core" found on PATH.
@@ -522,6 +537,60 @@ const (
 	// daemon narrows the configured uint.
 	MaxPort uint = 65535
 )
+
+// The [captive_core].network values.
+const (
+	NetworkMainnet    = "mainnet"
+	NetworkPubnet     = "pubnet" // v1's name for mainnet, accepted as an alias
+	NetworkTestnet    = "testnet"
+	NetworkFuturenet  = "futurenet"
+	NetworkStandalone = "standalone"
+
+	// StandaloneNetworkPassphrase is the passphrase of a local standalone
+	// network, as quickstart and stellar-core's own tests use.
+	StandaloneNetworkPassphrase = "Standalone Network ; February 2017"
+)
+
+// NetworkPreset is what a [captive_core].network value supplies. CoreConfig
+// and HistoryArchiveURLs are empty for standalone, which has no public
+// archives or validators to build them from.
+type NetworkPreset struct {
+	Passphrase         string
+	CoreConfig         []byte
+	HistoryArchiveURLs []string
+}
+
+// LookupNetwork returns the preset for a [captive_core].network value, and
+// false for an unknown one. The mainnet, testnet and futurenet presets are the
+// SDK's, the same ones v1's network option uses.
+func LookupNetwork(name string) (NetworkPreset, bool) {
+	switch name {
+	case NetworkMainnet, NetworkPubnet:
+		return NetworkPreset{
+			network.PublicNetworkPassphrase, ledgerbackend.PubnetDefaultConfig, network.PublicNetworkhistoryArchiveURLs,
+		}, true
+	case NetworkTestnet:
+		return NetworkPreset{
+			network.TestNetworkPassphrase, ledgerbackend.TestnetDefaultConfig, network.TestNetworkhistoryArchiveURLs,
+		}, true
+	case NetworkFuturenet:
+		return NetworkPreset{
+			network.FutureNetworkPassphrase, ledgerbackend.FuturenetDefaultConfig, network.FutureNetworkhistoryArchiveURLs,
+		}, true
+	case NetworkStandalone:
+		return NetworkPreset{Passphrase: StandaloneNetworkPassphrase}, true
+	}
+	return NetworkPreset{}, false
+}
+
+// SameArchiveURLs reports whether a and b list the same history archives in
+// the same order, ignoring a trailing "/" on any URL. Most of the SDK's preset
+// URLs end in "/" and most hand-written configs leave it off.
+func SameArchiveURLs(a, b []string) bool {
+	return slices.EqualFunc(a, b, func(x, y string) bool {
+		return strings.TrimSuffix(x, "/") == strings.TrimSuffix(y, "/")
+	})
+}
 
 // UsableCPUs is the default for the three keys v1 sizes by CPU count: the
 // preflight worker count and queue size, and core's query-server thread pool.
