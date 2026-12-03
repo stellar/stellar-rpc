@@ -9,7 +9,7 @@ data_path = "/var/stellar/rpc-v2"
 
 [history]
 earliest_ledger = "genesis"
-retention_chunks = 0
+retention_window = 0
 
 [service]
 endpoint = "localhost:8000"

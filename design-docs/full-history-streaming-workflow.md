@@ -83,8 +83,8 @@ Every TOML leaf is also settable from the command line:
 
 | Key | Type | Default | Description |
 |---|---|---|---|
-| `retention_chunks` | uint32 | `0` | Retention window in chunks. `0` = full history. |
-| `earliest_ledger` | `"<number>"` \| `"genesis"` \| `"now"` (always a string — a bare TOML integer fails to parse) | `"genesis"` | Earliest ledger this daemon will ever have data for — a fixed lower floor on history. Must be chunk-aligned; `"now"` resolves to the backfill backend's frontier chunk at first start. Resolved and pinned on the first start (a reachable backend is required, to resolve `"now"` and to reject a numeric floor past the tip; see `validateConfig`), immutable thereafter. Setting it above genesis typically skips upfront backfill — useful when no fast backfill source is available and the daemon only follows the live network (`earliest_ledger = "now"`). |
+| `retention_window` | uint32 | `0` | Ledgers to keep, like v1's `history-retention-window`; `0` = full history. Rounded up to whole chunks; the chunk in progress is kept too. |
+| `earliest_ledger` | number \| `"<number>"` \| `"genesis"` \| `"now"` | `"genesis"` | Earliest ledger this daemon will ever have data for — a fixed lower floor on history. A number is rounded down to its chunk's first ledger; `"now"` resolves to the backfill backend's frontier chunk at first start. Resolved and pinned on the first start (a reachable backend is required, to resolve `"now"` and to reject a numeric floor past the tip; see `validateConfig`), immutable thereafter. Setting it above genesis typically skips upfront backfill — useful when no fast backfill source is available and the daemon only follows the live network (`earliest_ledger = "now"`). |
 
 **[storage]** — the data root plus one optional path per on-disk tree; an unset per-store key defaults under `{data_path}`:
 
@@ -579,7 +579,7 @@ func startStreaming(ctx context.Context, cfg Config) error {
 		if target <= backfilledThrough {
 			break // the tip stopped advancing the target: backfill is done
 		}
-		rangeStart := retentionFloorChunk(target, cfg.RetentionChunks, earliest)
+		rangeStart := retentionFloorChunk(target, retentionChunks(cfg.RetentionWindow), earliest)
 		if rangeStart > target {
 			break // floor pinned above the target (e.g. a first start with "now")
 		}
@@ -629,17 +629,17 @@ A pass with no reachable tip fails the run rather than proceeding: the daemon ne
 ```go
 func validateConfig(cfg Config) {
 	cat := cfg.Catalog
-	if cfg.Workers < 1 {
-		fail("workers must be > 0 (got %d)", cfg.Workers)
+	if cfg.WorkerCount < 1 {
+		fail("worker_count must be > 0 (got %d)", cfg.WorkerCount)
 	}
-	if cfg.MaxRetries < 0 {
-		fail("max_retries must be >= 0 (got %d)", cfg.MaxRetries)
+	if cfg.RetryLimit < 0 {
+		fail("retry_limit must be >= 0 (got %d)", cfg.RetryLimit)
 	}
 	if cfg.EarliestLedger != "genesis" && cfg.EarliestLedger != "now" {
 		n, err := parseUint32(cfg.EarliestLedger)
-		if err != nil || n < GenesisLedger || n != chunkFirstLedger(chunkID(n)) {
-			fail("earliest_ledger must be \"genesis\", \"now\", or a chunk-aligned "+
-				"ledger >= %d; got %q.", GenesisLedger, cfg.EarliestLedger)
+		if err != nil || n < GenesisLedger {
+			fail("earliest_ledger must be \"genesis\", \"now\", or a ledger number "+
+				">= %d; got %q.", GenesisLedger, cfg.EarliestLedger)
 		}
 	}
 
@@ -649,7 +649,7 @@ func validateConfig(cfg Config) {
 		if cfg.EarliestLedger != "now" { // "now" on restart keeps the pinned floor
 			want := uint32(GenesisLedger)
 			if cfg.EarliestLedger != "genesis" {
-				want = atoi(cfg.EarliestLedger)
+				want = chunkFirstLedger(chunkID(atoi(cfg.EarliestLedger))) // the pin is rounded down
 			}
 			if want != atoi(earliestStored) {
 				fail("earliest_ledger changed: stored=%s, config=%s; wipe the data dir to change it.",
@@ -673,14 +673,15 @@ func validateConfig(cfg Config) {
 		}
 		earliest = chunkFirstLedger(chunkID(tip))
 	default:
-		earliest = atoi(cfg.EarliestLedger)
+		asked := atoi(cfg.EarliestLedger)
 		tip, err := networkTip(cfg)
 		if err != nil {
 			fail("a numeric earliest_ledger needs a reachable backend to validate against the tip: %v", err)
 		}
-		if earliest > tip {
-			fail("earliest_ledger (%d) is past the network tip (%d)", earliest, tip)
+		if asked > tip {
+			fail("earliest_ledger (%d) is past the network tip (%d)", asked, tip)
 		}
+		earliest = chunkFirstLedger(chunkID(asked)) // round down to the chunk start
 	}
 	cat.Put("config:earliest_ledger", itoa(earliest))
 }
@@ -760,7 +761,7 @@ Everything the run does derives from the catalog plus the one chunk id ingestion
 
 ```go
 func runLifecycle(ctx context.Context, cfg Config, lastChunk ChunkID) error {
-	floor := retentionFloorChunk(lastChunk, cfg.RetentionChunks, cfg.Catalog.EarliestLedger())
+	floor := retentionFloorChunk(lastChunk, retentionChunks(cfg.RetentionWindow), cfg.Catalog.EarliestLedger())
 
 	if err := executePlan(ctx, cfg, resolve(cfg, floor, lastChunk)); err != nil {
 		return err // fails the run; startup is the recovery path
@@ -1002,7 +1003,7 @@ These are streaming-specific properties the implementation guarantees on top of 
 INV-1 holds at every point the daemon is serving reads — transient states are never externally visible, because a read resolves only a `"ready"` hot DB or a `"frozen"` cold artifact (never a `"freezing"`/`"pruning"`/`"transient"` key), resolves from cold wherever cold fully covers the chunk, and the retention check masks everything else. INV-2, INV-3, and INV-4 hold at every settled state reached after the events below; startup's first settled state arrives when the first run completes, shortly after reads open.
 
 1. **Steady-state operation.** Hot DB ingestion advances the last committed ledger; the lifecycle goroutine freezes complete chunks within retention and prunes anything past it. All four invariants hold by induction on it.
-2. **Operator state changes — widening or shortening retention (`retention_chunks`).** Changing `retention_chunks` recomputes the retention floor, and the next startup converges to the new state. Backfill's per-window rule rebuilds any window whose desired coverage now exceeds what's stored, and the prune stage removes anything below a raised floor.
+2. **Operator state changes — widening or shortening retention (`retention_window`).** Changing `retention_window` recomputes the retention floor, and the next startup converges to the new state. Backfill's per-window rule rebuilds any window whose desired coverage now exceeds what's stored, and the prune stage removes anything below a raised floor.
 
    Widening takes effect on the *next startup*, not immediately: a running daemon holds the retention config it started with, so its floor never drops mid-run — the lower floor, and the backfill that fills down to it, apply only at the next startup. `earliest_ledger` is not a live change at all: it is pinned on the first start and immutable, so editing the config never moves the floor (the only way to change it is to wipe the data directory and start fresh).
 3. **Surgical recovery (tainted data).** The operator never touches the filesystem. Recovery is **one atomic catalog batch** that *demotes* the affected keys — it never removes them — split by tier. Tainted cold artifacts (`chunk:{c}:*` and every overlapping `index:*` key) go to `"freezing"`, the state that already means *this file is not to be trusted: re-derive or delete*. When hot data is tainted, also demote **every `hot:chunk` at or above the lowest tainted hot chunk — the live chunk included** — to `"transient"`, not just the directly-tainted ones (the reason is the third paragraph); a purely cold taint needs no hot demotion. `"transient"` makes a hot DB instantly ineligible as a source (`backfillSource` reads only `"ready"`) and invisible to the last-committed-ledger derivation (which counts only `"ready"` keys). The batch commits atomically or not at all, and re-running it is a no-op; the catalog's lock means it can only be written against a stopped daemon.

@@ -39,7 +39,7 @@ soroban_retention_window = 60
 
 [history]
 earliest_ledger = "now"
-retention_chunks = 100
+retention_window = 995000
 
 [storage]
 data_path = "/var/lib/fullhistory"
@@ -96,8 +96,9 @@ func TestParseConfig_FullDocument(t *testing.T) {
 	assert.Equal(t, uint32(20), *cfg.Service.Methods.GetFeeStats.ClassicRetentionWindow)
 	assert.Equal(t, uint32(60), *cfg.Service.Methods.GetFeeStats.SorobanRetentionWindow)
 
-	assert.Equal(t, "now", cfg.History.EarliestLedger)
-	assert.Equal(t, uint32(100), *cfg.History.RetentionChunks)
+	assert.Equal(t, EarliestLedger("now"), cfg.History.EarliestLedger)
+	assert.Equal(t, uint32(995000), *cfg.History.RetentionWindow)
+	assert.Equal(t, uint32(100), cfg.History.RetentionChunks(), "995,000 ledgers round up to 100 chunks")
 	assert.Equal(t, "/var/lib/fullhistory", cfg.Storage.DataPath)
 	assert.Equal(t, "/mnt/catalog", cfg.Storage.Catalog)
 	assert.Equal(t, "/mnt/ledgers", cfg.Storage.Ledgers)
@@ -126,8 +127,8 @@ func TestParseConfig_MinimalAppliesDefaults(t *testing.T) {
 	// Documented defaults filled.
 	assert.Equal(t, runtime.GOMAXPROCS(0), *cfg.Backfill.WorkerCount)
 	assert.Equal(t, DefaultRetryLimit, *cfg.Backfill.RetryLimit)
-	assert.Equal(t, uint32(0), *cfg.History.RetentionChunks)
-	assert.Equal(t, DefaultEarliestLedger, cfg.History.EarliestLedger)
+	assert.Equal(t, uint32(0), *cfg.History.RetentionWindow)
+	assert.Equal(t, EarliestLedger(DefaultEarliestLedger), cfg.History.EarliestLedger)
 	assert.Equal(t, DefaultLogLevel, cfg.Log.Level)
 	assert.Equal(t, DefaultLogFormat, cfg.Log.Format)
 }
@@ -562,4 +563,39 @@ func TestQueryEventsMethodConfig_TypeNameAlias(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, cfg.Service.Methods.QueryEvents.QueueLimit)
 	assert.Equal(t, uint(3), *cfg.Service.Methods.QueryEvents.QueueLimit)
+}
+
+func TestHistoryConfig_WindowRoundsUpToWholeChunks(t *testing.T) {
+	for window, want := range map[uint32]uint32{
+		0:                  0,
+		1:                  1,
+		9_999:              1,
+		10_000:             1,
+		10_001:             2,
+		120_960:            13, // v1's seven-day default
+		MaxRetentionWindow: MaxRetentionWindow / 10_000,
+	} {
+		w := window
+		assert.Equal(t, want, HistoryConfig{RetentionWindow: &w}.RetentionChunks(), window)
+	}
+}
+
+func TestParseConfig_EarliestLedgerTakesAnIntegerOrAString(t *testing.T) {
+	for text, want := range map[string]EarliestLedger{
+		"earliest_ledger = 10002":     "10002",
+		`earliest_ledger = "10002"`:   "10002",
+		`earliest_ledger = "genesis"`: "genesis",
+	} {
+		cfg, err := ParseConfig([]byte(minimalValidConfig + "\n[history]\n" + text + "\n"))
+		require.NoError(t, err, text)
+		assert.Equal(t, want, cfg.History.EarliestLedger, text)
+	}
+}
+
+func TestDecodeConfig_RetentionChunksExplainsTheNewUnit(t *testing.T) {
+	for _, table := range []string{"history", "retention"} {
+		_, err := DecodeConfig([]byte(minimalValidConfig + "\n[" + table + "]\nretention_chunks = 13\n"))
+		require.Error(t, err, table)
+		assert.Contains(t, err.Error(), "retention_window = 130000", table)
+	}
 }
