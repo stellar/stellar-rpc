@@ -115,7 +115,9 @@ history_archive_urls = [
 | `events_index` | `{data_path}/events/index` | Indexes for event queries |
 | `txhashes` | `{data_path}/txhash/raw` | Temporary files used to build the transaction-hash indexes |
 | `txhash_index` | `{data_path}/txhash/index` | Indexes for looking up transactions by hash |
-| `hot` | `{data_path}/hot` | The hot tier: one RocksDB database per chunk not yet moved to flat files |
+| `hot` | `{data_path}/hot` | The hot tier: one RocksDB database per chunk not yet moved to flat files, all but its write-ahead log |
+| `hot_wal` | `{data_path}/hot-wal` | The hot databases' write-ahead log, which every ledger commit waits on |
+| `scratch` | `{data_path}/scratch` | Temporary files used while moving chunks to flat files |
 
 To put a store on a different volume, set its key inside `[storage]`. Mount that volume into the container with another `-v` flag, and use the container path in the key.
 
