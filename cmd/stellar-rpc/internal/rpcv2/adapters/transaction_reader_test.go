@@ -231,6 +231,7 @@ func TestGetTransaction_FeeBumpByEitherHash(t *testing.T) {
 		assert.True(t, got.FeeBump)
 		assert.Equal(t, outerHash.HexString(), got.TransactionHash,
 			"an inner-hash lookup still reports the outer (result-pair) hash, matching v1")
+		assert.Equal(t, innerHash.HexString(), got.InnerTransactionHash)
 	}
 }
 
