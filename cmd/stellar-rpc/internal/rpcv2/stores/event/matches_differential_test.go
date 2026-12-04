@@ -270,7 +270,7 @@ func TestMatches_FindsEveryCommittedEventDuringIngest(t *testing.T) {
 		got := collectOrdinals(t, h.store, filters, IDRange{End: committed}, false)
 		require.Equal(t, append([]uint32(nil), want[:n]...), got, "over the first %d events", committed)
 	}
-	require.NoError(t, h.store.index.settle())
+	require.NoError(t, h.store.index.unsealed.Wait())
 	requireSealedSlabs(t, h.raw, 1)
 }
 
@@ -296,7 +296,7 @@ func TestMatches_HotStoreThroughLaterStages(t *testing.T) {
 		seq := chunk.ID(0).FirstLedger() + uint32(first/eventsPerLedger)
 		require.NoError(t, ingestLedgerEvents(h.store, seq, payloads))
 	}
-	require.NoError(t, h.store.index.settle())
+	require.NoError(t, h.store.index.unsealed.Wait())
 	requireSealedSlabs(t, h.raw, sealed)
 
 	et := xdr.ContractEventTypeContract

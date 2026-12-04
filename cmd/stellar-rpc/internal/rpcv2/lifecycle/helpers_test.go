@@ -77,7 +77,7 @@ func openHotDBForChunk(cat *catalog.Catalog, chunkID chunk.ID, logger *supportlo
 	if err := cat.BeginHotCreate(chunkID); err != nil {
 		return nil, err
 	}
-	db, err := hotchunk.Open(cat.Layout().HotChunkDirs(chunkID), chunkID, cat.Secret(), logger)
+	db, err := hotchunk.Open(cat.Layout().HotChunkDirs(chunkID), chunkID, cat, logger)
 	if err != nil {
 		return nil, fmt.Errorf("create hot DB chunk %s: %w", chunkID, err)
 	}

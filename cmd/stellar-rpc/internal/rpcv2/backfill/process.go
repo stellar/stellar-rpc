@@ -267,7 +267,7 @@ func tryHotSource(
 	// and must never mutate it (the read-only open replays any un-synced WAL into
 	// memtables but persists nothing). An absent or gutted "ready" DB fails the open
 	// — fails the run, never auto-created.
-	hot, err := hotchunk.OpenReadyView(state, dirs, chunkID, cfg.Catalog.Secret(), cfg.Logger)
+	hot, err := hotchunk.OpenReadyView(state, dirs, chunkID, cfg.Catalog, cfg.Logger)
 	if err != nil {
 		return nil, nil, false, err
 	}
