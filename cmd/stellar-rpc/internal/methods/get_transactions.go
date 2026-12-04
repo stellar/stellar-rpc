@@ -3,6 +3,7 @@ package methods
 import (
 	"context"
 	"encoding/base64"
+	"encoding/hex"
 	"fmt"
 	"strconv"
 
@@ -174,6 +175,10 @@ func transactionInfo(tx store.Transaction, format string) (protocol.TransactionI
 		},
 		LedgerCloseTime: tx.Ledger.CloseTime,
 	}
+	if tx.FeeBump {
+		txInfo.FeeBumpTransactionHash = tx.TransactionHash
+		txInfo.InnerTransactionHash = innerTransactionHash(tx.Result)
+	}
 
 	switch format {
 	case protocol.FormatJSON:
@@ -211,6 +216,21 @@ func transactionInfo(tx store.Transaction, format string) (protocol.TransactionI
 		txInfo.Status = protocol.TransactionStatusSuccess
 	}
 	return txInfo, nil
+}
+
+// innerTransactionHash returns the hex encoded inner transaction hash that a
+// fee-bump result records, or "" when the result holds no inner result pair.
+func innerTransactionHash(result []byte) string {
+	// A result we cannot read leaves the field empty, so it never fails a
+	// response that worked before the field existed.
+	hash, err := xdr.Try(func() xdr.Hash {
+		return xdr.TransactionResultView(result).MustResult().
+			MustInnerResultPair().MustTransactionHash().MustValue()
+	})
+	if err != nil {
+		return ""
+	}
+	return hex.EncodeToString(hash[:])
 }
 
 // getTransactionsByLedgerSequence fetches transactions between the start and end ledgers, inclusive of both.
