@@ -48,8 +48,9 @@ type Metrics interface {
 
 	// BackfillPlanned and BackfillCompleted track one pass's chunk builds.
 	// Without them a dashboard has no denominator: the two existing progress
-	// gauges do not move inside a pass, and the cold-chunk counter counts
-	// ATTEMPTS (failures included) rather than completions.
+	// gauges do not move inside a pass, and the cold-chunk histogram counts
+	// successful file writes, not completions: a chunk whose later fsync or
+	// catalog flip fails is written, and counted, again.
 	BackfillPlanned(chunks int)
 	BackfillCompleted(chunks int)
 

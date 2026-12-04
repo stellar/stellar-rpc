@@ -80,11 +80,11 @@ func newEventsCold(
 func (e *eventsCold) write(seq uint32, closedAt int64, txParts []sdkingest.LedgerTxParts) error {
 	start := time.Now()
 	n, ierr := e.ingestSeq(seq, closedAt, txParts)
-	e.metrics.observe(time.Since(start), n, ierr) // terminal on err: observe emits the per-writer signal
 	if ierr != nil {
 		e.failed = true // refuse a post-failure finalize
 		return ierr
 	}
+	e.metrics.observe(time.Since(start), n)
 	return nil
 }
 
@@ -99,33 +99,27 @@ func (e *eventsCold) write(seq uint32, closedAt int64, txParts []sdkingest.Ledge
 func (e *eventsCold) finalize(ctx context.Context) error {
 	start := time.Now()
 	if e.failed {
-		// write already metered and latched this failure; refuse to finalize a
+		// write already latched this failure; refuse to finalize a
 		// chunk whose mirror/pack may be ahead of the offsets commit point.
 		return fmt.Errorf("events cold writer for chunk %s: finalize after failed write", e.chunkID)
 	}
 	if err := e.writer.Finish(e.offsets); err != nil {
-		err = fmt.Errorf("events ColdWriter.Finish: %w", err)
-		e.metrics.emit(time.Since(start), err)
-		return err
+		return fmt.Errorf("events ColdWriter.Finish: %w", err)
 	}
 	if err := event.WriteColdIndex(ctx, e.chunkID, e.mirror, e.dirs.Index, e.secret); err != nil {
 		// Finish already committed events.pack; the index-less pack is left
 		// in place — without the orchestrator's completion record it is
 		// inert scratch (see the package doc's artifact model), and the
 		// retry's overwrite is the cleanup.
-		err = fmt.Errorf("WriteColdIndex: %w", err)
-		e.metrics.emit(time.Since(start), err)
-		return err
+		return fmt.Errorf("WriteColdIndex: %w", err)
 	}
 	e.metrics.sink.IngestStage(dataTypeEvents, stageFinalize, time.Since(start), 0)
-	e.metrics.emit(time.Since(start), nil)
+	e.metrics.observe(time.Since(start), 0)
 	return nil
 }
 
-// close drops the partial events.pack when finalize never ran. It does NOT emit
-// the cold metric: a terminal write error or finalize already emitted it, and a
-// writer that never got that far (a rolled-back build) must produce no phantom
-// sample. The writer.Close error is returned unchanged.
+// close drops the partial events.pack when finalize never ran. The writer.Close
+// error is returned unchanged.
 func (e *eventsCold) close() error {
 	return e.writer.Close()
 }
@@ -187,7 +181,7 @@ func (e *eventsCold) ingestSeq(seq uint32, closedAt int64, txParts []sdkingest.L
 	// this writer emits. The PayloadsFromLedgerEvents shaping at the top of the
 	// function folds into the ColdIngest total without its own stage; the shared
 	// ExtractLedgerTxParts walk is metered once, ledger-scoped, by the ColdExtract
-	// signal (cold_extract_duration_seconds). uint32(len(payloads)) is 0 for an
+	// signal (chunk_extract_duration_seconds). uint32(len(payloads)) is 0 for an
 	// empty ledger — an explicit Append(seq, 0) that records the empty ledger.
 	wstart := time.Now()
 	//nolint:gosec // the overflow guard above proved startID+len(payloads) fits in uint32

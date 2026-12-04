@@ -7,6 +7,7 @@ import (
 	"time"
 
 	sdkingest "github.com/stellar/go-stellar-sdk/ingest"
+	supportlog "github.com/stellar/go-stellar-sdk/support/log"
 	"github.com/stellar/go-stellar-sdk/xdr"
 
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/chunk"
@@ -40,9 +41,8 @@ type coldChunk struct {
 // openColdChunk opens one cold writer per enabled type at its resolved path —
 // the single definition site of the canonical ledgers→txhash→events order and
 // the build rollback. An enabled type with an empty ColdDirs path is a config
-// error. On any failure the already-opened writers are closed; they never
-// ingested or finalized, and close emits no per-writer ColdIngest sample, so a
-// rolled-back build produces no phantom-success sample.
+// error. On any failure the already-opened writers are closed. Nothing is
+// reported to the sink for them (see report).
 func openColdChunk(dirs ColdDirs, chunkID chunk.ID, sink MetricSink, cfg Config) (*coldChunk, error) {
 	cc := &coldChunk{sink: sink}
 	fail := func(err error) (*coldChunk, error) { return nil, errors.Join(err, cc.close()) }
@@ -115,20 +115,20 @@ func (c *coldChunk) ingest(seq uint32, lcmView xdr.LedgerCloseMetaView) error {
 		return nil
 	}
 	// A walk failure aborts the ledger before any writer runs, so no per-writer
-	// signal fires for it — the error-carrying ColdExtract (with the partial
-	// walk's duration) is its one metric, mirroring hot's PhaseExtract failure.
+	// signal fires for it — the ColdExtract with the partial walk's duration
+	// is its one metric, mirroring hot's PhaseExtract failure.
 	start := time.Now()
 	txParts, err := sdkingest.ExtractLedgerTxParts(lcmView)
 	if err != nil {
-		c.sink.ColdExtract(time.Since(start), 0, err)
+		c.sink.ColdExtract(time.Since(start), 0)
 		return fmt.Errorf("extract ledger tx parts seq %d: %w", seq, err)
 	}
 	closedAt, err := lcmView.LedgerCloseTime()
 	if err != nil {
-		c.sink.ColdExtract(time.Since(start), 0, err)
+		c.sink.ColdExtract(time.Since(start), 0)
 		return fmt.Errorf("ledger close time seq %d: %w", seq, err)
 	}
-	c.sink.ColdExtract(time.Since(start), len(txParts), nil)
+	c.sink.ColdExtract(time.Since(start), len(txParts))
 	if c.txhash != nil {
 		if err := c.txhash.write(seq, txParts); err != nil {
 			return err
@@ -168,11 +168,41 @@ func (c *coldChunk) finalize(ctx context.Context) error {
 	return nil
 }
 
+// itemFields returns the item count of each enabled writer for the chunk's
+// completion log: totals for the whole chunk, keyed by the data_type label
+// values.
+func (c *coldChunk) itemFields() supportlog.F {
+	f := supportlog.F{}
+	if c.ledgers != nil {
+		f["ledgers"] = c.ledgers.metrics.items
+	}
+	if c.txhash != nil {
+		f["txhash"] = c.txhash.metrics.items
+	}
+	if c.events != nil {
+		f["events"] = c.events.metrics.items
+	}
+	return f
+}
+
+// report sends one ColdIngest signal for each enabled writer, in canonical
+// order. WriteColdChunk calls it once, after every writer finalized and closed;
+// a failed attempt reports nothing.
+func (c *coldChunk) report() {
+	if c.ledgers != nil {
+		c.ledgers.metrics.report()
+	}
+	if c.txhash != nil {
+		c.txhash.metrics.report()
+	}
+	if c.events != nil {
+		c.events.metrics.report()
+	}
+}
+
 // close closes every opened writer, joining each close error. Idempotent: on
 // the failure path a writer's close drops its partial file; after a successful
-// finalize it is a no-op. A per-writer ColdIngest is emitted only from a
-// TERMINAL step (a failed write, via coldMetrics.observe, or finalize) — never
-// from close, so a writer rolled back before any work produces no sample.
+// finalize it is a no-op.
 func (c *coldChunk) close() error {
 	var err error
 	if c.ledgers != nil {

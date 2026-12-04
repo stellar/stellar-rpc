@@ -319,9 +319,8 @@ func TestRunHotFromPack(t *testing.T) {
 	require.Contains(t, hot, "apply")
 
 	// The loop pulls the stream itself, so run_wall is the only row the driver
-	// times directly; ingest_total is reconstructed inside the sink from each
-	// ledger's HotPhase burst — one sample per ledger (items=1), giving the
-	// per-ledger end-to-end latency the per-phase rows can't be summed into.
+	// times directly; ingest_total comes from each ledger's HotLedger call —
+	// one sample per ledger (items=1), giving the per-ledger end-to-end latency the per-phase rows can't be summed into.
 	// Every sample includes the fsync'd commit, so none is sub-tick: n counts
 	// all numLedgers. (read_blocked was a bench-loop artifact and stays gone.)
 	driver := readCSV(t, filepath.Join(csvDir, "driver.csv"))

@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -65,13 +66,11 @@ type hotPhaseCall struct {
 	phase hotchunk.Phase
 	dur   time.Duration
 	items int
-	err   error
 }
 
 type coldCall struct {
 	dataType string
 	items    int
-	err      error
 }
 
 type stageCall struct {
@@ -82,7 +81,6 @@ type stageCall struct {
 
 type coldExtractCall struct {
 	items int
-	err   error
 }
 
 // testSink records every MetricSink call for assertions. Safe for concurrent
@@ -90,22 +88,29 @@ type coldExtractCall struct {
 type testSink struct {
 	mu              sync.Mutex
 	hotPhases       []hotPhaseCall
+	hotLedgers      int
 	coldIngests     []coldCall
 	stages          []stageCall
 	coldExtracts    []coldExtractCall // one entry per shared-walk ColdExtract call
 	coldChunkTotals int
 }
 
-func (s *testSink) HotPhase(phase hotchunk.Phase, dur time.Duration, items int, err error) {
+func (s *testSink) HotPhase(phase hotchunk.Phase, dur time.Duration, items int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.hotPhases = append(s.hotPhases, hotPhaseCall{phase, dur, items, err})
+	s.hotPhases = append(s.hotPhases, hotPhaseCall{phase, dur, items})
 }
 
-func (s *testSink) ColdIngest(dataType string, _ time.Duration, items int, err error) {
+func (s *testSink) HotLedger(time.Duration) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.coldIngests = append(s.coldIngests, coldCall{dataType, items, err})
+	s.hotLedgers++
+}
+
+func (s *testSink) ColdIngest(dataType string, _ time.Duration, items int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.coldIngests = append(s.coldIngests, coldCall{dataType, items})
 }
 
 func (s *testSink) ColdChunkTotal(time.Duration) {
@@ -114,10 +119,10 @@ func (s *testSink) ColdChunkTotal(time.Duration) {
 	s.coldChunkTotals++
 }
 
-func (s *testSink) ColdExtract(_ time.Duration, items int, err error) {
+func (s *testSink) ColdExtract(_ time.Duration, items int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.coldExtracts = append(s.coldExtracts, coldExtractCall{items, err})
+	s.coldExtracts = append(s.coldExtracts, coldExtractCall{items})
 }
 
 func (s *testSink) IngestStage(dataType, stage string, _ time.Duration, items int) {
@@ -159,16 +164,12 @@ func (s *testSink) hotPhaseDurs() map[hotchunk.Phase]time.Duration {
 	return m
 }
 
-// hotPhaseErr returns the phase that carried a non-nil error, or (0,false) if none.
-func (s *testSink) hotPhaseErr() (hotchunk.Phase, bool) {
+// lastHotPhase returns the last phase reported: on a failed ledger, the phase
+// that failed.
+func (s *testSink) lastHotPhase() hotchunk.Phase {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for _, c := range s.hotPhases {
-		if c.err != nil {
-			return c.phase, true
-		}
-	}
-	return 0, false
+	return s.hotPhases[len(s.hotPhases)-1].phase
 }
 
 func (s *testSink) coldDataTypes() map[string]int {
@@ -177,20 +178,6 @@ func (s *testSink) coldDataTypes() map[string]int {
 	m := map[string]int{}
 	for _, c := range s.coldIngests {
 		m[c.dataType]++
-	}
-	return m
-}
-
-// coldErrorTypes counts cold per-ingester calls that carried a non-nil error,
-// keyed by data type.
-func (s *testSink) coldErrorTypes() map[string]int {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	m := map[string]int{}
-	for _, c := range s.coldIngests {
-		if c.err != nil {
-			m[c.dataType]++
-		}
 	}
 	return m
 }
@@ -678,7 +665,6 @@ func TestWriteColdChunk_EventlessChunk_FullyReadable(t *testing.T) {
 	// Metrics still fired: one aggregate per-chunk, one (clean) per-ingester.
 	require.Equal(t, 1, sink.coldChunkTotals, "ColdChunkTotal must fire for an eventless chunk")
 	require.Equal(t, 1, sink.coldDataTypes()[dataTypeEvents], "one ColdIngest for events")
-	require.Zero(t, sink.coldErrorTypes()[dataTypeEvents], "eventless chunk is not an error")
 }
 
 // ───────────────────────── coldChunk tests ─────────────────────────
@@ -733,21 +719,19 @@ func TestColdChunk_Success(t *testing.T) {
 	binEntries := rpcv2test.ReadColdBin(t, txhashBinPath(filepath.Join(coldDir, dataTypeTxhash)))
 	require.Len(t, binEntries, 2)
 
-	// Metrics: one ColdIngest per data type, no errors. (The aggregate
-	// ColdChunkTotal is WriteColdChunk's, not coldChunk's — see the driver tests.)
+	// Metrics: the writers report nothing by themselves. WriteColdChunk owns
+	// both report and the aggregate ColdChunkTotal (see the driver tests).
 	require.Zero(t, sink.coldChunkTotals, "the aggregate belongs to WriteColdChunk, not coldChunk")
+	require.Empty(t, sink.coldIngests, "finalize must not report the per-writer signals")
+	cc.report()
 	cdt := sink.coldDataTypes()
 	require.Equal(t, 1, cdt[dataTypeLedgers])
 	require.Equal(t, 1, cdt[dataTypeTxhash])
 	require.Equal(t, 1, cdt[dataTypeEvents])
-	require.Empty(t, sink.coldErrorTypes(), "success path records no writer errors")
 
 	// The shared per-ledger walk fires ONE ColdExtract per ledger — not one per
-	// consuming type — and none carries an error on the success path.
+	// consuming type.
 	require.Len(t, sink.coldExtracts, 2, "one shared extract walk per ledger")
-	for _, ce := range sink.coldExtracts {
-		require.NoError(t, ce.err, "success path records no extract errors")
-	}
 
 	// Per-stage signals: the per-ledger stages fire once per (non-empty) ledger,
 	// the per-chunk finalize stage once per writer. The exact map is asserted so
@@ -764,10 +748,9 @@ func TestColdChunk_Success(t *testing.T) {
 		dataTypeEvents + "/" + stageFinalize:  1,
 	}, sink.stageCounts())
 
-	// No double-emit: the deferred close (after this body) must not add a second
-	// ColdIngest, since finalize already emitted.
+	// close adds no ColdIngest to the three that report sent.
 	require.NoError(t, cc.close())
-	require.Len(t, sink.coldIngests, 3, "close after finalize must not re-emit per-writer signals")
+	require.Len(t, sink.coldIngests, 3, "close must not report per-writer signals")
 }
 
 // TestColdChunk_MidChunkFailure_NoArtifact aborts a chunk mid-ingest: the first
@@ -775,9 +758,8 @@ func TestColdChunk_Success(t *testing.T) {
 // fails on garbage LCM bytes — AFTER the ledgers writer already appended them
 // (the raw append does not decode). finalize must not run (coldChunk contract);
 // close drops the partial ledger pack, so no finalized artifact remains, and
-// neither writer emits a per-writer ColdIngest: each ingested cleanly (no
-// terminal error of its own) and never finalized — a chunk abandoned by the
-// shared walk leaves no phantom sample.
+// neither writer reports a per-writer ColdIngest: only WriteColdChunk reports
+// them, and only for a successful attempt.
 func TestColdChunk_MidChunkFailure_NoArtifact(t *testing.T) {
 	chunkID := chunk.ID(0)
 	first := chunkID.FirstLedger()
@@ -795,14 +777,12 @@ func TestColdChunk_MidChunkFailure_NoArtifact(t *testing.T) {
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "extract ledger tx parts", "the shared walk rejects the garbage ledger")
 
-	// The failed walk is metered: an error-carrying ColdExtract (its one metric —
+	// The failed walk is metered: a ColdExtract with no items (its one metric —
 	// no writer ran for that ledger), after the first ledger's clean one.
 	require.Len(t, sink.coldExtracts, 2)
-	require.NoError(t, sink.coldExtracts[0].err)
-	require.Error(t, sink.coldExtracts[1].err, "the failed shared walk emits an error-carrying ColdExtract")
+	require.Zero(t, sink.coldExtracts[1].items, "the failed shared walk reports no items")
 
-	// Nothing has emitted: both writers ingested cleanly (no terminal error of
-	// their own) and never finalized.
+	// Nothing is reported: the writers do not report by themselves.
 	require.Empty(t, sink.coldDataTypes(), "no per-writer ColdIngest on the shared-walk failure path")
 
 	// Close drops partials; still no per-writer sample.
@@ -815,14 +795,11 @@ func TestColdChunk_MidChunkFailure_NoArtifact(t *testing.T) {
 	require.True(t, os.IsNotExist(statErr), "expected no cold ledger artifact at %s, stat err: %v", path, statErr)
 }
 
-// TestColdWriter_Failure_RecordsErrorMetric drives a real cold ledger writer
-// so its OWN write fails (recording firstErr), then close. The failure is an
-// out-of-order seq: the per-chunk ColdWriter expects the chunk's first ledger,
-// so AppendLedger rejects a later one. Per #765 a failed cold chunk must record
-// a per-writer error count. A terminal write error emits the single per-writer
-// ColdIngest right there (close never emits), so the error-carrying sample is
-// present after ingest returns.
-func TestColdWriter_Failure_RecordsErrorMetric(t *testing.T) {
+// TestColdWriter_Failure_ReportsNothing drives a real cold ledger writer so its
+// OWN write fails, then close. The failure is an out-of-order seq: the per-chunk
+// ColdWriter expects the chunk's first ledger, so AppendLedger rejects a later
+// one. The failed writer reports no ColdIngest.
+func TestColdWriter_Failure_ReportsNothing(t *testing.T) {
 	chunkID := chunk.ID(0)
 	coldDir := t.TempDir()
 	sink := &testSink{}
@@ -830,19 +807,16 @@ func TestColdWriter_Failure_RecordsErrorMetric(t *testing.T) {
 	cc, err := openColdChunk(coldDirsAt(coldDir, chunkID), chunkID, sink, Config{Ledgers: true})
 	require.NoError(t, err)
 
-	// An out-of-order seq makes the writer's own AppendLedger fail inside write,
-	// so it records its firstErr and emits the error-carrying ColdIngest. (drain
-	// would never feed this — the test targets the writer's metric path directly.)
+	// An out-of-order seq makes the writer's own AppendLedger fail inside write.
+	// (drain would never feed this — the test targets the writer's metric path
+	// directly.)
 	wrongSeq := chunkID.FirstLedger() + 5
 	require.Error(t, cc.ingest(wrongSeq, viewOf(t, wrongSeq)))
-	require.Equal(t, 1, sink.coldDataTypes()[dataTypeLedgers], "the failed write emits its ColdIngest immediately")
+	require.Empty(t, sink.coldIngests, "a failed write reports no ColdIngest")
 
-	// finalize is skipped on this path; close emits nothing more.
+	// finalize is skipped on this path; close reports nothing.
 	require.NoError(t, cc.close())
-
-	// Exactly one ColdIngest for ledgers, carrying the error.
-	require.Equal(t, 1, sink.coldDataTypes()[dataTypeLedgers])
-	require.Equal(t, 1, sink.coldErrorTypes()[dataTypeLedgers], "the recorded ColdIngest carries the write error")
+	require.Empty(t, sink.coldIngests, "close reports no ColdIngest")
 }
 
 // ───────────────────────── metrics sink tests ─────────────────────────
@@ -854,24 +828,118 @@ func TestPrometheusSink_Smoke(t *testing.T) {
 	require.NotPanics(t, func() {
 		sink := NewPrometheusSink(reg, "test")
 		// The six hot per-ledger phases: extract/commit/apply carry no items, the
-		// write phases carry per-type volume; the commit phase exercises the error
-		// dimension.
-		sink.HotPhase(hotchunk.PhaseExtract, time.Millisecond, 0, nil)
-		sink.HotPhase(hotchunk.PhaseLedgers, time.Millisecond, 1, nil)
-		sink.HotPhase(hotchunk.PhaseTxhash, time.Millisecond, 5, nil)
-		sink.HotPhase(hotchunk.PhaseEvents, time.Millisecond, 3, nil)
-		sink.HotPhase(hotchunk.PhaseCommit, time.Millisecond, 0, errors.New("induced commit failure"))
-		sink.HotPhase(hotchunk.PhaseApply, time.Millisecond, 0, nil)
-		sink.ColdIngest(dataTypeTxhash, time.Second, 100, nil)
+		// write phases carry per-type volume.
+		sink.HotPhase(hotchunk.PhaseExtract, time.Millisecond, 0)
+		sink.HotPhase(hotchunk.PhaseLedgers, time.Millisecond, 1)
+		sink.HotPhase(hotchunk.PhaseTxhash, time.Millisecond, 5)
+		sink.HotPhase(hotchunk.PhaseEvents, time.Millisecond, 3)
+		sink.HotPhase(hotchunk.PhaseCommit, time.Millisecond, 0)
+		sink.HotPhase(hotchunk.PhaseApply, time.Millisecond, 0)
+		sink.HotLedger(6 * time.Millisecond)
+		sink.ColdIngest(dataTypeTxhash, time.Second, 100)
 		sink.ColdChunkTotal(time.Second)
-		sink.ColdExtract(time.Millisecond, 3, nil)
-		sink.ColdExtract(time.Millisecond, 0, errors.New("induced extract failure"))
+		sink.ColdExtract(time.Millisecond, 3)
+		sink.ColdExtract(time.Millisecond, 0)
 		sink.IngestStage(dataTypeEvents, stageFinalize, time.Second, 0)
 	})
 
 	mfs, err := reg.Gather()
 	require.NoError(t, err)
 	require.NotEmpty(t, mfs)
+}
+
+// The phase label values are what dashboards and alerts select on: every phase
+// has a series from startup, under these names.
+func TestPrometheusSink_PhaseLabelValues(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	NewPrometheusSink(reg, "test")
+
+	mfs, err := reg.Gather()
+	require.NoError(t, err)
+	var phases []string
+	for _, mf := range mfs {
+		if !strings.HasSuffix(mf.GetName(), "_phase_duration_seconds") {
+			continue
+		}
+		for _, m := range mf.GetMetric() {
+			require.Len(t, m.GetLabel(), 1)
+			require.Equal(t, "phase", m.GetLabel()[0].GetName())
+			phases = append(phases, m.GetLabel()[0].GetValue())
+		}
+	}
+	slices.Sort(phases)
+	assert.Equal(t, "apply,commit,events,extract,ledgers,txhash", strings.Join(phases, ","))
+}
+
+// TestPrometheusSink_Metrics asserts the exported families: their names (no
+// error counter), the live items counter's data_type series (no series for the
+// phases that write no items), one ledger_duration sample per HotLedger, the
+// chunk items counter, and the chunk duration histogram, which has no label.
+func TestPrometheusSink_Metrics(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	sink := NewPrometheusSink(reg, "test")
+	sink.HotPhase(hotchunk.PhaseExtract, time.Millisecond, 0)
+	sink.HotPhase(hotchunk.PhaseLedgers, time.Millisecond, 1)
+	sink.HotPhase(hotchunk.PhaseTxhash, time.Millisecond, 5)
+	sink.HotPhase(hotchunk.PhaseEvents, time.Millisecond, 3)
+	// Items on a phase with no data type are dropped, not a nil-counter panic.
+	sink.HotPhase(hotchunk.PhaseCommit, time.Millisecond, 7)
+	sink.HotLedger(5 * time.Millisecond)
+	// Cold: one ColdIngest per writer of a successful chunk attempt.
+	sink.ColdIngest(dataTypeTxhash, time.Second, 40)
+	sink.ColdIngest(dataTypeEvents, time.Second, 100)
+	sink.ColdExtract(time.Millisecond, 0)
+	sink.ColdChunkTotal(time.Second)
+	sink.ColdChunkTotal(time.Second)
+
+	mfs, err := reg.Gather()
+	require.NoError(t, err)
+	names := make([]string, 0, len(mfs))
+	items := map[string]float64{}
+	chunkItems := map[string]float64{}
+	var chunks uint64
+	for _, mf := range mfs {
+		names = append(names, mf.GetName())
+		switch mf.GetName() {
+		case "test_ingest_items_total":
+			for _, m := range mf.GetMetric() {
+				require.Len(t, m.GetLabel(), 1)
+				require.Equal(t, "data_type", m.GetLabel()[0].GetName())
+				items[m.GetLabel()[0].GetValue()] = m.GetCounter().GetValue()
+			}
+		case "test_ingest_ledger_duration_seconds":
+			require.Len(t, mf.GetMetric(), 1)
+			h := mf.GetMetric()[0].GetHistogram()
+			assert.Equal(t, uint64(1), h.GetSampleCount())
+			// A ledger takes milliseconds: the buckets must resolve below 5ms.
+			assert.InDelta(t, 0.001, h.GetBucket()[0].GetUpperBound(), 1e-9)
+		case "test_ingest_phase_duration_seconds":
+			assert.Len(t, mf.GetMetric(), int(hotchunk.NumPhases), "one series per phase")
+		case "test_ingest_chunk_items_total":
+			for _, m := range mf.GetMetric() {
+				require.Len(t, m.GetLabel(), 1)
+				require.Equal(t, "data_type", m.GetLabel()[0].GetName())
+				chunkItems[m.GetLabel()[0].GetValue()] = m.GetCounter().GetValue()
+			}
+		case "test_ingest_chunk_duration_seconds":
+			require.Len(t, mf.GetMetric(), 1)
+			require.Empty(t, mf.GetMetric()[0].GetLabel())
+			chunks = mf.GetMetric()[0].GetHistogram().GetSampleCount()
+		}
+	}
+	assert.ElementsMatch(t, []string{
+		"test_ingest_items_total",
+		"test_ingest_ledger_duration_seconds",
+		"test_ingest_phase_duration_seconds",
+		"test_ingest_chunk_duration_seconds",
+		"test_ingest_chunk_writer_duration_seconds",
+		"test_ingest_chunk_items_total",
+		"test_ingest_chunk_stage_duration_seconds",
+		"test_ingest_chunk_extract_duration_seconds",
+	}, names)
+	assert.Equal(t, map[string]float64{"ledgers": 1, "txhash": 5, "events": 3}, items)
+	assert.Equal(t, map[string]float64{"ledgers": 0, "txhash": 40, "events": 100}, chunkItems)
+	assert.Equal(t, uint64(2), chunks, "one sample per successful attempt")
 }
 
 // ───────────────────────── cold driver tests ─────────────────────────
@@ -882,7 +950,8 @@ func TestWriteColdChunk_RoundTrip(t *testing.T) {
 	stream := fullStream(t, chunkID, nil)
 
 	coldDir := t.TempDir()
-	logger := testLogger()
+	logger := supportlog.New()
+	endLogs := logger.StartTest(logrus.InfoLevel)
 	sink := &testSink{}
 
 	require.NoError(t, WriteColdChunk(
@@ -890,7 +959,22 @@ func TestWriteColdChunk_RoundTrip(t *testing.T) {
 		coldDirsAt(coldDir, chunkID), sink, Config{Ledgers: true},
 	))
 
-	path := packPath(filepath.Join(coldDir, "ledgers"), chunkID)
+	// The completion log carries the item counts of the enabled writers only.
+	var written []logrus.Entry
+	for _, e := range endLogs() {
+		if e.Message == "cold chunk written" {
+			written = append(written, e)
+		}
+	}
+	require.Len(t, written, 1)
+	assert.Equal(t, int(last-first+1), written[0].Data["ledgers"])
+	assert.Equal(t, chunkID.String(), written[0].Data["chunk"])
+	assert.NotContains(t, written[0].Data, "events", "a disabled writer has no count")
+	require.Equal(t, 1, sink.coldChunkTotals, "the successful attempt reports once")
+	require.Equal(t, []coldCall{{dataTypeLedgers, int(last - first + 1)}}, sink.coldIngests,
+		"the successful attempt reports each enabled writer once, with its items")
+
+	path := packPath(filepath.Join(coldDir, dataTypeLedgers), chunkID)
 	cr, err := ledger.OpenColdReader(path)
 	require.NoError(t, err)
 	defer func() { require.NoError(t, cr.Close()) }()
@@ -1042,23 +1126,52 @@ func TestWriteColdChunk_ByteIdentity_SharedWalk(t *testing.T) {
 
 // TestWriteColdChunk_ShortStream_NoArtifact verifies a short stream makes WriteColdChunk error
 // AND never produces a finalized cold artifact (completeness runs before
-// Finalize, deferred Close drops the partial).
+// Finalize, deferred Close drops the partial). The ledgers writer wrote three
+// ledgers before the failure, and the failed attempt reports none of them: the
+// retry writes them again.
 func TestWriteColdChunk_ShortStream_NoArtifact(t *testing.T) {
 	chunkID := chunk.ID(0)
 	coldDir := t.TempDir()
 	logger := testLogger()
 
+	sink := &testSink{}
 	short := &fakeStream{t: t, count: 3}
 	err := WriteColdChunk(
 		context.Background(), logger, chunkID, rawChunk(short, chunkID),
-		coldDirsAt(coldDir, chunkID), nil, Config{Ledgers: true},
+		coldDirsAt(coldDir, chunkID), sink, Config{Ledgers: true},
 	)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "ended at")
+	require.Empty(t, sink.coldIngests, "a failed attempt reports no per-writer ColdIngest")
+	require.Zero(t, sink.coldChunkTotals, "a failed attempt reports no ColdChunkTotal")
 
-	path := packPath(filepath.Join(coldDir, "ledgers"), chunkID)
+	path := packPath(filepath.Join(coldDir, dataTypeLedgers), chunkID)
 	_, statErr := os.Stat(path)
 	require.True(t, os.IsNotExist(statErr), "expected no cold artifact at %s, stat err: %v", path, statErr)
+}
+
+// TestWriteColdChunk_Panic_NotReportedAsWritten: while a panic unwinds, the
+// named result is still nil and close succeeds. The deferred functions must not
+// report the metrics or log "cold chunk written".
+func TestWriteColdChunk_Panic_NotReportedAsWritten(t *testing.T) {
+	chunkID := chunk.ID(0)
+	logger := supportlog.New()
+	endLogs := logger.StartTest(logrus.InfoLevel)
+	sink := &testSink{}
+
+	panicking := func(func([]byte, error) bool) { panic("source panic") }
+	require.PanicsWithValue(t, "source panic", func() {
+		_ = WriteColdChunk(
+			context.Background(), logger, chunkID, panicking,
+			coldDirsAt(t.TempDir(), chunkID), sink, Config{Ledgers: true},
+		)
+	})
+
+	require.Zero(t, sink.coldChunkTotals, "a panicked attempt reports no ColdChunkTotal")
+	require.Empty(t, sink.coldIngests, "a panicked attempt reports no per-writer ColdIngest")
+	for _, e := range endLogs() {
+		require.NotEqual(t, "cold chunk written", e.Message)
+	}
 }
 
 // TestWriteColdChunk_TxhashCold_Bin runs the cold txhash driver over a chunk whose
@@ -1232,12 +1345,14 @@ func TestHotService_FeeClassificationErrorFailsCommittedLedger(t *testing.T) {
 	t.Cleanup(func() { _ = db.Close() })
 
 	windows := feewindow.NewFeeWindows(10, 10)
-	svc := NewHotService(db, windows, &testSink{})
+	sink := &testSink{}
+	svc := NewHotService(db, windows, sink)
 	first := chunk.ID(0).FirstLedger()
 
 	_, err = svc.Ingest(first, xdr.LedgerCloseMetaView(rpcv2test.FeeTxLCMBytes(t, first, -1)))
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "fees")
+	assert.Zero(t, sink.hotLedgers, "no whole-ledger sample when the fee append fails")
 
 	maxSeq, ok, err := db.MaxCommittedSeq()
 	require.NoError(t, err)
@@ -1248,8 +1363,8 @@ func TestHotService_FeeClassificationErrorFailsCommittedLedger(t *testing.T) {
 
 // TestHotService_EmitsEveryPhaseOnSuccess constructs a HotService over a real hot
 // DB with a recording sink and asserts one successful ingest emits every phase
-// once, the write phases carry per-type volume (extract/commit/apply carry none),
-// and no phase carries an error.
+// once, and the write phases carry per-type volume (extract/commit/apply carry
+// none).
 func TestHotService_EmitsEveryPhaseOnSuccess(t *testing.T) {
 	db, err := hotchunk.Open(t.TempDir(), chunk.ID(0), hotTestLogger())
 	require.NoError(t, err)
@@ -1259,8 +1374,10 @@ func TestHotService_EmitsEveryPhaseOnSuccess(t *testing.T) {
 	svc := NewHotService(db, nil, sink)
 	first := chunk.ID(0).FirstLedger()
 	raw, _, _ := marshalLCMWithEvent(t, first) // one tx, one event
-	_, err = svc.Ingest(first, xdr.LedgerCloseMetaView(raw))
+	res, err := svc.Ingest(first, xdr.LedgerCloseMetaView(raw))
 	require.NoError(t, err)
+	assert.Equal(t, 1, res.Txhashes)
+	assert.Equal(t, 1, res.Events)
 
 	require.Len(t, sink.hotPhases, int(hotchunk.NumPhases), "every phase emitted once on success")
 	items := sink.hotPhaseItems()
@@ -1270,8 +1387,7 @@ func TestHotService_EmitsEveryPhaseOnSuccess(t *testing.T) {
 	assert.Zero(t, items[hotchunk.PhaseExtract], "extract carries no items")
 	assert.Zero(t, items[hotchunk.PhaseCommit], "commit carries no items")
 	assert.Zero(t, items[hotchunk.PhaseApply], "apply carries no items")
-	_, hadErr := sink.hotPhaseErr()
-	assert.False(t, hadErr, "success path carries no phase error")
+	assert.Equal(t, 1, sink.hotLedgers, "one whole-ledger sample on success")
 }
 
 // TestHotService_CommitErrorLandsOnCommitPhase asserts a commit failure (a closed
@@ -1288,10 +1404,9 @@ func TestHotService_CommitErrorLandsOnCommitPhase(t *testing.T) {
 	raw, _, _ := marshalLCMWithEvent(t, first)
 	_, err = svc.Ingest(first, xdr.LedgerCloseMetaView(raw))
 	require.Error(t, err)
+	assert.Zero(t, sink.hotLedgers, "no whole-ledger sample on failure")
 
-	phase, hadErr := sink.hotPhaseErr()
-	require.True(t, hadErr, "the failure must be reported on a phase")
-	assert.Equal(t, hotchunk.PhaseCommit, phase, "a commit failure lands on the commit phase")
+	assert.Equal(t, hotchunk.PhaseCommit, sink.lastHotPhase(), "a commit failure stops at the commit phase")
 	for p, n := range sink.hotPhaseItems() {
 		assert.Zero(t, n, "no items on the failure path (phase %v)", p)
 	}
@@ -1314,9 +1429,7 @@ func TestHotService_ExtractFailureLandsOnExtractPhase(t *testing.T) {
 	_, err = svc.Ingest(first, xdr.LedgerCloseMetaView(garbage))
 	require.Error(t, err)
 
-	phase, hadErr := sink.hotPhaseErr()
-	require.True(t, hadErr, "the decode failure must be reported on a phase")
-	assert.Equal(t, hotchunk.PhaseExtract, phase, "a decode failure lands on the extract phase")
+	assert.Equal(t, hotchunk.PhaseExtract, sink.lastHotPhase(), "a decode failure stops at the extract phase")
 	require.Len(t, sink.hotPhases, 1, "a pre-batch decode failure emits only the extract phase")
 }
 
@@ -1340,12 +1453,13 @@ func TestHotService_EventsQueueFailureLandsOnEventsPhase(t *testing.T) {
 	_, err = svc.Ingest(first+5, xdr.LedgerCloseMetaView(raw))
 	require.Error(t, err)
 
-	phase, hadErr := sink.hotPhaseErr()
-	require.True(t, hadErr, "the queue failure must be reported on a phase")
-	assert.Equal(t, hotchunk.PhaseEvents, phase, "an events-queue failure lands on the events phase")
-	assert.NotEqual(t, hotchunk.PhaseExtract, phase, "a non-zero Failed proves it was assigned, not defaulted")
+	assert.Equal(t, hotchunk.PhaseEvents, sink.lastHotPhase(), "an events-queue failure stops at the events phase")
 	// Phases [extract, ledgers, txhash, events] emitted; commit/apply never ran.
 	assert.Len(t, sink.hotPhases, int(hotchunk.PhaseEvents)+1)
+	// The ledger had one tx and one event, but nothing committed: no items.
+	for p, n := range sink.hotPhaseItems() {
+		assert.Zero(t, n, "no items on the failure path (phase %v)", p)
+	}
 }
 
 // TestHotService_FailedPhaseCarriesPartialDuration asserts that a failed ledger ingest
@@ -1418,7 +1532,7 @@ func TestTxhashColdWriter_BinContent(t *testing.T) {
 // TestWriteColdChunk_CanceledContext asserts a worker that starts with an already
 // canceled context (e.g. a sibling chunk failed and canceled the errgroup ctx)
 // returns the cancellation error from the pre-build ctx check, and that the
-// failed attempt still emits exactly one ColdChunkTotal.
+// failed attempt emits no ColdChunkTotal.
 func TestWriteColdChunk_CanceledContext(t *testing.T) {
 	chunkID := chunk.ID(0)
 	coldDir := t.TempDir()
@@ -1432,7 +1546,7 @@ func TestWriteColdChunk_CanceledContext(t *testing.T) {
 		coldDirsAt(coldDir, chunkID), sink, Config{Ledgers: true},
 	)
 	require.ErrorIs(t, rerr, context.Canceled)
-	require.Equal(t, 1, sink.coldChunkTotals, "a canceled chunk attempt still emits one ColdChunkTotal")
+	require.Zero(t, sink.coldChunkTotals, "a canceled chunk attempt emits no ColdChunkTotal")
 }
 
 // ───────────────────────── Config validate / guard negatives (P2-g) ─────────────────────────
@@ -1451,19 +1565,6 @@ func TestWriteColdChunk_ConfigGuards(t *testing.T) {
 }
 
 // ───────────────────────── constructor-rollback metrics ─────────────────────────
-
-// countCleanColdIngests counts recorded ColdIngest signals with a nil error.
-func countCleanColdIngests(s *testSink) int {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	n := 0
-	for _, c := range s.coldIngests {
-		if c.err == nil {
-			n++
-		}
-	}
-	return n
-}
 
 // TestOpenColdChunk_RollbackOneBuilt makes a LATER writer's open (txhash) fail
 // by planting a regular file at the txhash per-type directory, so its own
@@ -1517,11 +1618,11 @@ func TestOpenColdChunk_RollbackTwoBuilt(t *testing.T) {
 	require.Empty(t, sink.coldDataTypes(), "rolled-back writers emit no per-writer ColdIngest")
 }
 
-// TestWriteColdChunk_ConstructorFailure_EmitsAggregate drives a constructor failure
-// through WriteColdChunk (not openColdChunk directly) and asserts the chunk
-// attempt still produces its single aggregate ColdChunkTotal — the invariant
-// is one aggregate per chunk attempt, including pre-service failures.
-func TestWriteColdChunk_ConstructorFailure_EmitsAggregate(t *testing.T) {
+// TestWriteColdChunk_ConstructorFailure_NoAggregate drives a constructor failure
+// through WriteColdChunk (not openColdChunk directly) and asserts the failed
+// chunk attempt produces no aggregate ColdChunkTotal — the invariant is one
+// aggregate per successful chunk attempt.
+func TestWriteColdChunk_ConstructorFailure_NoAggregate(t *testing.T) {
 	chunkID := chunk.ID(0)
 	coldDir := t.TempDir()
 	logger := testLogger()
@@ -1535,9 +1636,8 @@ func TestWriteColdChunk_ConstructorFailure_EmitsAggregate(t *testing.T) {
 		coldDirsAt(coldDir, chunkID), sink, Config{Ledgers: true},
 	)
 	require.Error(t, err)
-	require.Equal(t, 1, sink.coldChunkTotals,
-		"a constructor-failure chunk attempt still emits exactly one ColdChunkTotal")
-	require.Zero(t, countCleanColdIngests(sink), "no clean ColdIngest on the rollback path")
+	require.Zero(t, sink.coldChunkTotals, "a constructor-failure chunk attempt emits no ColdChunkTotal")
+	require.Empty(t, sink.coldDataTypes(), "no ColdIngest on the rollback path")
 }
 
 // ───────────────────────── events Finish-then-WriteColdIndex failure ─────────────────────────
@@ -1700,8 +1800,8 @@ func (s lazyErrStream) RawLedgers(
 // TestWriteColdChunk_LazySourceFirstReadError covers the fully-lazy-source case: the
 // iterator's first RawLedgers pull fails. The error surfaces from drain (after
 // the cold ingesters were built); Finalize never runs, the deferred Close drops
-// the ledger partial (Commit never ran), and the failed attempt still emits
-// exactly one ColdChunkTotal.
+// the ledger partial (Commit never ran), and the failed attempt emits no
+// ColdChunkTotal.
 func TestWriteColdChunk_LazySourceFirstReadError(t *testing.T) {
 	chunkID := chunk.ID(0)
 	coldDir := t.TempDir()
@@ -1721,7 +1821,7 @@ func TestWriteColdChunk_LazySourceFirstReadError(t *testing.T) {
 	path := packPath(filepath.Join(coldDir, dataTypeLedgers), chunkID)
 	_, statErr := os.Stat(path)
 	require.True(t, os.IsNotExist(statErr), "expected no cold pack at %s, stat err: %v", path, statErr)
-	require.Equal(t, 1, sink.coldChunkTotals, "the failed attempt still emits its aggregate")
+	require.Zero(t, sink.coldChunkTotals, "the failed attempt emits no aggregate")
 }
 
 // TestWriteColdChunk_EmptyStream: a source whose stream yields nothing fails drain's
@@ -1743,7 +1843,7 @@ func TestWriteColdChunk_EmptyStream(t *testing.T) {
 	path := packPath(filepath.Join(coldDir, dataTypeLedgers), chunkID)
 	_, statErr := os.Stat(path)
 	require.True(t, os.IsNotExist(statErr), "expected no cold pack at %s, stat err: %v", path, statErr)
-	require.Equal(t, 1, sink.coldChunkTotals, "the failed attempt still emits its aggregate")
+	require.Zero(t, sink.coldChunkTotals, "the failed attempt emits no aggregate")
 }
 
 // The earlier-artifact-stays-on-disk invariant when a LATER writer's finalize

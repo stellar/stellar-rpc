@@ -84,7 +84,7 @@ func (t *txhashCold) write(seq uint32, txParts []sdkingest.LedgerTxParts) error 
 			})
 		}
 	}
-	t.metrics.observe(time.Since(start), len(t.entries)-before, nil)
+	t.metrics.observe(time.Since(start), len(t.entries)-before)
 	return nil
 }
 
@@ -98,17 +98,16 @@ func (t *txhashCold) finalize(_ context.Context) error {
 	slices.SortFunc(t.entries, func(a, b txhash.ColdEntry) int {
 		return bytes.Compare(a.Key[:], b.Key[:])
 	})
-	err := txhash.WriteColdBin(t.binPath, t.secret, t.entries)
-	if err == nil {
-		t.metrics.sink.IngestStage(dataTypeTxhash, stageFinalize, time.Since(start), len(t.entries))
+	if err := txhash.WriteColdBin(t.binPath, t.secret, t.entries); err != nil {
+		return err
 	}
-	t.metrics.emit(time.Since(start), err)
-	return err
+	t.metrics.sink.IngestStage(dataTypeTxhash, stageFinalize, time.Since(start), len(t.entries))
+	t.metrics.observe(time.Since(start), 0)
+	return nil
 }
 
 // close is a no-op: there is no open file handle to release (the .bin is written
-// in finalize), and the cold metric is emitted on a terminal write error or in
-// finalize — never here, so a rolled-back build produces no phantom sample.
+// in finalize).
 func (t *txhashCold) close() error {
 	return nil
 }
