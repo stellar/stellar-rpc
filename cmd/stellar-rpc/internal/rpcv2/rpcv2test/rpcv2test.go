@@ -60,7 +60,7 @@ func OpenTestCatalogWith(t testing.TB, cpi uint32, logger *supportlog.Entry) (*c
 	idxLayout, err := geometry.NewTxHashIndexLayout(cpi)
 	require.NoError(t, err)
 	cat, err := catalog.Open(
-		filepath.Join(t.TempDir(), "rocksdb"), geometry.NewLayout(artifactRoot), idxLayout, logger)
+		filepath.Join(t.TempDir(), "rocksdb"), geometry.NewLayout(artifactRoot).WithTxHashIndex(idxLayout), logger)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = cat.Close() })
 	return cat, artifactRoot
@@ -88,7 +88,7 @@ func SeedHotChunkSeq(
 	t testing.TB, cat *catalog.Catalog, c chunk.ID, publish func(*hotchunk.DB), lcms iter.Seq[[]byte],
 ) {
 	t.Helper()
-	db, err := hotchunk.Open(cat.Layout().HotChunkPath(c), c, cat.Secret(), SilentLogger())
+	db, err := hotchunk.Open(cat.Layout().HotChunkDirs(c), c, cat.Secret(), SilentLogger())
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = db.Close() })
 	seq := c.FirstLedger()

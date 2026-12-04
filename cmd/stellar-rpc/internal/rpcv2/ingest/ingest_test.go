@@ -28,6 +28,7 @@ import (
 
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/chunk"
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/feewindow"
+	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/geometry"
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/rpcv2test"
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/stores"
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/stores/event"
@@ -239,7 +240,7 @@ func packPath(ledgersRoot string, c chunk.ID) string {
 // sameDirs points both events roots at one directory — the shape a test that
 // only cares about the files wants, and one the store supports even though a
 // deployment must keep the two roots apart.
-func sameDirs(dir string) event.ColdDirs { return event.ColdDirs{Data: dir, Index: dir} }
+func sameDirs(dir string) event.ColdDirs { return event.ColdDirs{Data: dir, Index: dir, Scratch: dir} }
 
 // coldDirsAt resolves chunk c's cold-artifact paths under one dir's per-type
 // roots — mirroring what geometry.Layout derives in production, so the readback
@@ -1285,6 +1286,15 @@ func TestWriteColdChunk_DrainStreamError_NoArtifact(t *testing.T) {
 
 // ───────────────────────── hot service emission ─────────────────────────
 
+func openTestHotDB(t *testing.T) *hotchunk.DB {
+	t.Helper()
+	dirs := geometry.NewLayout(t.TempDir()).HotChunkDirs(0)
+	db, err := hotchunk.Open(dirs, chunk.ID(0), testCatalogSecret, hotTestLogger())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	return db
+}
+
 func hotTestLogger() *supportlog.Entry {
 	l := supportlog.New()
 	l.SetLevel(logrus.ErrorLevel)
@@ -1294,15 +1304,13 @@ func hotTestLogger() *supportlog.Entry {
 // TestHotService_FeedsFeeWindowsAfterCommit: a successfully committed ledger's
 // fee observations land in the injected windows.
 func TestHotService_FeedsFeeWindowsAfterCommit(t *testing.T) {
-	db, err := hotchunk.Open(t.TempDir(), chunk.ID(0), testCatalogSecret, hotTestLogger())
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = db.Close() })
+	db := openTestHotDB(t)
 
 	windows := feewindow.NewFeeWindows(10, 10)
 	svc := NewHotService(db, windows, &testSink{})
 	first := chunk.ID(0).FirstLedger()
 	raw := rpcv2test.FeeTxLCMBytes(t, first, 500)
-	_, err = svc.Ingest(first, xdr.LedgerCloseMetaView(raw))
+	_, err := svc.Ingest(first, xdr.LedgerCloseMetaView(raw))
 	require.NoError(t, err)
 
 	classic := windows.ClassicFeeDistribution()
@@ -1316,16 +1324,14 @@ func TestHotService_FeedsFeeWindowsAfterCommit(t *testing.T) {
 // next-expected seq) contributes nothing to the windows, so its retry cannot
 // double-count.
 func TestHotService_RejectedLedgerFeedsNoFees(t *testing.T) {
-	db, err := hotchunk.Open(t.TempDir(), chunk.ID(0), testCatalogSecret, hotTestLogger())
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = db.Close() })
+	db := openTestHotDB(t)
 
 	windows := feewindow.NewFeeWindows(10, 10)
 	svc := NewHotService(db, windows, &testSink{})
 	first := chunk.ID(0).FirstLedger()
 
 	skipped := rpcv2test.FeeTxLCMBytes(t, first+5, 500)
-	_, err = svc.Ingest(first+5, xdr.LedgerCloseMetaView(skipped))
+	_, err := svc.Ingest(first+5, xdr.LedgerCloseMetaView(skipped))
 	require.Error(t, err)
 	assert.Zero(t, windows.ClassicFeeDistribution().LedgerCount, "a rejected ledger must not feed the windows")
 
@@ -1343,16 +1349,14 @@ func TestHotService_RejectedLedgerFeedsNoFees(t *testing.T) {
 // the ledger is durably committed, the windows stay unfed, and the loop's
 // caller sees the error (tip-only trusted input, mirroring extract failures).
 func TestHotService_FeeClassificationErrorFailsCommittedLedger(t *testing.T) {
-	db, err := hotchunk.Open(t.TempDir(), chunk.ID(0), testCatalogSecret, hotTestLogger())
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = db.Close() })
+	db := openTestHotDB(t)
 
 	windows := feewindow.NewFeeWindows(10, 10)
 	sink := &testSink{}
 	svc := NewHotService(db, windows, sink)
 	first := chunk.ID(0).FirstLedger()
 
-	_, err = svc.Ingest(first, xdr.LedgerCloseMetaView(rpcv2test.FeeTxLCMBytes(t, first, -1)))
+	_, err := svc.Ingest(first, xdr.LedgerCloseMetaView(rpcv2test.FeeTxLCMBytes(t, first, -1)))
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "fees")
 	assert.Zero(t, sink.hotLedgers, "no whole-ledger sample when the fee append fails")
@@ -1369,9 +1373,7 @@ func TestHotService_FeeClassificationErrorFailsCommittedLedger(t *testing.T) {
 // once, and the write phases carry per-type volume (extract/commit/apply carry
 // none).
 func TestHotService_EmitsEveryPhaseOnSuccess(t *testing.T) {
-	db, err := hotchunk.Open(t.TempDir(), chunk.ID(0), testCatalogSecret, hotTestLogger())
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = db.Close() })
+	db := openTestHotDB(t)
 
 	sink := &testSink{}
 	svc := NewHotService(db, nil, sink)
@@ -1396,13 +1398,13 @@ func TestHotService_EmitsEveryPhaseOnSuccess(t *testing.T) {
 // A failed apply reports every phase, the write phases with what landed, and
 // no whole-ledger sample.
 func TestHotService_EmitsEveryPhaseOnFailedApply(t *testing.T) {
-	dir := t.TempDir()
-	db, err := hotchunk.Open(dir, chunk.ID(0), testCatalogSecret, hotTestLogger())
+	dirs := geometry.NewLayout(t.TempDir()).HotChunkDirs(0)
+	db, err := hotchunk.Open(dirs, chunk.ID(0), testCatalogSecret, hotTestLogger())
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = db.Close() })
 	// A file where the events index wants its load directory makes every
 	// seal fail.
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "loading"), nil, 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(dirs.DB, "loading"), nil, 0o600))
 
 	sink := &testSink{}
 	svc := NewHotService(db, nil, sink)
@@ -1436,15 +1438,14 @@ func TestHotService_EmitsEveryPhaseOnFailedApply(t *testing.T) {
 // DB) surfaces the error on the commit phase — by construction, not by a
 // separately-maintained label — and emits no items on the failure path.
 func TestHotService_CommitErrorLandsOnCommitPhase(t *testing.T) {
-	db, err := hotchunk.Open(t.TempDir(), chunk.ID(0), testCatalogSecret, hotTestLogger())
-	require.NoError(t, err)
+	db := openTestHotDB(t)
 	require.NoError(t, db.Close()) // closed => the batch commit fails
 
 	sink := &testSink{}
 	svc := NewHotService(db, nil, sink)
 	first := chunk.ID(0).FirstLedger()
 	raw, _, _ := marshalLCMWithEvent(t, first)
-	_, err = svc.Ingest(first, xdr.LedgerCloseMetaView(raw))
+	_, err := svc.Ingest(first, xdr.LedgerCloseMetaView(raw))
 	require.Error(t, err)
 	assert.Zero(t, sink.hotLedgers, "no whole-ledger sample on failure")
 
@@ -1459,16 +1460,14 @@ func TestHotService_CommitErrorLandsOnCommitPhase(t *testing.T) {
 // failure lands by construction — and emits ONLY that phase (no batch was opened, so
 // no later phase ran).
 func TestHotService_ExtractFailureLandsOnExtractPhase(t *testing.T) {
-	db, err := hotchunk.Open(t.TempDir(), chunk.ID(0), testCatalogSecret, hotTestLogger())
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = db.Close() })
+	db := openTestHotDB(t)
 
 	sink := &testSink{}
 	svc := NewHotService(db, nil, sink)
 	first := chunk.ID(0).FirstLedger()
 	// Garbage bytes fail XDR decode in ExtractLedgerTxParts, before any batch opens.
 	garbage := bytes.Repeat([]byte{0xff}, 16)
-	_, err = svc.Ingest(first, xdr.LedgerCloseMetaView(garbage))
+	_, err := svc.Ingest(first, xdr.LedgerCloseMetaView(garbage))
 	require.Error(t, err)
 
 	assert.Equal(t, hotchunk.PhaseExtract, sink.lastHotPhase(), "a decode failure stops at the extract phase")
@@ -1481,9 +1480,7 @@ func TestHotService_ExtractFailureLandsOnExtractPhase(t *testing.T) {
 // Failed's zero value, a NON-zero Failed is the discriminator that proves the phase was
 // actually assigned rather than defaulted.
 func TestHotService_EventsQueueFailureLandsOnEventsPhase(t *testing.T) {
-	db, err := hotchunk.Open(t.TempDir(), chunk.ID(0), testCatalogSecret, hotTestLogger())
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = db.Close() })
+	db := openTestHotDB(t)
 
 	sink := &testSink{}
 	svc := NewHotService(db, nil, sink)
@@ -1492,7 +1489,7 @@ func TestHotService_EventsQueueFailureLandsOnEventsPhase(t *testing.T) {
 	// chunk's first ledger and rejects first+5 as out of order (ErrLedgerOutOfOrder).
 	// The ledger + txhash queue steps do not sequence-check, so they run first.
 	raw, _, _ := marshalLCMWithEvent(t, first+5)
-	_, err = svc.Ingest(first+5, xdr.LedgerCloseMetaView(raw))
+	_, err := svc.Ingest(first+5, xdr.LedgerCloseMetaView(raw))
 	require.Error(t, err)
 
 	assert.Equal(t, hotchunk.PhaseEvents, sink.lastHotPhase(), "an events-queue failure stops at the events phase")
@@ -1509,15 +1506,13 @@ func TestHotService_EventsQueueFailureLandsOnEventsPhase(t *testing.T) {
 // that completed earlier phases carry theirs too. Uses the same out-of-order failure as
 // above, whose failed phase is the events queue.
 func TestHotService_FailedPhaseCarriesPartialDuration(t *testing.T) {
-	db, err := hotchunk.Open(t.TempDir(), chunk.ID(0), testCatalogSecret, hotTestLogger())
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = db.Close() })
+	db := openTestHotDB(t)
 
 	sink := &testSink{}
 	svc := NewHotService(db, nil, sink)
 	first := chunk.ID(0).FirstLedger()
 	raw, _, _ := marshalLCMWithEvent(t, first+5)
-	_, err = svc.Ingest(first+5, xdr.LedgerCloseMetaView(raw))
+	_, err := svc.Ingest(first+5, xdr.LedgerCloseMetaView(raw))
 	require.Error(t, err)
 
 	durs := sink.hotPhaseDurs()
@@ -2016,8 +2011,9 @@ func TestEventsCold_CreatesBothRootsOnFreeze(t *testing.T) {
 	// Two roots, neither of which exists, as an operator gets on a fresh
 	// deployment that puts the index on separate storage.
 	dirs := event.ColdDirs{
-		Data:  filepath.Join(root, "events", "data", chunkID.BucketID()),
-		Index: filepath.Join(root, "events", "index", chunkID.BucketID()),
+		Data:    filepath.Join(root, "events", "data", chunkID.BucketID()),
+		Index:   filepath.Join(root, "events", "index", chunkID.BucketID()),
+		Scratch: filepath.Join(root, "hot", "scratch"),
 	}
 	require.NoDirExists(t, dirs.Data)
 	require.NoDirExists(t, dirs.Index)

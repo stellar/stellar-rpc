@@ -139,14 +139,18 @@ func processChunk(ctx context.Context, chunkID chunk.ID, artifacts catalog.Artif
 		return fmt.Errorf("cold ingest chunk %s %s: %w", chunkID, artifacts, rerr)
 	}
 
-	// one-write:barrier — fsync each file and its dirents before the keys flip.
-	// BarrierNewFile always fsyncs the grandparent, so a bucket dir this freeze
-	// created is made durable too.
+	// one-write:barrier — fsync each file and its dirents, and the removal of the
+	// build's scratch, before the keys flip. BarrierNewFile always fsyncs the
+	// grandparent, so a bucket dir this freeze created is made durable too.
 	for _, kind := range kinds {
-		for _, path := range layout.ArtifactPaths(chunkID, kind) {
+		files, scratch := layout.ChunkPaths(chunkID, kind)
+		for _, path := range files {
 			if berr := durable.BarrierNewFile(path); berr != nil {
 				return fmt.Errorf("fsync barrier %s: %w", path, berr)
 			}
+		}
+		if berr := durable.FsyncParentDirs(scratch); berr != nil {
+			return fmt.Errorf("fsync barrier %s scratch: %w", kind, berr)
 		}
 	}
 
@@ -245,20 +249,20 @@ func resolveHotSource(
 }
 
 // tryHotSource handles the hot branch under a "ready" key: it opens the chunk's
-// shared hot DB read-only (never auto-healed) straight from its Layout path.
+// shared hot DB read-only (never auto-healed) straight from its Layout dirs.
 // used=true when present AND complete; used=false when present-but-incomplete
 // (staleness, caller falls through); err when a "ready" DB is absent or unopenable
 // — an ordinary run-failing error, detected lazily on the open.
 func tryHotSource(
 	state geometry.HotState, chunkID chunk.ID, cfg ProcessConfig,
 ) (ledgerbackend.LedgerStream, func() error, bool, error) {
-	dir := cfg.Catalog.Layout().HotChunkPath(chunkID)
+	dirs := cfg.Catalog.Layout().HotChunkDirs(chunkID)
 	// Open the chunk's shared multi-CF DB READ-ONLY via the single ready-open
 	// enforcement site: the freeze reads its ledgers to re-derive the cold artifacts
 	// and must never mutate it (the read-only open replays any un-synced WAL into
 	// memtables but persists nothing). An absent or gutted "ready" DB fails the open
 	// — fails the run, never auto-created.
-	hot, err := hotchunk.OpenReadyView(state, dir, chunkID, cfg.Catalog.Secret(), cfg.Logger)
+	hot, err := hotchunk.OpenReadyView(state, dirs, chunkID, cfg.Catalog.Secret(), cfg.Logger)
 	if err != nil {
 		return nil, nil, false, err
 	}

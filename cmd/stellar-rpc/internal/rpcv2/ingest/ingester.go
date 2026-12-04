@@ -72,7 +72,7 @@ func openColdChunk(dirs ColdDirs, chunkID chunk.ID, sink MetricSink, cfg Config)
 		cc.txhash = w
 	}
 	if cfg.Events {
-		if dirs.Events.Data == "" || dirs.Events.Index == "" {
+		if dirs.Events.Data == "" || dirs.Events.Index == "" || dirs.Events.Scratch == "" {
 			return fail(errors.New("ingest: events enabled but its ColdDirs path is empty"))
 		}
 		if len(cfg.EventsSecret) != stores.SecretLen {

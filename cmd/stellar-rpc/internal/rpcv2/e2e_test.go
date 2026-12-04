@@ -358,8 +358,10 @@ func TestE2E_DaemonLifecycle_FirstStartIngestFreezeLookupRestartPrune(t *testing
 		config.Config{Storage: config.StorageConfig{DataPath: dataDir}}.WithDefaults().ResolvePaths())
 	require.Eventually(t, func() bool {
 		for _, c := range []chunk.ID{c0, c1} {
-			if _, statErr := os.Stat(hotLayout.HotChunkPath(c)); !os.IsNotExist(statErr) {
-				return false
+			for _, dir := range hotLayout.HotChunkDirs(c).All() {
+				if _, statErr := os.Stat(dir); !os.IsNotExist(statErr) {
+					return false
+				}
 			}
 		}
 		return true
@@ -436,7 +438,7 @@ func TestE2E_DaemonLifecycle_FirstStartIngestFreezeLookupRestartPrune(t *testing
 	// writer closed (the same transient a production reader retries through).
 	var liveDB *hotchunk.DB
 	require.Eventually(t, func() bool {
-		db, oerr := hotchunk.Open(postCat.Layout().HotChunkPath(c2), c2, postCat.Secret(), silentLogger())
+		db, oerr := hotchunk.Open(postCat.Layout().HotChunkDirs(c2), c2, postCat.Secret(), silentLogger())
 		if oerr != nil {
 			return false
 		}
@@ -517,6 +519,7 @@ func TestE2E_DaemonLifecycle_FirstStartIngestFreezeLookupRestartPrune(t *testing
 	_, covOK, err := pruneCat.FrozenTxHashIndex(w0)
 	require.NoError(t, err)
 	assert.False(t, covOK, "chunk 0's window coverage is pruned ⇒ a chunk-0 hash read is not-found")
+	rpcv2test.RequireDiskMatchesCatalog(t, pruneCat)
 }
 
 // e2eReadCatalog opens a SEPARATE catalog handle on the daemon's data dir, with
@@ -528,7 +531,7 @@ func e2eReadCatalog(t *testing.T, dataDir string) (*catalog.Catalog, func()) {
 	paths := config.Config{Storage: config.StorageConfig{DataPath: dataDir}}.WithDefaults().ResolvePaths()
 	windows, err := geometry.NewTxHashIndexLayout(1) // matches chunksPerTxhashIndex = 1
 	require.NoError(t, err)
-	cat, err := catalog.Open(paths.Catalog, config.NewLayoutFromPaths(paths), windows, silentLogger())
+	cat, err := catalog.Open(paths.Catalog, config.NewLayoutFromPaths(paths).WithTxHashIndex(windows), silentLogger())
 	require.NoError(t, err)
 	return cat, func() { _ = cat.Close() }
 }

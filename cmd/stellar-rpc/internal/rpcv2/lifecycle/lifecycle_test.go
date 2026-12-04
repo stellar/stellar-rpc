@@ -135,7 +135,7 @@ func TestRunLifecycleTick_LiveHotChunksKeepsBusyHandle(t *testing.T) {
 	const c chunk.ID = 0
 	freezeKinds(t, cat, c, geometry.KindLedgers, geometry.KindEvents, geometry.KindTxHash)
 	freezeCoverage(t, cat, cat.TxHashIndexLayout().TxHashIndexID(c), c, c)
-	db, err := hotchunk.Open(cat.Layout().HotChunkPath(c), c, cat.Secret(), silentLogger())
+	db, err := hotchunk.Open(cat.Layout().HotChunkDirs(c), c, cat.Secret(), silentLogger())
 	require.NoError(t, err)
 	rpcv2test.IngestLedger(t, db, c.FirstLedger(), rpcv2test.ZeroTxLCMBytes(t, c.FirstLedger()))
 	require.NoError(t, cat.FlipHotReady(c))
@@ -232,6 +232,7 @@ func TestRunLifecycleTick_BoundaryFreezesRebuildsDiscards(t *testing.T) {
 	// Quiescence: re-running the tick produces no work. The fixture pins the
 	// frontier: chunk 0 durable, live chunk 1 empty ⇒ through = chunk 0's last ledger.
 	assertQuiescent(t, cfg, cat, chunk.ID(0).LastLedger())
+	rpcv2test.RequireDiskMatchesCatalog(t, cat)
 }
 
 // TestRunLifecycleTick_DiscardGatedOnIndexCoverage: a complete chunk whose cold
@@ -416,7 +417,7 @@ func TestDeferredDeletion_BusyHandleRetriedAcrossRuns(t *testing.T) {
 	const c chunk.ID = 0
 	freezeKinds(t, cat, c, geometry.KindLedgers, geometry.KindEvents, geometry.KindTxHash)
 	freezeCoverage(t, cat, cat.TxHashIndexLayout().TxHashIndexID(c), c, c)
-	db, err := hotchunk.Open(cat.Layout().HotChunkPath(c), c, cat.Secret(), silentLogger())
+	db, err := hotchunk.Open(cat.Layout().HotChunkDirs(c), c, cat.Secret(), silentLogger())
 	require.NoError(t, err)
 	rpcv2test.IngestLedger(t, db, c.FirstLedger(), rpcv2test.ZeroTxLCMBytes(t, c.FirstLedger()))
 	require.NoError(t, cat.FlipHotReady(c))
@@ -455,7 +456,9 @@ func TestDeferredDeletion_BusyHandleRetriedAcrossRuns(t *testing.T) {
 	hs, err := cat.HotState(c)
 	require.NoError(t, err)
 	require.Equal(t, geometry.HotTransient, hs, "the demoted key survives the busy destroy")
-	require.DirExists(t, cat.Layout().HotChunkPath(c), "the dir survives the busy destroy")
+	for _, dir := range cat.Layout().HotChunkDirs(c).All() {
+		require.DirExists(t, dir, "the dir survives the busy destroy")
+	}
 
 	// The reader drains; run 2's scan re-collects the transient key and its
 	// destroy closes the retained handle and finishes the removal.
@@ -474,5 +477,7 @@ func TestDeferredDeletion_BusyHandleRetriedAcrossRuns(t *testing.T) {
 	has, err := hotKeyExists(cat, c)
 	require.NoError(t, err)
 	assert.False(t, has, "the key is gone")
-	require.NoDirExists(t, cat.Layout().HotChunkPath(c), "the dir is gone")
+	for _, dir := range cat.Layout().HotChunkDirs(c).All() {
+		require.NoDirExists(t, dir, "the dir is gone")
+	}
 }

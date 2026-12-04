@@ -22,8 +22,10 @@ import (
 func seedReadyHotChunk(t *testing.T, cat *catalog.Catalog, c chunk.ID, top uint32) {
 	t.Helper()
 	require.NoError(t, cat.PutHotTransient(c))
+	dirs := cat.Layout().HotChunkDirs(c)
 	store, err := rocksdb.New(rocksdb.Config{
-		Path:           cat.Layout().HotChunkPath(c),
+		Path:           dirs.DB,
+		WalDir:         dirs.WAL,
 		ColumnFamilies: hotchunk.ColumnFamilies(),
 		Logger:         silentLogger(),
 	})

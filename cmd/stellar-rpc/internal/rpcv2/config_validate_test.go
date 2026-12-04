@@ -2,6 +2,8 @@ package rpcv2
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -17,6 +19,7 @@ import (
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/catalog"
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/chunk"
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/config"
+	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/geometry"
 )
 
 // wantNanosecondHint is the fragment every sub-millisecond-duration rejection
@@ -461,6 +464,37 @@ func TestValidateConfig_FirstStartPinsEarliest(t *testing.T) {
 	el, ok, _ := cat.EarliestLedger()
 	require.True(t, ok)
 	assert.Equal(t, uint32(chunk.FirstLedgerSeq), el)
+}
+
+// A first start beside an earlier start's data is what an unmounted catalog
+// volume looks like, so it refuses. Files that aren't RPC's don't count.
+func TestValidateConfig_FirstStartRefusesEarlierData(t *testing.T) {
+	for name, path := range map[string]func(geometry.Layout) string{
+		"ledger pack":  func(layout geometry.Layout) string { return layout.LedgerPackPath(5) },
+		"hot DB":       func(layout geometry.Layout) string { return layout.HotChunkDirs(5).DB },
+		"hot DB's WAL": func(layout geometry.Layout) string { return layout.HotChunkDirs(5).WAL },
+	} {
+		t.Run(name, func(t *testing.T) {
+			cat, _ := testCatalog(t)
+			existing := path(cat.Layout())
+			require.NoError(t, os.MkdirAll(filepath.Dir(existing), 0o755))
+			require.NoError(t, os.WriteFile(existing, nil, 0o600))
+			_, err := callValidate(t, validCfg(4, 3, "genesis"), cat, downTip())
+			require.ErrorContains(t, err, "mount the catalog's volume")
+			_, pinned, err := cat.EarliestLedger()
+			require.NoError(t, err)
+			require.False(t, pinned)
+		})
+	}
+	t.Run("other files", func(t *testing.T) {
+		cat, _ := testCatalog(t)
+		roots := cat.Layout().Roots()
+		for _, root := range []string{roots.Ledgers, roots.Hot, roots.HotWAL} {
+			require.NoError(t, os.MkdirAll(filepath.Join(root, "lost+found"), 0o755))
+		}
+		_, err := callValidate(t, validCfg(4, 3, "genesis"), cat, downTip())
+		require.NoError(t, err)
+	})
 }
 
 // ---------------------------------------------------------------------------

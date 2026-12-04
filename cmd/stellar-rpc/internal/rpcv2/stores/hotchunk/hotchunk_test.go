@@ -21,6 +21,7 @@ import (
 	"github.com/stellar/go-stellar-sdk/xdr"
 
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/chunk"
+	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/geometry"
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/rocksdb"
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/stores"
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/stores/event"
@@ -55,7 +56,7 @@ func ingestRaw(t *testing.T, db *DB, seq uint32, raw []byte) (LedgerReport, erro
 // openTestDB opens a fresh hot DB bound to chunk 0 (every test uses chunk 0).
 func openTestDB(t *testing.T) *DB {
 	t.Helper()
-	db, err := Open(t.TempDir(), chunk.ID(0), testCatalogSecret, silentLogger())
+	db, err := Open(tempDirs(t), chunk.ID(0), testCatalogSecret, silentLogger())
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = db.Close() })
 	return db
@@ -78,7 +79,7 @@ func assertWriteItems(t *testing.T, rep LedgerReport, txhash int) {
 // at the config-construction seam because grocksdb options can't be read back
 // off a live DB.
 func TestConfig_PerCFOptionRouting(t *testing.T) {
-	perCF := config(t.TempDir(), silentLogger(), false, false).PerCFOptions
+	perCF := config(tempDirs(t), silentLogger(), false, false).PerCFOptions
 
 	txCF := txhash.CFNames()[0]
 	assert.Equal(t, 12, perCF[txCF].BloomFilterBitsPerKey, "txhash CF keeps its bloom")
@@ -102,7 +103,7 @@ func TestConfig_PerCFOptionRouting(t *testing.T) {
 }
 
 func TestConfig_DBWideTuningStaysShared(t *testing.T) {
-	tuning := config(t.TempDir(), silentLogger(), false, false).Tuning
+	tuning := config(tempDirs(t), silentLogger(), false, false).Tuning
 	assert.Equal(t, 512, tuning.BlockCacheMB)
 	assert.Equal(t, 1024, tuning.MaxTotalWalSizeMB)
 	assert.Equal(t, 8, tuning.MaxBackgroundJobs)
@@ -110,10 +111,13 @@ func TestConfig_DBWideTuningStaysShared(t *testing.T) {
 }
 
 func TestOpen_ValidatesInputs(t *testing.T) {
-	_, err := Open("", chunk.ID(0), testCatalogSecret, silentLogger())
+	_, err := Open(geometry.HotDirs{}, chunk.ID(0), testCatalogSecret, silentLogger())
 	require.ErrorIs(t, err, stores.ErrInvalidConfig)
 
-	_, err = Open(t.TempDir(), chunk.ID(0), testCatalogSecret, nil)
+	_, err = Open(geometry.HotDirs{DB: t.TempDir()}, chunk.ID(0), testCatalogSecret, silentLogger())
+	require.ErrorIs(t, err, stores.ErrInvalidConfig)
+
+	_, err = Open(tempDirs(t), chunk.ID(0), testCatalogSecret, nil)
 	require.ErrorIs(t, err, stores.ErrInvalidConfig)
 }
 
@@ -230,9 +234,9 @@ func TestIngestLedger_RejectedLedgerPersistsNothingAcrossAnyCF(t *testing.T) {
 func TestIngestLedger_MidBatchCommitFailurePersistsNothing(t *testing.T) {
 	chunkID := chunk.ID(0)
 	first := chunkID.FirstLedger()
-	dir := t.TempDir()
+	dirs := tempDirs(t)
 
-	db, err := Open(dir, chunkID, testCatalogSecret, silentLogger())
+	db, err := Open(dirs, chunkID, testCatalogSecret, silentLogger())
 	require.NoError(t, err)
 
 	// Commit one good ledger so there is a known last committed seq, then close the DB.
@@ -242,7 +246,7 @@ func TestIngestLedger_MidBatchCommitFailurePersistsNothing(t *testing.T) {
 	require.NoError(t, db.Close())
 
 	// Reopen and confirm the last committed seq survived (sync=true durability).
-	db2, err := Open(dir, chunkID, testCatalogSecret, silentLogger())
+	db2, err := Open(dirs, chunkID, testCatalogSecret, silentLogger())
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = db2.Close() })
 
@@ -260,7 +264,7 @@ func TestIngestLedger_MidBatchCommitFailurePersistsNothing(t *testing.T) {
 
 	// Reopen a third time: the failed ledger left NO trace in any CF, and the
 	// last committed seq is still the last good seq.
-	db3, err := Open(dir, chunkID, testCatalogSecret, silentLogger())
+	db3, err := Open(dirs, chunkID, testCatalogSecret, silentLogger())
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = db3.Close() })
 
@@ -442,16 +446,16 @@ func TestIngestLedger_EventlessTxStillIndexesHash(t *testing.T) {
 func TestReopen_RecoversEventsState(t *testing.T) {
 	chunkID := chunk.ID(0)
 	first := chunkID.FirstLedger()
-	dir := t.TempDir()
+	dirs := tempDirs(t)
 
-	db, err := Open(dir, chunkID, testCatalogSecret, silentLogger())
+	db, err := Open(dirs, chunkID, testCatalogSecret, silentLogger())
 	require.NoError(t, err)
 	raw, _, _ := lcmWithEvent(t, first)
 	_, err = ingestRaw(t, db, first, raw)
 	require.NoError(t, err)
 	require.NoError(t, db.Close())
 
-	db2, err := Open(dir, chunkID, testCatalogSecret, silentLogger())
+	db2, err := Open(dirs, chunkID, testCatalogSecret, silentLogger())
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = db2.Close() })
 	assert.Equal(t, uint32(1), eventCount(t, db2.Events()), "warmup recovered the events offsets")
@@ -480,13 +484,13 @@ func lcmWithEvents(t *testing.T, seq uint32, n int) []byte {
 func TestIngestLedger_FailedApplyIsCommitted(t *testing.T) {
 	chunkID := chunk.ID(0)
 	first := chunkID.FirstLedger()
-	dir := t.TempDir()
-	db, err := Open(dir, chunkID, testCatalogSecret, silentLogger())
+	dirs := tempDirs(t)
+	db, err := Open(dirs, chunkID, testCatalogSecret, silentLogger())
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = db.Close() })
 	// A file where the events index wants its load directory makes every
 	// seal fail.
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "loading"), nil, 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(dirs.DB, "loading"), nil, 0o600))
 
 	// The first ledger fills index slab 0, whose seal fails; the second
 	// reaches the next slab boundary and learns of it.
@@ -512,10 +516,10 @@ func TestIngestLedger_FailedApplyIsCommitted(t *testing.T) {
 func TestOpenReadOnly_ReadsCommittedAndRejectsWrites(t *testing.T) {
 	chunkID := chunk.ID(0)
 	first := chunkID.FirstLedger()
-	dir := t.TempDir()
+	dirs := tempDirs(t)
 
 	// Writer: ingest two ledgers, then close (flushes the WAL into SST).
-	db, err := Open(dir, chunkID, testCatalogSecret, silentLogger())
+	db, err := Open(dirs, chunkID, testCatalogSecret, silentLogger())
 	require.NoError(t, err)
 	for _, seq := range []uint32{first, first + 1} {
 		_, ierr := ingestRaw(t, db, seq, zeroTxLCM(t, seq))
@@ -524,7 +528,7 @@ func TestOpenReadOnly_ReadsCommittedAndRejectsWrites(t *testing.T) {
 	require.NoError(t, db.Close())
 
 	// Reader: a read-only open sees the committed frontier; Close must not flush.
-	ro, err := OpenReadOnly(dir, chunkID, testCatalogSecret, silentLogger())
+	ro, err := OpenReadOnly(dirs, chunkID, testCatalogSecret, silentLogger())
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, ro.Close()) })
 
@@ -547,10 +551,10 @@ func TestOpenReadOnly_ReadsCommittedAndRejectsWrites(t *testing.T) {
 func TestOpenReadOnly_SkipsEventsWarmup(t *testing.T) {
 	chunkID := chunk.ID(0)
 	first := chunkID.FirstLedger()
-	dir := t.TempDir()
+	dirs := tempDirs(t)
 
 	// Writer: ingest two ledgers, capture the exact wire bytes, then close.
-	db, err := Open(dir, chunkID, testCatalogSecret, silentLogger())
+	db, err := Open(dirs, chunkID, testCatalogSecret, silentLogger())
 	require.NoError(t, err)
 	want := map[uint32][]byte{}
 	for _, seq := range []uint32{first, first + 1} {
@@ -565,18 +569,18 @@ func TestOpenReadOnly_SkipsEventsWarmup(t *testing.T) {
 	// read of the index's last key rejects it; a read-only open never looks.
 	// Written through a bare read-write open of the same multi-CF DB, closed
 	// to free the LOCK.
-	raw, err := rocksdb.New(config(dir, silentLogger(), false, true))
+	raw, err := rocksdb.New(config(dirs, silentLogger(), false, true))
 	require.NoError(t, err)
 	require.NoError(t, raw.Put(event.IndexCF, []byte("bad"), nil))
 	require.NoError(t, raw.Close())
 
 	// Read-WRITE open warms → the poisoned index row fails the scan.
-	_, werr := OpenExisting(dir, chunkID, testCatalogSecret, silentLogger())
+	_, werr := OpenExisting(dirs, chunkID, testCatalogSecret, silentLogger())
 	require.ErrorContains(t, werr, "events_index key length",
 		"a read-write open must run the events warmup scan and reject the poison")
 
 	// Read-only open skips the warmup → opens clean despite the poison.
-	ro, err := OpenReadOnly(dir, chunkID, testCatalogSecret, silentLogger())
+	ro, err := OpenReadOnly(dirs, chunkID, testCatalogSecret, silentLogger())
 	require.NoError(t, err, "read-only open must skip the events warmup and ignore the poison")
 	t.Cleanup(func() { require.NoError(t, ro.Close()) })
 
@@ -606,7 +610,7 @@ func TestOpenReadOnly_SkipsEventsWarmup(t *testing.T) {
 // rocksdb.ErrStoreClosed.
 func TestIngestLedger_ClosedDBFails(t *testing.T) {
 	chunkID := chunk.ID(0)
-	db, err := Open(t.TempDir(), chunkID, testCatalogSecret, silentLogger())
+	db, err := Open(tempDirs(t), chunkID, testCatalogSecret, silentLogger())
 	require.NoError(t, err)
 	require.NoError(t, db.Close())
 
@@ -773,4 +777,10 @@ func TestPhaseString_MetricLabels(t *testing.T) {
 		assert.Equal(t, want[p], p.String(), "phase %d", p)
 	}
 	assert.Equal(t, "unknown", NumPhases.String())
+}
+
+// tempDirs are a fresh hot DB's two directories.
+func tempDirs(t *testing.T) geometry.HotDirs {
+	t.Helper()
+	return geometry.NewLayout(t.TempDir()).HotChunkDirs(0)
 }

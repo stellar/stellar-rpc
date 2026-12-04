@@ -5,6 +5,7 @@ package rocksdb
 
 import (
 	"bytes"
+	"cmp"
 	"errors"
 	"fmt"
 	"iter"
@@ -76,6 +77,13 @@ type Config struct {
 	// Created (with parents) by New if missing.
 	Path string
 
+	// WalDir, if set, is where the store's WAL goes, so the writes every commit
+	// waits on can sit on another volume than Path, which keeps the data files,
+	// the MANIFEST and RocksDB's other files. Every open of the store must pass
+	// the same value: an open that looks for the WAL elsewhere misses the
+	// writes it holds.
+	WalDir string
+
 	// ColumnFamilies — full CF list, fixed for the store's lifetime.
 	// nil or [] means default-CF only. "default" is implicitly added
 	// if the caller leaves it out. Empty string at the call site
@@ -106,10 +114,8 @@ type Config struct {
 	// MustExist opens read-WRITE but with create-if-missing OFF, so opening a
 	// missing or gutted DB fails instead of silently fabricating a fresh empty one
 	// — the "never auto-heal" hot-DB open under a "ready" key, a DB the filesystem
-	// should already hold. (RocksDB's env layer may still leave a stub leaf dir with
-	// a LOG file behind on the failed open; correctness holds — every retry still
-	// fails on the missing CURRENT — but no usable DB is created.) Ignored when
-	// ReadOnly is set (read-only never creates regardless).
+	// should already hold. Ignored when ReadOnly is set (read-only never creates
+	// regardless).
 	MustExist bool
 }
 
@@ -692,17 +698,30 @@ func (s *Store) constructAndOpen() error {
 	if err != nil {
 		return fmt.Errorf("rocksdb: canonicalize path %s: %w", s.cfg.Path, err)
 	}
-	// Read-only and must-exist opens require a pre-existing DB; neither creates
-	// the directory. Only a plain read-write open (create-if-missing) does.
-	if !s.cfg.ReadOnly && !s.cfg.MustExist {
-		if err := os.MkdirAll(abs, dirPerm); err != nil {
-			return fmt.Errorf("mkdir %s: %w", abs, err)
+	walPath := cmp.Or(s.cfg.WalDir, s.cfg.Path)
+	walDir, err := filepath.Abs(walPath)
+	if err != nil {
+		return fmt.Errorf("rocksdb: canonicalize path %s: %w", walPath, err)
+	}
+	creating := !s.cfg.ReadOnly && !s.cfg.MustExist
+	// Only a plain read-write open (create-if-missing) creates directories.
+	// Read-only and must-exist opens require the DB to exist, and a missing
+	// directory fails them instead of RocksDB recreating it, say on an
+	// unmounted volume's mount point.
+	for _, dir := range []string{abs, walDir} {
+		if creating {
+			err = os.MkdirAll(dir, dirPerm)
+		} else {
+			_, err = os.Stat(dir)
+		}
+		if err != nil {
+			return fmt.Errorf("rocksdb: open %s: %w", dir, err)
 		}
 	}
 
 	cfNames := resolveCFNames(s.cfg)
 	opts := grocksdb.NewDefaultOptions()
-	if !s.cfg.ReadOnly && !s.cfg.MustExist {
+	if creating {
 		opts.SetCreateIfMissing(true)
 		opts.SetCreateIfMissingColumnFamilies(true)
 	}
@@ -713,6 +732,7 @@ func (s *Store) constructAndOpen() error {
 	}
 
 	s.applyTuning(opts, cfNames, cfOpts)
+	opts.SetWalDir(walDir)
 
 	start := time.Now()
 	var (
@@ -769,7 +789,7 @@ func (s *Store) constructAndOpen() error {
 	s.wo.DisableWAL(false)
 	s.wo.SetSync(true)
 
-	logOpenState(s.cfg.Logger, abs, s, elapsed)
+	logOpenState(s.cfg.Logger, abs, walDir, s, elapsed)
 	return nil
 }
 
@@ -888,13 +908,13 @@ func (s *Store) applySharedTableOptions(cfNames []string, cfOpts []*grocksdb.Opt
 // logOpenState emits one Info line summarizing on-disk state and
 // open elapsed. Diagnoses slow restarts: big WAL → replay; high L0
 // → pending compaction; large memtable → crash with unflushed data.
-func logOpenState(log *supportlog.Entry, abs string, s *Store, elapsed time.Duration) {
+func logOpenState(log *supportlog.Entry, abs, walDir string, s *Store, elapsed time.Duration) {
 	// These are per-CF properties; a DB-level GetProperty resolves against the
 	// always-empty default CF, so sum each across every CF instead.
 	memtable := s.sumUintPropertyCF("rocksdb.cur-size-active-mem-table")
 	l0Count := s.sumUintPropertyCF("rocksdb.num-files-at-level0")
 	sstSize := s.sumUintPropertyCF("rocksdb.total-sst-files-size")
-	walSize := walDirSize(abs) // DB-level: one WAL spans all CFs.
+	walSize := walDirSize(walDir) // DB-level: one WAL spans all CFs.
 
 	log.Infof(
 		"[ROCKSDB:OPEN] path=%s elapsed=%s WAL size=%s L0 file count=%d data size=%s memtable size=%s",

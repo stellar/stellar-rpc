@@ -36,11 +36,11 @@ import (
 //     regress the last-committed ledger). The open failure fails the run: a
 //     transient self-heals on the orchestrator's restart, genuine loss becomes
 //     a crash-loop with the wrapped context.
-//   - "transient" or absent: wipe any leftover dir and create fresh
+//   - "transient" or absent: wipe any leftover dirs and create fresh
 //     (transient -> fsync dir+parent -> ready), so a crash mid-create can't
 //     fabricate a "ready but DB gone" open failure above.
 func openHotDBForChunk(cat *catalog.Catalog, chunkID chunk.ID, logger *supportlog.Entry) (*hotchunk.DB, error) {
-	dir := cat.Layout().HotChunkPath(chunkID)
+	dirs := cat.Layout().HotChunkDirs(chunkID)
 
 	state, err := cat.HotState(chunkID)
 	if err != nil {
@@ -49,7 +49,7 @@ func openHotDBForChunk(cat *catalog.Catalog, chunkID chunk.ID, logger *supportlo
 
 	if state == geometry.HotReady {
 		// OpenReadyWrite is the single ready-open enforcement site.
-		return hotchunk.OpenReadyWrite(state, dir, chunkID, cat.Secret(), logger)
+		return hotchunk.OpenReadyWrite(state, dirs, chunkID, cat.Secret(), logger)
 	}
 
 	// The create bracket: BeginHotCreate wipes + marks transient; FinishHotCreate
@@ -57,7 +57,7 @@ func openHotDBForChunk(cat *catalog.Catalog, chunkID chunk.ID, logger *supportlo
 	if beginErr := cat.BeginHotCreate(chunkID); beginErr != nil {
 		return nil, beginErr
 	}
-	db, openErr := hotchunk.Open(dir, chunkID, cat.Secret(), logger)
+	db, openErr := hotchunk.Open(dirs, chunkID, cat.Secret(), logger)
 	if openErr != nil {
 		return nil, fmt.Errorf("create hot DB chunk %s: %w", chunkID, openErr)
 	}

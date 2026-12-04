@@ -86,11 +86,12 @@ func dbTuning() rocksdb.Tuning {
 // config builds the shared store's rocksdb.Config: the DB-wide dbTuning plus
 // the per-CF options merged from every facade — each CF keeps its
 // pre-unification standalone tuning; the ledgers CF rides on RocksDB defaults.
-func config(path string, logger *supportlog.Entry, readOnly, mustExist bool) rocksdb.Config {
+func config(dirs geometry.HotDirs, logger *supportlog.Entry, readOnly, mustExist bool) rocksdb.Config {
 	perCF := event.CFOptions()
 	maps.Copy(perCF, txhash.CFOptions())
 	return rocksdb.Config{
-		Path:           path,
+		Path:           dirs.DB,
+		WalDir:         dirs.WAL,
 		ColumnFamilies: ColumnFamilies(),
 		Logger:         logger,
 		Tuning:         dbTuning(),
@@ -105,8 +106,8 @@ func config(path string, logger *supportlog.Entry, readOnly, mustExist bool) roc
 // any facade-construction failure the shared store is closed before returning.
 // catalogSecret is the catalog's secret, from which the events index derives the
 // chunk's cold index secret; every opener takes it.
-func Open(path string, chunkID chunk.ID, catalogSecret [32]byte, logger *supportlog.Entry) (*DB, error) {
-	return open(path, chunkID, catalogSecret, logger, false, false)
+func Open(dirs geometry.HotDirs, chunkID chunk.ID, catalogSecret [32]byte, logger *supportlog.Entry) (*DB, error) {
+	return open(dirs, chunkID, catalogSecret, logger, false, false)
 }
 
 // OpenExisting opens an EXISTING hot DB read-WRITE with create-if-missing OFF —
@@ -114,8 +115,10 @@ func Open(path string, chunkID chunk.ID, catalogSecret [32]byte, logger *support
 // A missing or gutted DB fails the open instead of silently fabricating a fresh
 // empty one (the "never auto-heal" rule); the caller treats that failure as an
 // ordinary run-failing error.
-func OpenExisting(path string, chunkID chunk.ID, catalogSecret [32]byte, logger *supportlog.Entry) (*DB, error) {
-	return open(path, chunkID, catalogSecret, logger, false, true)
+func OpenExisting(
+	dirs geometry.HotDirs, chunkID chunk.ID, catalogSecret [32]byte, logger *supportlog.Entry,
+) (*DB, error) {
+	return open(dirs, chunkID, catalogSecret, logger, false, true)
 }
 
 // OpenReadOnly opens an EXISTING hot DB read-only — the freeze source's view AND
@@ -134,26 +137,28 @@ func OpenExisting(path string, chunkID chunk.ID, catalogSecret [32]byte, logger 
 // Close (#834). The skip is enforced structurally: a read-only DB has no events
 // facade, so Events() panics and IngestLedger errors rather than serving a cold,
 // unwarmed surface.
-func OpenReadOnly(path string, chunkID chunk.ID, catalogSecret [32]byte, logger *supportlog.Entry) (*DB, error) {
-	return open(path, chunkID, catalogSecret, logger, true, false)
+func OpenReadOnly(
+	dirs geometry.HotDirs, chunkID chunk.ID, catalogSecret [32]byte, logger *supportlog.Entry,
+) (*DB, error) {
+	return open(dirs, chunkID, catalogSecret, logger, true, false)
 }
 
 // OpenReadyWrite opens a "ready" chunk's hot DB read-WRITE — ingestion's handle
 // for a resumed chunk (OpenExisting underneath). openReady enforces the ready-open
 // rule.
 func OpenReadyWrite(
-	state geometry.HotState, path string, chunkID chunk.ID, catalogSecret [32]byte, logger *supportlog.Entry,
+	state geometry.HotState, dirs geometry.HotDirs, chunkID chunk.ID, catalogSecret [32]byte, logger *supportlog.Entry,
 ) (*DB, error) {
-	return openReady(state, path, chunkID, catalogSecret, logger, false)
+	return openReady(state, dirs, chunkID, catalogSecret, logger, false)
 }
 
 // OpenReadyView opens a "ready" chunk's hot DB read-only — the freeze source's
 // and the last-committed refiner's view (OpenReadOnly underneath). openReady
 // enforces the ready-open rule.
 func OpenReadyView(
-	state geometry.HotState, path string, chunkID chunk.ID, catalogSecret [32]byte, logger *supportlog.Entry,
+	state geometry.HotState, dirs geometry.HotDirs, chunkID chunk.ID, catalogSecret [32]byte, logger *supportlog.Entry,
 ) (*DB, error) {
-	return openReady(state, path, chunkID, catalogSecret, logger, true)
+	return openReady(state, dirs, chunkID, catalogSecret, logger, true)
 }
 
 // openReady is the single enforcement site for the "ready key ⇒ must-exist,
@@ -164,7 +169,7 @@ func OpenReadyView(
 // the open — never auto-healed into a fresh empty one — wrapped in the uniform
 // won't-open error so every ready-open site reports it identically.
 func openReady(
-	state geometry.HotState, path string, chunkID chunk.ID, catalogSecret [32]byte, logger *supportlog.Entry,
+	state geometry.HotState, dirs geometry.HotDirs, chunkID chunk.ID, catalogSecret [32]byte, logger *supportlog.Entry,
 	readOnly bool,
 ) (*DB, error) {
 	if state != geometry.HotReady {
@@ -175,7 +180,7 @@ func openReady(
 	if readOnly {
 		openFn = OpenReadOnly
 	}
-	db, err := openFn(path, chunkID, catalogSecret, logger)
+	db, err := openFn(dirs, chunkID, catalogSecret, logger)
 	if err != nil {
 		return nil, fmt.Errorf("chunk %s is %q but its hot DB won't open: %w", chunkID, geometry.HotReady, err)
 	}
@@ -183,15 +188,15 @@ func openReady(
 }
 
 func open(
-	path string, chunkID chunk.ID, catalogSecret [32]byte, logger *supportlog.Entry, readOnly, mustExist bool,
+	dirs geometry.HotDirs, chunkID chunk.ID, catalogSecret [32]byte, logger *supportlog.Entry, readOnly, mustExist bool,
 ) (*DB, error) {
-	if path == "" {
+	if dirs.DB == "" || dirs.WAL == "" {
 		return nil, stores.ErrInvalidConfig
 	}
 	if logger == nil {
 		return nil, stores.ErrInvalidConfig
 	}
-	store, err := rocksdb.New(config(path, logger, readOnly, mustExist))
+	store, err := rocksdb.New(config(dirs, logger, readOnly, mustExist))
 	if err != nil {
 		return nil, fmt.Errorf("open chunk %s: %w", chunkID, err)
 	}
