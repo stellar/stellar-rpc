@@ -192,6 +192,9 @@ func legacyParseTransaction(lcm xdr.LedgerCloseMeta, ingestTx ingest.LedgerTrans
 	tx.Successful = ingestTx.Result.Successful()
 	tx.Ledger = store.LedgerInfo{Sequence: lcm.LedgerSequence(), CloseTime: lcm.LedgerCloseTime()}
 	tx.TransactionHash = ingestTx.Result.TransactionHash.HexString()
+	if pair, ok := ingestTx.Result.Result.Result.GetInnerResultPair(); ok {
+		tx.InnerTransactionHash = pair.TransactionHash.HexString()
+	}
 
 	if tx.Result, err = ingestTx.Result.Result.MarshalBinary(); err != nil {
 		return tx, err
@@ -696,17 +699,18 @@ func TestTransactionInfo_FieldMapping(t *testing.T) {
 	opEventA, opEventB := symEvent("OPERATION_A"), symEvent("OPERATION_B")
 
 	tx := store.Transaction{
-		TransactionHash:   "deadbeef",
-		Result:            marshal(&result),
-		Meta:              marshal(&meta),
-		Envelope:          marshal(&envelope),
-		Events:            []xdr.DiagnosticEventView{marshal(&diagnostic)},
-		TransactionEvents: []xdr.TransactionEventView{marshal(&txEvent)},
-		ContractEvents:    [][]xdr.ContractEventView{{marshal(&opEventA)}, {marshal(&opEventB)}},
-		FeeBump:           true,
-		ApplicationOrder:  7,
-		Successful:        true,
-		Ledger:            store.LedgerInfo{Sequence: 4242, CloseTime: 987},
+		TransactionHash:      "deadbeef",
+		InnerTransactionHash: "cafe",
+		Result:               marshal(&result),
+		Meta:                 marshal(&meta),
+		Envelope:             marshal(&envelope),
+		Events:               []xdr.DiagnosticEventView{marshal(&diagnostic)},
+		TransactionEvents:    []xdr.TransactionEventView{marshal(&txEvent)},
+		ContractEvents:       [][]xdr.ContractEventView{{marshal(&opEventA)}, {marshal(&opEventB)}},
+		FeeBump:              true,
+		ApplicationOrder:     7,
+		Successful:           true,
+		Ledger:               store.LedgerInfo{Sequence: 4242, CloseTime: 987},
 	}
 
 	// Every byte source distinct, so any crossed assignment below changes an
@@ -729,6 +733,8 @@ func TestTransactionInfo_FieldMapping(t *testing.T) {
 		require.Equal(t, "deadbeef", got.TransactionHash)
 		require.Equal(t, int32(7), got.ApplicationOrder)
 		require.True(t, got.FeeBump)
+		require.Equal(t, "deadbeef", got.FeeBumpTransactionHash)
+		require.Equal(t, "cafe", got.InnerTransactionHash)
 		require.Equal(t, uint32(4242), got.Ledger)
 		require.Equal(t, int64(987), got.LedgerCloseTime)
 		require.Equal(t, protocol.TransactionStatusSuccess, got.Status)
