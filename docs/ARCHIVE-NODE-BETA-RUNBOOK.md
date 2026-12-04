@@ -81,7 +81,7 @@ Paths in this file are paths inside the container (see the `-v` mounts in [5.3](
 ```toml
 [storage]
 # Data directory for RocksDB, flat files, and Captive Core scratch space. Must be on NVMe.
-default_data_dir = "/data"
+data_path = "/data"
 
 [service]
 endpoint       = "0.0.0.0:8000"  # JSON-RPC endpoint (Binds 0.0.0.0 for Docker forwarding)
@@ -94,8 +94,8 @@ type = "S3"                     # "S3" or "GCS"
 destination_bucket_path = "aws-public-blockchain/v1.1/stellar/ledgers/pubnet"
 region                  = "us-east-2" # AWS region hosting the public data lake bucket
 
-[ingestion]
-captive_core_config  = "/config/captive-core.toml"
+[captive_core]
+config_path          = "/config/captive-core.toml"
 history_archive_urls = [
   "https://history.stellar.org/prd/core-live/core_live_001",
   "https://history.stellar.org/prd/core-live/core_live_002",
@@ -103,19 +103,19 @@ history_archive_urls = [
 ]
 ```
 
-**Retention** defaults to full history. Leave the `[retention]` section at its defaults.
+**Retention** defaults to full history. Leave the `[history]` section at its defaults.
 
-**Splitting storage across disks (optional):** By default, the node keeps all of its data under `default_data_dir`. If a single NVMe volume is too small for full history, you can put one of the two large stores (`ledgers` or `events`) on a second NVMe volume. The stores are:
+**Splitting storage across disks (optional):** By default, the node keeps all of its data under `data_path`. If a single NVMe volume is too small for full history, you can put one of the two large stores (`ledgers` or `events`) on a second NVMe volume. The stores are:
 
 | Store key | Default path | What it holds |
 |---|---|---|
-| `catalog` | `{default_data_dir}/catalog/rocksdb` | The node's record of which chunks it holds and their state (small) |
-| `ledgers` | `{default_data_dir}/ledgers` | Ledger data for completed chunks (large) |
-| `events` | `{default_data_dir}/events/data` | Event data for completed chunks (large) |
-| `events_index` | `{default_data_dir}/events/index` | Indexes for event queries |
-| `txhash_raw` | `{default_data_dir}/txhash/raw` | Temporary files used to build the transaction-hash indexes |
-| `txhash_index` | `{default_data_dir}/txhash/index` | Indexes for looking up transactions by hash |
-| `hot` | `{default_data_dir}/hot` | The hot tier: one RocksDB database per chunk not yet moved to flat files |
+| `catalog` | `{data_path}/catalog/rocksdb` | The node's record of which chunks it holds and their state (small) |
+| `ledgers` | `{data_path}/ledgers` | Ledger data for completed chunks (large) |
+| `events` | `{data_path}/events/data` | Event data for completed chunks (large) |
+| `events_index` | `{data_path}/events/index` | Indexes for event queries |
+| `txhashes` | `{data_path}/txhash/raw` | Temporary files used to build the transaction-hash indexes |
+| `txhash_index` | `{data_path}/txhash/index` | Indexes for looking up transactions by hash |
+| `hot` | `{data_path}/hot` | The hot tier: one RocksDB database per chunk not yet moved to flat files |
 
 To put a store on a different volume, set its key inside `[storage]`. Mount that volume into the container with another `-v` flag, and use the container path in the key.
 
@@ -123,7 +123,7 @@ For example, with a second NVMe volume mounted on the host at `/mnt/nvme2`, this
 
 ```toml
 [storage]
-default_data_dir = "/data"
+data_path = "/data"
 ledgers          = "/data2/ledgers"
 ```
 

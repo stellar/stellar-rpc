@@ -69,16 +69,16 @@ func newJSONRPCHandler(cfg config.Config, p handlerParams) jsonrpc.Handler {
 		}
 	}
 
-	xdr2json.SetMaxOutputBytes(deref(cfg.Service.MaxJSONConversionBytes))
+	xdr2json.SetMaxOutputBytes(uint(deref(cfg.Service.MaxJSONConversionBytes)))
 	return jsonrpc.NewHandler(jsonrpc.Params{
 		Daemon:                p.daemon,
 		Logger:                p.logger,
 		Specs:                 specs,
-		GlobalQueueLimit:      deref(cfg.Service.MaxConcurrentRequests),
+		GlobalQueueLimit:      deref(cfg.Service.RequestBacklogGlobalQueueLimit),
 		GlobalDurationWarning: deref(cfg.Service.RequestExecutionWarningThreshold),
 		GlobalDurationLimit:   deref(cfg.Service.MaxRequestExecutionDuration),
 		MaxRequestBatchSize:   deref(cfg.Service.MaxRequestBatchSize),
-		MaxTotalResponseBytes: deref(cfg.Service.MaxTotalResponseBytes),
+		MaxTotalResponseBytes: uint(deref(cfg.Service.MaxTotalResponseBytes)),
 	})
 }
 
@@ -97,9 +97,9 @@ func buildHandlerSpecs(cfg config.Config, p handlerParams) []jsonrpc.HandlerSpec
 			FeeStats:          p.feeWindows,
 
 			GetEventsHandler: eventsapi.NewV1Handler(eventsapi.Limits{
-				MaxLimit:         deref(m.GetEvents.MaxItemsPerResponse),
-				DefaultLimit:     deref(m.GetEvents.DefaultItemsPerResponse),
-				MaxResponseBytes: deref(cfg.Service.MaxResponseBytes),
+				MaxLimit:         deref(m.GetEvents.MaxLimit),
+				DefaultLimit:     deref(m.GetEvents.DefaultLimit),
+				MaxResponseBytes: uint(deref(cfg.Service.MaxResponseBytes)),
 			}, p.logger),
 			VersionInfo: methods.VersionInfoReport{
 				Methods:   slices.Sorted(maps.Keys(limitsByMethod(m))),
@@ -116,11 +116,11 @@ func buildHandlerSpecs(cfg config.Config, p handlerParams) []jsonrpc.HandlerSpec
 			RetentionWindow:         p.retention.RetentionWindow(),
 			MaxHealthyLedgerLatency: deref(m.GetHealth.MaxHealthyLedgerLatency),
 
-			MaxLedgersLimit:          deref(m.GetLedgers.MaxItemsPerResponse),
-			DefaultLedgersLimit:      deref(m.GetLedgers.DefaultItemsPerResponse),
-			MaxTransactionsLimit:     deref(m.GetTransactions.MaxItemsPerResponse),
-			DefaultTransactionsLimit: deref(m.GetTransactions.DefaultItemsPerResponse),
-			MaxResponseBytes:         deref(cfg.Service.MaxResponseBytes),
+			MaxLedgersLimit:          deref(m.GetLedgers.MaxLimit),
+			DefaultLedgersLimit:      deref(m.GetLedgers.DefaultLimit),
+			MaxTransactionsLimit:     deref(m.GetTransactions.MaxLimit),
+			DefaultTransactionsLimit: deref(m.GetTransactions.DefaultLimit),
+			MaxResponseBytes:         uint(deref(cfg.Service.MaxResponseBytes)),
 		})
 	specs = append(specs, jsonrpc.HandlerSpec{
 		MethodName: protocol.QueryEventsMethodName,
@@ -139,16 +139,16 @@ func queryEventsLimits(cfg config.Config) eventsapi.QueryEventsLimits {
 	m := cfg.Service.Methods.QueryEvents
 	return eventsapi.QueryEventsLimits{
 		Limits: eventsapi.Limits{
-			MaxLimit:         deref(m.MaxItemsPerResponse),
-			DefaultLimit:     deref(m.DefaultItemsPerResponse),
-			MaxResponseBytes: deref(cfg.Service.MaxResponseBytes),
+			MaxLimit:         deref(m.MaxLimit),
+			DefaultLimit:     deref(m.DefaultLimit),
+			MaxResponseBytes: uint(deref(cfg.Service.MaxResponseBytes)),
 		},
 		TermBudget: uint32(min(deref(m.TermBudget), math.MaxUint32)), //nolint:gosec // min clamps it
 	}
 }
 
 // versionInfoRetention returns the retention getVersionInfo reports: every
-// ledger from the pinned earliest ledger when retention_chunks is 0, else the
+// ledger from the pinned earliest ledger when retention_window is 0, else the
 // window in ledgers.
 func versionInfoRetention(r geometry.Retention) *protocol.Retention {
 	if window := r.RetentionWindow(); window > 0 {
@@ -165,9 +165,9 @@ func versionInfoLimits(cfg config.Config) *protocol.VersionInfoLimits {
 	queryEvents := queryEventsLimits(cfg)
 	return &protocol.VersionInfoLimits{
 		MaxBatchSize:    deref(cfg.Service.MaxRequestBatchSize),
-		GetEvents:       &protocol.PageLimits{MaxLimit: deref(m.GetEvents.MaxItemsPerResponse)},
-		GetLedgers:      &protocol.PageLimits{MaxLimit: deref(m.GetLedgers.MaxItemsPerResponse)},
-		GetTransactions: &protocol.PageLimits{MaxLimit: deref(m.GetTransactions.MaxItemsPerResponse)},
+		GetEvents:       &protocol.PageLimits{MaxLimit: deref(m.GetEvents.MaxLimit)},
+		GetLedgers:      &protocol.PageLimits{MaxLimit: deref(m.GetLedgers.MaxLimit)},
+		GetTransactions: &protocol.PageLimits{MaxLimit: deref(m.GetTransactions.MaxLimit)},
 		QueryEvents: &protocol.QueryEventsLimits{
 			TermBudget: queryEvents.TermBudget,
 			MaxFilters: protocol.QueryEventsDefaultMaxFilters,

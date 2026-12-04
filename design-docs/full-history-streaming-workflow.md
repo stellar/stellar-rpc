@@ -46,110 +46,93 @@ One TOML file configures the daemon, passed as `--config-path` to the binary in 
 
 Every TOML leaf is also settable from the command line:
 
-- One flag per leaf, named by its dotted TOML path: `--storage.default_data_dir`, `--service.methods.getLedgers.queue_limit`.
+- One flag per leaf, named by its dotted TOML path: `--storage.data_path`, `--service.methods.getLedgers.queue_limit`.
 - The flag set is derived from the config structs by reflection, so it can never drift from the file schema.
 - Precedence: specificity beats source; within a tier, a set flag beats the file; compiled defaults are the last tier.
 - Map-valued keys merge per entry (`--backfill.datastore.params=region=x` sets one param and keeps the file's others); list-valued keys are replaced wholesale.
 - `--config-path` stays required — the file is the source of truth, flags are one-off overrides.
 - No environment variables.
 
-**[service]** — the JSON-RPC read-serving policy (#882; the read server enforces the serving limits — #908 — and live ingestion feeds the `[service.fee_stats]` windows — #881). Key naming: camelCase only for the JSON-RPC method table names, snake_case elsewhere. Durations are strings (`"10s"`); any duration under 1ms is rejected (a bare TOML integer parses as nanoseconds).
+**Value formats.** A byte size is a number of bytes or a string with a binary unit: `"256MiB"` (B, KiB, MiB, GiB, TiB). Decimal units such as `MB` are rejected as ambiguous, and so are fractions.
+
+**[service]** — the JSON-RPC read-serving policy (#882; the read server enforces the serving limits — #908 — and live ingestion feeds the `[service.methods.getFeeStats]` windows — #881). Key naming: camelCase only for the JSON-RPC method table names, snake_case elsewhere. Durations are strings (`"10s"`); any duration under 1ms is rejected (a bare TOML integer parses as nanoseconds).
 
 | Key | Type | Default | Description |
 |---|---|---|---|
 | `endpoint` | string | `localhost:8000` | JSON-RPC listen address. |
 | `admin_endpoint` | string | `""` (disabled) | pprof/metrics endpoint, plaintext HTTP. |
-| `max_concurrent_requests` | uint | `5000` | HTTP-layer gate: bounds total in-flight requests across ALL methods, in addition to per-method limits. |
+| `request_backlog_global_queue_limit` | uint | `5000` | HTTP-layer gate: bounds total in-flight requests across ALL methods, in addition to per-method limits. |
 | `max_request_execution_duration` | duration | `"25s"` | HTTP-layer global timeout. |
 | `request_execution_warning_threshold` | duration | `"5s"` | Slower requests log a warning. |
 | `max_request_batch_size` | uint | `10` | Most calls in one JSON-RPC batch; a larger batch gets one error and none of its calls run. |
-| `max_json_conversion_bytes` | uint | `268435456` (256 MiB) | Most JSON one XDR value may convert to with `xdrFormat: "json"`; a larger value fails the request. |
-| `max_response_bytes` | uint | `0` | Most XDR or JSON one response may carry; `0` = no limit. getLedgerEntries fails a larger response; getLedgers, getTransactions, getEvents and queryEvents end the page early. |
-| `max_total_response_bytes` | uint | `4294967296` (4 GiB) | Most bytes all responses may hold together before they are written; while they do, a response over 4 KiB fails. `0` = no limit; otherwise at least `max_response_bytes` and `max_json_conversion_bytes`. |
-
-**[service.fee_stats]** — sizes (in ledgers, 1..1000) of the in-memory fee windows behind getFeeStats; they are fed by live ingestion (#881), and size ingestion-time memory rather than request handling, hence not method config:
-
-| Key | Default |
-|---|---|
-| `classic_fee_window_ledgers` | `10` |
-| `soroban_inclusion_fee_window_ledgers` | `50` |
+| `max_json_conversion_bytes` | byte size | `"256MiB"` | Most JSON one XDR value may convert to with `xdrFormat: "json"`; a larger value fails the request. |
+| `max_response_bytes` | byte size | `0` | Most XDR or JSON one response may carry; `0` = no limit. getLedgerEntries fails a larger response; getLedgers, getTransactions, getEvents and queryEvents end the page early. |
+| `max_total_response_bytes` | byte size | `"4GiB"` | Most bytes all responses may hold together before they are written; while they do, a response over 4 KiB fails. `0` = no limit; otherwise at least `max_response_bytes` and `max_json_conversion_bytes`. |
 
 **[service.methods.\<methodName\>]** — one table per served method (getHealth, getNetwork, getVersionInfo, getLatestLedger, getTransaction, getTransactions, getLedgers, getEvents, getFeeStats, sendTransaction, simulateTransaction, getLedgerEntries):
 
 - Every method: `queue_limit` and `max_execution_duration`. v1's defaults: 1000 / 5s, except getFeeStats's queue is 100, getLedgers/getEvents get 10s, and sendTransaction (500) / simulateTransaction (100) get 15s.
-- The three paginated methods (getTransactions, getLedgers, getEvents) add `max_items_per_response` / `default_items_per_response`. Two deliberate breaks from v1's page sizes (TODO: revisit under the v2 benchmarking epic): getEvents max is 1000 (the v2 API's spec constant, not v1's 10000), and getLedgers is 20/5 (one item is a full ledger's meta — megabytes each — so v1's 200/50 could produce >100MB responses).
+- The three paginated methods (getTransactions, getLedgers, getEvents) add `max_limit` / `default_limit`. Two deliberate breaks from v1's page sizes (TODO: revisit under the v2 benchmarking epic): getEvents max is 1000 (the v2 API's spec constant, not v1's 10000), and getLedgers is 20/5 (one item is a full ledger's meta — megabytes each — so v1's 200/50 could produce >100MB responses).
 - getHealth adds `max_healthy_ledger_latency` (default `"30s"`).
+- simulateTransaction adds its worker pool, sized once at startup. The keys keep the ends of v1's `preflight-*` names: `worker_count` (default `GOMAXPROCS`), `worker_queue_size` (default the larger of `GOMAXPROCS` and `max_request_batch_size`), `enable_debug` (default `true`), and `memory_limit` (default `0`, meaning 8 times the network's per-transaction memory limit; any other value must be at least 16000000).
+- getFeeStats adds `classic_retention_window` (default `10`) and `soroban_retention_window` (default `50`): the sizes, in ledgers (1..1000), of its in-memory fee windows. Live ingestion feeds them (#881), so they size ingestion-time memory rather than request handling.
 - Bare `queue_limit` / `max_execution_duration` keys directly on `[service.methods]` form an optional methods-wide default tier: per-method value → wide default → compiled default.
 - Not here: `friendbot_url`, which arrives with the getNetwork handler.
 
-**[service.preflight]** — simulateTransaction's preflight worker pool. It sits under `[service]` rather than under the method table because it is sized once at startup, not per request:
+**[history]** — how much ledger history the daemon keeps: the two inputs to the retention floor; the effective floor is the higher of the two:
 
 | Key | Type | Default | Description |
 |---|---|---|---|
-| `worker_count` | uint | `GOMAXPROCS` | Concurrent preflights; >= 1. |
-| `worker_queue_size` | uint | `GOMAXPROCS` | Requests that may wait for a free worker; >= 1. |
-| `simulation_memory_limit` | uint | `0` | Most heap memory, in bytes, the simulation library may hold in a worker; 0 means 8 times the network's per-transaction memory limit, and any other value must be at least 16000000. Plan for about this limit + 128 MiB per worker. |
-| `enable_debug` | bool | `true` | Diagnostic events in simulateTransaction responses. |
+| `retention_window` | uint32 | `0` | Ledgers to keep, like v1's `history-retention-window`; `0` = full history. Rounded up to whole chunks; the chunk in progress is kept too. |
+| `earliest_ledger` | number \| `"<number>"` \| `"genesis"` \| `"now"` | `"genesis"` | Earliest ledger this daemon will ever have data for — a fixed lower floor on history. A number is rounded down to its chunk's first ledger; `"now"` resolves to the backfill backend's frontier chunk at first start. Resolved and pinned on the first start (a reachable backend is required, to resolve `"now"` and to reject a numeric floor past the tip; see `validateConfig`), immutable thereafter. Setting it above genesis typically skips upfront backfill — useful when no fast backfill source is available and the daemon only follows the live network (`earliest_ledger = "now"`). |
 
-**[retention]** — the two inputs to the retention floor; the effective floor is the higher of the two:
-
-| Key | Type | Default | Description |
-|---|---|---|---|
-| `retention_chunks` | uint32 | `0` | Retention window in chunks. `0` = full history. |
-| `earliest_ledger` | `"<number>"` \| `"genesis"` \| `"now"` (always a string — a bare TOML integer fails to parse) | `"genesis"` | Earliest ledger this daemon will ever have data for — a fixed lower floor on history. Must be chunk-aligned; `"now"` resolves to the backfill backend's frontier chunk at first start. Resolved and pinned on the first start (a reachable backend is required, to resolve `"now"` and to reject a numeric floor past the tip; see `validateConfig`), immutable thereafter. Setting it above genesis typically skips upfront backfill — useful when no fast backfill source is available and the daemon only follows the live network (`earliest_ledger = "now"`). |
-
-**[storage]** — the data root plus one optional path per on-disk tree; an unset per-store key defaults under `{default_data_dir}`:
+**[storage]** — the data root plus one optional path per on-disk tree; an unset per-store key defaults under `{data_path}`:
 
 | Key | Default path | Holds |
 |---|---|---|
-| `default_data_dir` | **required** | base directory for the catalog and default storage paths (moved here from `[service]` in #882) |
-| `catalog` | `{default_data_dir}/catalog/rocksdb` | the catalog RocksDB |
-| `ledgers` | `{default_data_dir}/ledgers` | `.pack` files |
-| `events` | `{default_data_dir}/events/data` | events `.pack` segments |
-| `events_index` | `{default_data_dir}/events/index` | events `index.pack` + `index.hash` |
-| `txhash_raw` | `{default_data_dir}/txhash/raw` | transient `.bin` files |
-| `txhash_index` | `{default_data_dir}/txhash/index` | per-window `.idx` |
-| `hot` | `{default_data_dir}/hot` | per-chunk hot RocksDB databases |
+| `data_path` | **required** | base directory for the catalog and default storage paths (moved here from `[service]` in #882) |
+| `catalog` | `{data_path}/catalog/rocksdb` | the catalog RocksDB |
+| `ledgers` | `{data_path}/ledgers` | `.pack` files |
+| `events` | `{data_path}/events/data` | events `.pack` segments |
+| `events_index` | `{data_path}/events/index` | events `index.pack` + `index.hash` |
+| `txhashes` | `{data_path}/txhash/raw` | transient `.bin` files |
+| `txhash_index` | `{data_path}/txhash/index` | per-window `.idx` |
+| `hot` | `{data_path}/hot` | per-chunk hot RocksDB databases |
 
 **[backfill]**
 
 | Key | Type | Default | Description |
 |---|---|---|---|
-| `workers` | int | `GOMAXPROCS` | Concurrent task slots for backfill. |
-| `max_retries` | int | `3` | Retries per backfill task, after the first attempt, before the task fails the run. |
+| `worker_count` | int | `GOMAXPROCS` | Concurrent task slots for backfill. |
+| `retry_limit` | int | `3` | Retries per backfill task, after the first attempt, before the task fails the run. |
 
-**[backfill.datastore]** — the bulk ledger source (`type`, `params`, `schema.ledgers_per_file`, `schema.files_per_partition`; key names match the SDK's `datastore.DataStoreConfig`):
+**[backfill.datastore]** — the bulk ledger source (`type`, `params`; key names match v1's `[datastore_config]` and the SDK's `datastore.DataStoreConfig`):
 
 - Any SDK datastore (GCS, S3, Filesystem) works. Optional: an empty `type` means no lake, and backfill replays through captive core from the history archives instead.
-- The network passphrase is deliberately not a key here: the daemon copies it from the captive-core file at startup, and when the lake carries a manifest the SDK verifies the lake was exported from the same network — a wrong-network lake fails startup. A manifest-less lake skips the check, but its `schema` must then be set in the config (the SDK needs one of the two).
+- The network passphrase is deliberately not a key here: the daemon copies it from the captive-core file at startup, and the SDK verifies from the lake's manifest that the lake was exported from the same network — a wrong-network lake fails startup.
+- The lake must have a manifest (`.config.json`). The daemon reads the lake's file layout from it; there is no `schema` key, and a lake without a manifest fails startup.
 
-**[backfill.bsb]** — tuning for the buffered-storage stream that downloads ledger objects from the datastore. Optional:
+The buffered-storage stream that downloads ledger objects from the datastore is not configurable. The daemon uses `backfill.DefaultBSBConfig`, tuned per chunk task: a 32 MiB prefetch budget, 25 concurrent downloads, a 5000-object prefetch depth, and 3 retries 5s apart for one object download. That last retry is distinct from `[backfill].retry_limit`, which re-runs a whole chunk task. Totals scale with `[backfill].worker_count`.
 
-| Key | Type | Default | Description |
-|---|---|---|---|
-| `buffer_size` | uint32 | `5000` | Downloaded ledgers buffered in memory; >= 1. Per BSB instance — each backfill chunk task opens its own stream. |
-| `num_workers` | uint32 | `50` | Concurrent object downloads; >= 1 and <= `buffer_size`. Per BSB instance. |
-| `max_retries` | uint32 | `3` | Retries of ONE object download after a transient error; `0` = fail on the first error. Distinct from `[backfill].max_retries`, which re-runs a whole chunk task. |
-| `retry_wait` | duration | `"5s"` | Pause between retries of one object download; >= 1ms. |
-
-**[ingestion]** — the live-network (captive core) settings:
+**[captive_core]** — the live-network (captive core) settings:
 
 | Key | Type | Default | Description |
 |---|---|---|---|
-| `captive_core_config` | string | **required** | Path to the CaptiveStellarCore config file. Must define `NETWORK_PASSPHRASE`. |
-| `history_archive_urls` | []string | **required** | History-archive URLs for the SDK's archive client. Not derivable from the captive-core file, whose `[HISTORY.*]` entries are shell commands. |
-| `stellar_core_binary_path` | string | `stellar-core` on `PATH` | Path to the stellar-core binary. |
-| `captive_core_storage_path` | string | `{default_data_dir}/captive-core` | Captive core's working directory. |
-| `core_http_port` | uint | `11626` | Core's admin HTTP port, where sendTransaction submits. Base for `core_url`. |
-| `core_url` | string | `http://localhost:{core_http_port}` | Where transactions are submitted; set it only if core's admin server is not on localhost. |
-| `core_request_timeout` | duration | `"2s"` | Timeout for requests to either core server. |
-| `core_http_query_port` | uint | `11628` | Core's query port, serving ledger-entry reads for getLedgerEntries and preflight. |
-| `core_http_query_thread_pool_size` | uint | `GOMAXPROCS` | Threads core's query server uses. |
-| `core_http_query_snapshot_ledgers` | uint | `4` | Recent ledgers core's query server keeps snapshots of. |
+| `network` | string | unset | `"mainnet"` (or v1's `"pubnet"`), `"testnet"`, `"futurenet"` or `"standalone"`. Sets the network passphrase; for the first three, also the defaults for `config_path` (the SDK's built-in captive-core config) and `history_archive_urls`. As in v1, `history_archive_urls` that differ from the preset's, or a `config_path` file on another network, fail startup. |
+| `config_path` | string | **required** unless `network` is mainnet, testnet or futurenet | Path to the CaptiveStellarCore config file. Must define `NETWORK_PASSPHRASE` unless `network` is set. |
+| `history_archive_urls` | []string | **required** unless `network` is mainnet, testnet or futurenet | History-archive URLs for the SDK's archive client. Not derivable from the captive-core file, whose `[HISTORY.*]` entries are shell commands. |
+| `binary_path` | string | `stellar-core` on `PATH` | Path to the stellar-core binary. |
+| `storage_path` | string | `{data_path}/captive-core` | Captive core's working directory. |
+| `http_port` | uint | `11626` | Core's admin HTTP port, where sendTransaction submits. Base for `url`. |
+| `url` | string | `http://localhost:{http_port}` | Where transactions are submitted; set it only if core's admin server is not on localhost. |
+| `timeout` | duration | `"2s"` | Timeout for requests to either core server. |
+| `http_query_port` | uint | `11628` | Core's query port, serving ledger-entry reads for getLedgerEntries and preflight. |
+| `http_query_thread_pool_size` | uint | `GOMAXPROCS` | Threads core's query server uses. |
+| `http_query_snapshot_ledgers` | uint | `4` | Recent ledgers core's query server keeps snapshots of. |
 
 - The `core_*` keys are written into the **live** ingestion core's config only. A no-lake backfill runs one bounded-replay core per chunk in parallel, so fixed ports there would collide; nothing queries a backfill core.
 
-**[logging]** — optional `level` (`debug`/`info`/`warn`/`error`, default `info`) and `format` (`text`/`json`, default `text`).
+**[log]** — optional `level` (`debug`/`info`/`warn`/`error`, default `info`) and `format` (`text`/`json`, default `text`).
 
 **CLI**
 
@@ -184,7 +167,7 @@ The `.bin` files are transient — they are the input `buildTxhashIndex` merges,
 Chunk-level files group into buckets of 1,000 chunks (`bucket_id = chunk_id / 1000`, formatted `%05d`) — a filesystem concern only; bucket ids never appear in catalog keys. Directories are created on demand.
 
 ```
-{default_data_dir}/
+{data_path}/
 ├── catalog/rocksdb/                                  ← catalog (WAL always on)
 ├── hot/{chunk:08d}/                               ← per-chunk hot RocksDB (transient)
 ├── ledgers/{bucket:05d}/{chunk:08d}.pack
@@ -597,7 +580,7 @@ func startStreaming(ctx context.Context, cfg Config) error {
 		if target <= backfilledThrough {
 			break // the tip stopped advancing the target: backfill is done
 		}
-		rangeStart := retentionFloorChunk(target, cfg.RetentionChunks, earliest)
+		rangeStart := retentionFloorChunk(target, retentionChunks(cfg.RetentionWindow), earliest)
 		if rangeStart > target {
 			break // floor pinned above the target (e.g. a first start with "now")
 		}
@@ -647,17 +630,17 @@ A pass with no reachable tip fails the run rather than proceeding: the daemon ne
 ```go
 func validateConfig(cfg Config) {
 	cat := cfg.Catalog
-	if cfg.Workers < 1 {
-		fail("workers must be > 0 (got %d)", cfg.Workers)
+	if cfg.WorkerCount < 1 {
+		fail("worker_count must be > 0 (got %d)", cfg.WorkerCount)
 	}
-	if cfg.MaxRetries < 0 {
-		fail("max_retries must be >= 0 (got %d)", cfg.MaxRetries)
+	if cfg.RetryLimit < 0 {
+		fail("retry_limit must be >= 0 (got %d)", cfg.RetryLimit)
 	}
 	if cfg.EarliestLedger != "genesis" && cfg.EarliestLedger != "now" {
 		n, err := parseUint32(cfg.EarliestLedger)
-		if err != nil || n < GenesisLedger || n != chunkFirstLedger(chunkID(n)) {
-			fail("earliest_ledger must be \"genesis\", \"now\", or a chunk-aligned "+
-				"ledger >= %d; got %q.", GenesisLedger, cfg.EarliestLedger)
+		if err != nil || n < GenesisLedger {
+			fail("earliest_ledger must be \"genesis\", \"now\", or a ledger number "+
+				">= %d; got %q.", GenesisLedger, cfg.EarliestLedger)
 		}
 	}
 
@@ -667,7 +650,7 @@ func validateConfig(cfg Config) {
 		if cfg.EarliestLedger != "now" { // "now" on restart keeps the pinned floor
 			want := uint32(GenesisLedger)
 			if cfg.EarliestLedger != "genesis" {
-				want = atoi(cfg.EarliestLedger)
+				want = chunkFirstLedger(chunkID(atoi(cfg.EarliestLedger))) // the pin is rounded down
 			}
 			if want != atoi(earliestStored) {
 				fail("earliest_ledger changed: stored=%s, config=%s; wipe the data dir to change it.",
@@ -691,14 +674,15 @@ func validateConfig(cfg Config) {
 		}
 		earliest = chunkFirstLedger(chunkID(tip))
 	default:
-		earliest = atoi(cfg.EarliestLedger)
+		asked := atoi(cfg.EarliestLedger)
 		tip, err := networkTip(cfg)
 		if err != nil {
 			fail("a numeric earliest_ledger needs a reachable backend to validate against the tip: %v", err)
 		}
-		if earliest > tip {
-			fail("earliest_ledger (%d) is past the network tip (%d)", earliest, tip)
+		if asked > tip {
+			fail("earliest_ledger (%d) is past the network tip (%d)", asked, tip)
 		}
+		earliest = chunkFirstLedger(chunkID(asked)) // round down to the chunk start
 	}
 	cat.Put("config:earliest_ledger", itoa(earliest))
 }
@@ -778,7 +762,7 @@ Everything the run does derives from the catalog plus the one chunk id ingestion
 
 ```go
 func runLifecycle(ctx context.Context, cfg Config, lastChunk ChunkID) error {
-	floor := retentionFloorChunk(lastChunk, cfg.RetentionChunks, cfg.Catalog.EarliestLedger())
+	floor := retentionFloorChunk(lastChunk, retentionChunks(cfg.RetentionWindow), cfg.Catalog.EarliestLedger())
 
 	if err := executePlan(ctx, cfg, resolve(cfg, floor, lastChunk)); err != nil {
 		return err // fails the run; startup is the recovery path
@@ -1020,7 +1004,7 @@ These are streaming-specific properties the implementation guarantees on top of 
 INV-1 holds at every point the daemon is serving reads — transient states are never externally visible, because a read resolves only a `"ready"` hot DB or a `"frozen"` cold artifact (never a `"freezing"`/`"pruning"`/`"transient"` key), resolves from cold wherever cold fully covers the chunk, and the retention check masks everything else. INV-2, INV-3, and INV-4 hold at every settled state reached after the events below; startup's first settled state arrives when the first run completes, shortly after reads open.
 
 1. **Steady-state operation.** Hot DB ingestion advances the last committed ledger; the lifecycle goroutine freezes complete chunks within retention and prunes anything past it. All four invariants hold by induction on it.
-2. **Operator state changes — widening or shortening retention (`retention_chunks`).** Changing `retention_chunks` recomputes the retention floor, and the next startup converges to the new state. Backfill's per-window rule rebuilds any window whose desired coverage now exceeds what's stored, and the prune stage removes anything below a raised floor.
+2. **Operator state changes — widening or shortening retention (`retention_window`).** Changing `retention_window` recomputes the retention floor, and the next startup converges to the new state. Backfill's per-window rule rebuilds any window whose desired coverage now exceeds what's stored, and the prune stage removes anything below a raised floor.
 
    Widening takes effect on the *next startup*, not immediately: a running daemon holds the retention config it started with, so its floor never drops mid-run — the lower floor, and the backfill that fills down to it, apply only at the next startup. `earliest_ledger` is not a live change at all: it is pinned on the first start and immutable, so editing the config never moves the floor (the only way to change it is to wipe the data directory and start fresh).
 3. **Surgical recovery (tainted data).** The operator never touches the filesystem. Recovery is **one atomic catalog batch** that *demotes* the affected keys — it never removes them — split by tier. Tainted cold artifacts (`chunk:{c}:*` and every overlapping `index:*` key) go to `"freezing"`, the state that already means *this file is not to be trusted: re-derive or delete*. When hot data is tainted, also demote **every `hot:chunk` at or above the lowest tainted hot chunk — the live chunk included** — to `"transient"`, not just the directly-tainted ones (the reason is the third paragraph); a purely cold taint needs no hot demotion. `"transient"` makes a hot DB instantly ineligible as a source (`backfillSource` reads only `"ready"`) and invisible to the last-committed-ledger derivation (which counts only `"ready"` keys). The batch commits atomically or not at all, and re-running it is a no-op; the catalog's lock means it can only be written against a stopped daemon.

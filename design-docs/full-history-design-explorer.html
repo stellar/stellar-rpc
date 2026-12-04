@@ -455,7 +455,7 @@ footer { margin-top: 80px; color: var(--muted); font-size: 0.82rem; border-top: 
       every key in a final state has its file. File and key writes/deletes are ordered to preserve this
       across crashes.</p></div>
     <div class="card"><h4>Storage tracks retention</h4>
-      <p>Disk usage scales with <code>retention_chunks</code>, not with uptime — files and keys for ledger
+      <p>Disk usage scales with <code>retention_window</code>, not with uptime — files and keys for ledger
       ranges below the effective retention floor are pruned as the floor advances.</p></div>
   </div>
 </section>
@@ -471,7 +471,7 @@ footer { margin-top: 80px; color: var(--muted); font-size: 0.82rem; border-top: 
   </p>
 
   <h3>On disk</h3>
-  <div class="dirtree">{default_data_dir}/<br>
+  <div class="dirtree">{data_path}/<br>
 ├── catalog/rocksdb/ <span class="c">                              ← catalog (WAL always on)</span><br>
 ├── <span class="hl">hot/{chunk:08d}/</span> <span class="c">                              ← per-chunk hot RocksDB (transient)</span><br>
 ├── <span class="cold">ledgers/{bucket:05d}/{chunk:08d}.pack</span><br>
@@ -1600,7 +1600,7 @@ const esc = s => s.replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;
       plan:[],
       note:"Desired ⊆ stored → <b>nothing</b>. A risen floor is never a rebuild trigger: the stale lo is the reader retention contract's problem (reads below the floor return not-found before any file access), and the next boundary's rebuild uses lo = 5100 naturally — the current window's lo tracks the floor for free, every boundary." },
     { label:"Retention widened",
-      ctx:"Operator raised retention_chunks: the floor drops 4500 → 4300. Window 4 finalized with lo = 4500 (the floor at build time). Chunks 4300–4499 were pruned long ago; chunks 4500–4999 still have .pack + events on disk, but their .bin keys were demoted and swept at finalization.",
+      ctx:"Operator raised retention_window: the floor drops 4500 → 4300. Window 4 finalized with lo = 4500 (the floor at build time). Chunks 4300–4499 were pruned long ago; chunks 4500–4999 still have .pack + events on disk, but their .bin keys were demoted and swept at finalization.",
       wins:[ { w:4, range:[4000,4999], stored:[4500,4999], desired:[4300,4999] },
              { w:5, range:[5000,5999], stored:[5000,5350], desired:[5000,5350] } ],
       plan:[ { t:"cb", x:"ChunkBuild 4300–4499 {ledgers, events, txhash}", s:"source: BSB — everything below the old floor was pruned" },

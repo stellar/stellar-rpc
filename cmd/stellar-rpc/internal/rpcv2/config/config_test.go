@@ -9,8 +9,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-
-	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/backfill"
 )
 
 // A fully-populated, documented-valid config. Every section present with
@@ -20,14 +18,10 @@ const fullValidConfig = `
 [service]
 endpoint = "0.0.0.0:9000"
 admin_endpoint = "localhost:9001"
-max_concurrent_requests = 7000
+request_backlog_global_queue_limit = 7000
 max_request_execution_duration = "30s"
 request_execution_warning_threshold = "3s"
 max_request_batch_size = 4
-
-[service.fee_stats]
-classic_fee_window_ledgers = 20
-soroban_inclusion_fee_window_ledgers = 60
 
 [service.methods]
 queue_limit = 200
@@ -35,28 +29,30 @@ max_execution_duration = "8s"
 
 [service.methods.getLedgers]
 queue_limit = 500
-max_items_per_response = 400
-default_items_per_response = 40
+max_limit = 400
+default_limit = 40
 
 [service.methods.getFeeStats]
 max_execution_duration = "2s"
+classic_retention_window = 20
+soroban_retention_window = 60
 
-[retention]
+[history]
 earliest_ledger = "now"
-retention_chunks = 100
+retention_window = 995000
 
 [storage]
-default_data_dir = "/var/lib/fullhistory"
+data_path = "/var/lib/fullhistory"
 catalog = "/mnt/catalog"
 ledgers = "/mnt/ledgers"
 events = "/mnt/events"
-txhash_raw = "/mnt/txhash/raw"
+txhashes = "/mnt/txhash/raw"
 txhash_index = "/mnt/txhash/index"
 hot = "/mnt/hot"
 
 [backfill]
-workers = 8
-max_retries = 5
+worker_count = 8
+retry_limit = 5
 
 [backfill.datastore]
 type = "GCS"
@@ -64,14 +60,10 @@ type = "GCS"
 [backfill.datastore.params]
 destination_bucket_path = "my-bucket/ledgers"
 
-[backfill.bsb]
-buffer_size = 2000
-num_workers = 40
+[captive_core]
+config_path = "/etc/captive-core.toml"
 
-[ingestion]
-captive_core_config = "/etc/captive-core.toml"
-
-[logging]
+[log]
 level = "debug"
 format = "json"
 `
@@ -79,7 +71,7 @@ format = "json"
 // A minimal config: only the required keys, everything else defaulted.
 const minimalValidConfig = `
 [storage]
-default_data_dir = "/data"
+data_path = "/data"
 
 [backfill.datastore]
 type = "GCS"
@@ -87,8 +79,8 @@ type = "GCS"
 [backfill.datastore.params]
 destination_bucket_path = "bucket/path"
 
-[ingestion]
-captive_core_config = "/etc/cc.toml"
+[captive_core]
+config_path = "/etc/cc.toml"
 `
 
 func TestParseConfig_FullDocument(t *testing.T) {
@@ -97,31 +89,30 @@ func TestParseConfig_FullDocument(t *testing.T) {
 
 	assert.Equal(t, "0.0.0.0:9000", cfg.Service.Endpoint)
 	assert.Equal(t, "localhost:9001", cfg.Service.AdminEndpoint)
-	assert.Equal(t, uint(7000), *cfg.Service.MaxConcurrentRequests)
+	assert.Equal(t, uint(7000), *cfg.Service.RequestBacklogGlobalQueueLimit)
 	assert.Equal(t, 30*time.Second, *cfg.Service.MaxRequestExecutionDuration)
 	assert.Equal(t, 3*time.Second, *cfg.Service.RequestExecutionWarningThreshold)
 	assert.Equal(t, uint(4), *cfg.Service.MaxRequestBatchSize)
-	assert.Equal(t, uint32(20), *cfg.Service.FeeStats.ClassicFeeWindowLedgers)
-	assert.Equal(t, uint32(60), *cfg.Service.FeeStats.SorobanInclusionFeeWindowLedgers)
+	assert.Equal(t, uint32(20), *cfg.Service.Methods.GetFeeStats.ClassicRetentionWindow)
+	assert.Equal(t, uint32(60), *cfg.Service.Methods.GetFeeStats.SorobanRetentionWindow)
 
-	assert.Equal(t, "now", cfg.Retention.EarliestLedger)
-	assert.Equal(t, uint32(100), *cfg.Retention.RetentionChunks)
-	assert.Equal(t, "/var/lib/fullhistory", cfg.Storage.DefaultDataDir)
+	assert.Equal(t, EarliestLedger("now"), cfg.History.EarliestLedger)
+	assert.Equal(t, uint32(995000), *cfg.History.RetentionWindow)
+	assert.Equal(t, uint32(100), cfg.History.RetentionChunks(), "995,000 ledgers round up to 100 chunks")
+	assert.Equal(t, "/var/lib/fullhistory", cfg.Storage.DataPath)
 	assert.Equal(t, "/mnt/catalog", cfg.Storage.Catalog)
 	assert.Equal(t, "/mnt/ledgers", cfg.Storage.Ledgers)
 	assert.Equal(t, "/mnt/events", cfg.Storage.Events)
-	assert.Equal(t, "/mnt/txhash/raw", cfg.Storage.TxhashRaw)
+	assert.Equal(t, "/mnt/txhash/raw", cfg.Storage.Txhashes)
 	assert.Equal(t, "/mnt/txhash/index", cfg.Storage.TxhashIndex)
 	assert.Equal(t, "/mnt/hot", cfg.Storage.Hot)
-	assert.Equal(t, 8, *cfg.Backfill.Workers)
-	assert.Equal(t, 5, *cfg.Backfill.MaxRetries)
+	assert.Equal(t, 8, *cfg.Backfill.WorkerCount)
+	assert.Equal(t, 5, *cfg.Backfill.RetryLimit)
 	assert.Equal(t, "GCS", cfg.Backfill.DataStore.Type)
 	assert.Equal(t, "my-bucket/ledgers", cfg.Backfill.DataStore.Params["destination_bucket_path"])
-	assert.Equal(t, uint32(2000), *cfg.Backfill.BSB.BufferSize)
-	assert.Equal(t, uint32(40), *cfg.Backfill.BSB.NumWorkers)
-	assert.Equal(t, "/etc/captive-core.toml", cfg.Ingestion.CaptiveCoreConfig)
-	assert.Equal(t, "debug", cfg.Logging.Level)
-	assert.Equal(t, "json", cfg.Logging.Format)
+	assert.Equal(t, "/etc/captive-core.toml", cfg.CaptiveCore.ConfigPath)
+	assert.Equal(t, "debug", cfg.Log.Level)
+	assert.Equal(t, "json", cfg.Log.Format)
 }
 
 func TestParseConfig_MinimalAppliesDefaults(t *testing.T) {
@@ -129,22 +120,17 @@ func TestParseConfig_MinimalAppliesDefaults(t *testing.T) {
 	require.NoError(t, err)
 
 	// Required keys preserved.
-	assert.Equal(t, "/data", cfg.Storage.DefaultDataDir)
+	assert.Equal(t, "/data", cfg.Storage.DataPath)
 	assert.Equal(t, "bucket/path", cfg.Backfill.DataStore.Params["destination_bucket_path"])
-	assert.Equal(t, "/etc/cc.toml", cfg.Ingestion.CaptiveCoreConfig)
+	assert.Equal(t, "/etc/cc.toml", cfg.CaptiveCore.ConfigPath)
 
 	// Documented defaults filled.
-	assert.Equal(t, runtime.GOMAXPROCS(0), *cfg.Backfill.Workers)
-	assert.Equal(t, DefaultMaxRetries, *cfg.Backfill.MaxRetries)
-	assert.Equal(t, uint32(backfill.DefaultBSBPrefetchObjects), *cfg.Backfill.BSB.BufferSize)
-	assert.Equal(t, uint32(backfill.DefaultBSBDownloads), *cfg.Backfill.BSB.NumWorkers)
-	assert.Equal(t, int64(backfill.DefaultBSBPrefetchBytes), *cfg.Backfill.BSB.BufferBytes)
-	assert.Equal(t, uint32(backfill.DefaultBSBMaxRetries), *cfg.Backfill.BSB.MaxRetries)
-	assert.Equal(t, backfill.DefaultBSBRetryWait, *cfg.Backfill.BSB.RetryWait)
-	assert.Equal(t, uint32(0), *cfg.Retention.RetentionChunks)
-	assert.Equal(t, DefaultEarliestLedger, cfg.Retention.EarliestLedger)
-	assert.Equal(t, DefaultLogLevel, cfg.Logging.Level)
-	assert.Equal(t, DefaultLogFormat, cfg.Logging.Format)
+	assert.Equal(t, runtime.GOMAXPROCS(0), *cfg.Backfill.WorkerCount)
+	assert.Equal(t, DefaultRetryLimit, *cfg.Backfill.RetryLimit)
+	assert.Equal(t, uint32(0), *cfg.History.RetentionWindow)
+	assert.Equal(t, EarliestLedger(DefaultEarliestLedger), cfg.History.EarliestLedger)
+	assert.Equal(t, DefaultLogLevel, cfg.Log.Level)
+	assert.Equal(t, DefaultLogFormat, cfg.Log.Format)
 }
 
 func TestWithDefaults_FillsEveryPointerLeaf(t *testing.T) {
@@ -181,23 +167,13 @@ func TestDataStoreConfig_SDKConfigCarriesPassphrase(t *testing.T) {
 	d := DataStoreConfig{
 		Type:   "GCS",
 		Params: map[string]string{"destination_bucket_path": "b/p"},
-		Schema: DataStoreSchemaConfig{LedgersPerFile: 1, FilesPerPartition: 64000},
 	}
 	sdk := d.SDKConfig("Public Global Stellar Network ; September 2015")
 
 	assert.Equal(t, "GCS", sdk.Type)
 	assert.Equal(t, "b/p", sdk.Params["destination_bucket_path"])
-	assert.Equal(t, uint32(1), sdk.Schema.LedgersPerFile)
-	assert.Equal(t, uint32(64000), sdk.Schema.FilesPerPartition)
+	assert.Zero(t, sdk.Schema, "the schema always comes from the lake's manifest")
 	assert.Equal(t, "Public Global Stellar Network ; September 2015", sdk.NetworkPassphrase)
-}
-
-func TestParseConfig_ExplicitZeroBSBMaxRetriesSurvives(t *testing.T) {
-	cfg, err := ParseConfig([]byte(minimalValidConfig + "\n[backfill.bsb]\nmax_retries = 0\n"))
-	require.NoError(t, err)
-
-	assert.Zero(t, *cfg.Backfill.BSB.MaxRetries)
-	assert.Zero(t, cfg.Backfill.BSB.SDKConfig().RetryLimit)
 }
 
 func TestParseConfig_ServiceDefaults(t *testing.T) {
@@ -207,15 +183,15 @@ func TestParseConfig_ServiceDefaults(t *testing.T) {
 
 	assert.Equal(t, DefaultEndpoint, cfg.Service.Endpoint)
 	assert.Empty(t, cfg.Service.AdminEndpoint, "admin server disabled by default")
-	assert.Equal(t, DefaultMaxConcurrentRequests, *cfg.Service.MaxConcurrentRequests)
+	assert.Equal(t, DefaultRequestBacklogGlobalQueueLimit, *cfg.Service.RequestBacklogGlobalQueueLimit)
 	assert.Equal(t, DefaultMaxRequestExecutionDuration, *cfg.Service.MaxRequestExecutionDuration)
 	assert.Equal(t, DefaultRequestExecutionWarningThreshold, *cfg.Service.RequestExecutionWarningThreshold)
 	assert.Equal(t, DefaultMaxRequestBatchSize, *cfg.Service.MaxRequestBatchSize)
 	assert.Equal(t, DefaultMaxJSONConversionBytes, *cfg.Service.MaxJSONConversionBytes)
 	assert.Equal(t, DefaultMaxResponseBytes, *cfg.Service.MaxResponseBytes)
 	assert.Equal(t, DefaultMaxTotalResponseBytes, *cfg.Service.MaxTotalResponseBytes)
-	assert.Equal(t, DefaultClassicFeeWindowLedgers, *cfg.Service.FeeStats.ClassicFeeWindowLedgers)
-	assert.Equal(t, DefaultSorobanInclusionFeeWindowLedgers, *cfg.Service.FeeStats.SorobanInclusionFeeWindowLedgers)
+	assert.Equal(t, DefaultClassicRetentionWindow, *cfg.Service.Methods.GetFeeStats.ClassicRetentionWindow)
+	assert.Equal(t, DefaultSorobanRetentionWindow, *cfg.Service.Methods.GetFeeStats.SorobanRetentionWindow)
 
 	m := cfg.Service.Methods
 	assert.Nil(t, m.QueueLimit, "the wide-default tier stays unset")
@@ -230,10 +206,10 @@ func TestParseConfig_ServiceDefaults(t *testing.T) {
 	assert.Equal(t, DefaultScanMethodMaxExecutionDuration, *m.GetEvents.MaxExecutionDuration)
 	assert.Equal(t, DefaultMethodMaxExecutionDuration, *m.GetTransactions.MaxExecutionDuration)
 
-	assert.Equal(t, DefaultGetEventsV1MaxItemsPerResponse, *m.GetEvents.MaxItemsPerResponse)
-	assert.Equal(t, DefaultGetEventsDefaultItemsPerResponse, *m.GetEvents.DefaultItemsPerResponse)
-	assert.Equal(t, DefaultGetTransactionsMaxItemsPerResponse, *m.GetTransactions.MaxItemsPerResponse)
-	assert.Equal(t, DefaultGetLedgersMaxItemsPerResponse, *m.GetLedgers.MaxItemsPerResponse)
+	assert.Equal(t, DefaultGetEventsV1MaxLimit, *m.GetEvents.MaxLimit)
+	assert.Equal(t, DefaultGetEventsDefaultLimit, *m.GetEvents.DefaultLimit)
+	assert.Equal(t, DefaultGetTransactionsMaxLimit, *m.GetTransactions.MaxLimit)
+	assert.Equal(t, DefaultGetLedgersMaxLimit, *m.GetLedgers.MaxLimit)
 
 	assert.Equal(t, DefaultSendTransactionQueueLimit, *m.SendTransaction.QueueLimit)
 	assert.Equal(t, DefaultCoreMethodMaxExecutionDuration, *m.SendTransaction.MaxExecutionDuration)
@@ -247,7 +223,7 @@ func TestParseConfig_PreflightDefaults(t *testing.T) {
 	cfg, err := ParseConfig([]byte(minimalValidConfig))
 	require.NoError(t, err)
 
-	p := cfg.Service.Preflight
+	p := cfg.Service.Methods.SimulateTransaction
 	assert.Equal(t, UsableCPUs(), *p.WorkerCount)
 	assert.Equal(t, max(UsableCPUs(), DefaultMaxRequestBatchSize), *p.WorkerQueueSize)
 	assert.True(t, *p.EnableDebug)
@@ -260,7 +236,7 @@ func TestParseConfig_PreflightQueueHoldsABatch(t *testing.T) {
 max_request_batch_size = 500
 `))
 	require.NoError(t, err)
-	assert.Equal(t, uint(500), *cfg.Service.Preflight.WorkerQueueSize)
+	assert.Equal(t, uint(500), *cfg.Service.Methods.SimulateTransaction.WorkerQueueSize)
 }
 
 // The concurrency defaults follow GOMAXPROCS, the CPUs the process may use,
@@ -273,21 +249,21 @@ max_request_batch_size = 1
 `))
 	require.NoError(t, err)
 
-	assert.Equal(t, uint(3), *cfg.Service.Preflight.WorkerCount)
-	assert.Equal(t, uint(3), *cfg.Service.Preflight.WorkerQueueSize)
-	assert.Equal(t, uint(3), *cfg.Ingestion.CoreHTTPQueryThreadPoolSize)
+	assert.Equal(t, uint(3), *cfg.Service.Methods.SimulateTransaction.WorkerCount)
+	assert.Equal(t, uint(3), *cfg.Service.Methods.SimulateTransaction.WorkerQueueSize)
+	assert.Equal(t, uint(3), *cfg.CaptiveCore.HTTPQueryThreadPoolSize)
 }
 
 func TestParseConfig_PreflightExplicitValues(t *testing.T) {
 	cfg, err := ParseConfig([]byte(minimalValidConfig + `
-[service.preflight]
+[service.methods.simulateTransaction]
 worker_count = 3
 worker_queue_size = 7
 enable_debug = false
 `))
 	require.NoError(t, err)
 
-	p := cfg.Service.Preflight
+	p := cfg.Service.Methods.SimulateTransaction
 	assert.Equal(t, uint(3), *p.WorkerCount)
 	assert.Equal(t, uint(7), *p.WorkerQueueSize)
 	assert.False(t, *p.EnableDebug, "an explicit false must survive the true default")
@@ -297,32 +273,32 @@ func TestParseConfig_CoreHTTPDefaults(t *testing.T) {
 	cfg, err := ParseConfig([]byte(minimalValidConfig))
 	require.NoError(t, err)
 
-	ing := cfg.Ingestion
-	assert.Equal(t, DefaultCoreHTTPPort, *ing.CoreHTTPPort)
-	assert.Equal(t, "http://localhost:11626", ing.CoreURL)
-	assert.Equal(t, DefaultCoreRequestTimeout, *ing.CoreRequestTimeout)
-	assert.Equal(t, DefaultCoreHTTPQueryPort, *ing.CoreHTTPQueryPort)
-	assert.Equal(t, UsableCPUs(), *ing.CoreHTTPQueryThreadPoolSize)
-	assert.Equal(t, DefaultCoreHTTPQuerySnapshotLedgers, *ing.CoreHTTPQuerySnapshotLedgers)
+	ing := cfg.CaptiveCore
+	assert.Equal(t, DefaultCoreHTTPPort, *ing.HTTPPort)
+	assert.Equal(t, "http://localhost:11626", ing.URL)
+	assert.Equal(t, DefaultCoreRequestTimeout, *ing.Timeout)
+	assert.Equal(t, DefaultCoreHTTPQueryPort, *ing.HTTPQueryPort)
+	assert.Equal(t, UsableCPUs(), *ing.HTTPQueryThreadPoolSize)
+	assert.Equal(t, DefaultCoreHTTPQuerySnapshotLedgers, *ing.HTTPQuerySnapshotLedgers)
 }
 
 func TestParseConfig_CoreURLFollowsCoreHTTPPort(t *testing.T) {
-	cfg, err := ParseConfig([]byte(minimalValidConfig + "\ncore_http_port = 21626\n"))
+	cfg, err := ParseConfig([]byte(minimalValidConfig + "\nhttp_port = 21626\n"))
 	require.NoError(t, err)
 
-	assert.Equal(t, "http://localhost:21626", cfg.Ingestion.CoreURL,
+	assert.Equal(t, "http://localhost:21626", cfg.CaptiveCore.URL,
 		"moving the admin port alone must move the submission URL with it")
 }
 
 func TestParseConfig_ExplicitCoreURLWins(t *testing.T) {
 	cfg, err := ParseConfig([]byte(minimalValidConfig + `
-core_http_port = 21626
-core_url = "http://core.internal:8080"
+http_port = 21626
+url = "http://core.internal:8080"
 `))
 	require.NoError(t, err)
 
-	assert.Equal(t, "http://core.internal:8080", cfg.Ingestion.CoreURL)
-	assert.Equal(t, uint(21626), *cfg.Ingestion.CoreHTTPPort)
+	assert.Equal(t, "http://core.internal:8080", cfg.CaptiveCore.URL)
+	assert.Equal(t, uint(21626), *cfg.CaptiveCore.HTTPPort)
 }
 
 func TestParseConfig_MethodsCascade(t *testing.T) {
@@ -366,10 +342,10 @@ func TestParseConfig_MethodsCascade(t *testing.T) {
 
 		// getLedgers overrode its caps; getEvents keeps its own compiled defaults
 		// (10000/100), untouched by getLedgers' 400/40 or any wide value.
-		assert.Equal(t, uint(400), *m.GetLedgers.MaxItemsPerResponse)
-		assert.Equal(t, uint(40), *m.GetLedgers.DefaultItemsPerResponse)
-		assert.Equal(t, DefaultGetEventsV1MaxItemsPerResponse, *m.GetEvents.MaxItemsPerResponse)
-		assert.Equal(t, DefaultGetEventsDefaultItemsPerResponse, *m.GetEvents.DefaultItemsPerResponse)
+		assert.Equal(t, uint(400), *m.GetLedgers.MaxLimit)
+		assert.Equal(t, uint(40), *m.GetLedgers.DefaultLimit)
+		assert.Equal(t, DefaultGetEventsV1MaxLimit, *m.GetEvents.MaxLimit)
+		assert.Equal(t, DefaultGetEventsDefaultLimit, *m.GetEvents.DefaultLimit)
 	})
 }
 
@@ -379,19 +355,19 @@ func TestParseConfig_ExplicitZeroPreserved(t *testing.T) {
 	// must preserve it for that rejection to fire.
 	const cfgText = `
 [storage]
-default_data_dir = "/d"
+data_path = "/d"
 [backfill]
-workers = 0
-max_retries = 0
+worker_count = 0
+retry_limit = 0
 [service.methods.getLedgers]
 queue_limit = 0
-[ingestion]
-captive_core_config = "/cc"
+[captive_core]
+config_path = "/cc"
 `
 	cfg, err := ParseConfig([]byte(cfgText))
 	require.NoError(t, err)
-	assert.Equal(t, 0, *cfg.Backfill.Workers)
-	assert.Equal(t, 0, *cfg.Backfill.MaxRetries)
+	assert.Equal(t, 0, *cfg.Backfill.WorkerCount)
+	assert.Equal(t, 0, *cfg.Backfill.RetryLimit)
 	assert.Equal(t, uint(0), *cfg.Service.Methods.GetLedgers.QueueLimit)
 }
 
@@ -416,77 +392,76 @@ func TestParseConfig_RejectsUnknownKeys(t *testing.T) {
 			name: "removed chunks_per_txhash_index key",
 			text: `
 [storage]
-default_data_dir = "/d"
+data_path = "/d"
 [layout]
 chunks_per_txhash_index = 1000
-[ingestion]
-captive_core_config = "/cc"
+[captive_core]
+config_path = "/cc"
 `,
 		},
 		{
 			name: "typo'd earliest_ledger",
 			text: `
 [storage]
-default_data_dir = "/d"
-[retention]
+data_path = "/d"
+[history]
 earliest_ledgr = "now"
-[ingestion]
-captive_core_config = "/cc"
+[captive_core]
+config_path = "/cc"
 `,
 		},
 		{
 			name: "unknown top-level key",
 			text: `
-default_data_dirr = "/d"
+data_pathr = "/d"
 [storage]
-default_data_dir = "/d"
-[ingestion]
-captive_core_config = "/cc"
+data_path = "/d"
+[captive_core]
+config_path = "/cc"
 `,
 		},
 		{
 			name: "unknown section",
 			text: `
 [storage]
-default_data_dir = "/d"
+data_path = "/d"
 [bogus_section]
 foo = "bar"
-[ingestion]
-captive_core_config = "/cc"
+[captive_core]
+config_path = "/cc"
 `,
 		},
 		{
 			name: "unknown nested key under known section",
 			text: `
 [storage]
-default_data_dir = "/d"
-[backfill.bsb]
+data_path = "/d"
+[backfill.datastore]
 bucket_path = "b/p"
-bufer_size = 10
-[ingestion]
-captive_core_config = "/cc"
+[captive_core]
+config_path = "/cc"
 `,
 		},
 		{
-			// default_data_dir moved to [storage] in #882 — its old home must fail
+			// data_path moved to [storage] in #882 — its old home must fail
 			// loudly, not be silently accepted.
-			name: "default_data_dir under its pre-#882 [service] home",
+			name: "data_path under its pre-#882 [service] home",
 			text: `
 [service]
-default_data_dir = "/d"
-[ingestion]
-captive_core_config = "/cc"
+data_path = "/d"
+[captive_core]
+config_path = "/cc"
 `,
 		},
 		{
 			name: "typo'd method table",
 			text: `
 [storage]
-default_data_dir = "/d"
+data_path = "/d"
 [service.methods.getLegders]
 queue_limit = 5
-[ingestion]
-captive_core_config = "/cc"
+[captive_core]
+config_path = "/cc"
 `,
 		},
 	}
@@ -588,4 +563,39 @@ func TestQueryEventsMethodConfig_TypeNameAlias(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, cfg.Service.Methods.QueryEvents.QueueLimit)
 	assert.Equal(t, uint(3), *cfg.Service.Methods.QueryEvents.QueueLimit)
+}
+
+func TestHistoryConfig_WindowRoundsUpToWholeChunks(t *testing.T) {
+	for window, want := range map[uint32]uint32{
+		0:                  0,
+		1:                  1,
+		9_999:              1,
+		10_000:             1,
+		10_001:             2,
+		120_960:            13, // v1's seven-day default
+		MaxRetentionWindow: MaxRetentionWindow / 10_000,
+	} {
+		w := window
+		assert.Equal(t, want, HistoryConfig{RetentionWindow: &w}.RetentionChunks(), window)
+	}
+}
+
+func TestParseConfig_EarliestLedgerTakesAnIntegerOrAString(t *testing.T) {
+	for text, want := range map[string]EarliestLedger{
+		"earliest_ledger = 10002":     "10002",
+		`earliest_ledger = "10002"`:   "10002",
+		`earliest_ledger = "genesis"`: "genesis",
+	} {
+		cfg, err := ParseConfig([]byte(minimalValidConfig + "\n[history]\n" + text + "\n"))
+		require.NoError(t, err, text)
+		assert.Equal(t, want, cfg.History.EarliestLedger, text)
+	}
+}
+
+func TestDecodeConfig_RetentionChunksExplainsTheNewUnit(t *testing.T) {
+	for _, table := range []string{"history", "retention"} {
+		_, err := DecodeConfig([]byte(minimalValidConfig + "\n[" + table + "]\nretention_chunks = 13\n"))
+		require.Error(t, err, table)
+		assert.Contains(t, err.Error(), "retention_window = 130000", table)
+	}
 }

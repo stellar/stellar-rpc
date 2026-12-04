@@ -22,12 +22,12 @@ func TestJSONRPCHandler_GetVersionInfoAdvertisesMethodsAndLimits(t *testing.T) {
 	cfg := defaultsConfig(t)
 	termBudget, maxLimit := uint(7), uint(500)
 	cfg.Service.Methods.QueryEvents.TermBudget = &termBudget
-	cfg.Service.Methods.QueryEvents.MaxItemsPerResponse = &maxLimit
+	cfg.Service.Methods.QueryEvents.MaxLimit = &maxLimit
 	batch, events, ledgers, txs := uint(4), uint(30), uint(3), uint(40)
 	cfg.Service.MaxRequestBatchSize = &batch
-	cfg.Service.Methods.GetEvents.MaxItemsPerResponse = &events
-	cfg.Service.Methods.GetLedgers.MaxItemsPerResponse = &ledgers
-	cfg.Service.Methods.GetTransactions.MaxItemsPerResponse = &txs
+	cfg.Service.Methods.GetEvents.MaxLimit = &events
+	cfg.Service.Methods.GetLedgers.MaxLimit = &ledgers
+	cfg.Service.Methods.GetTransactions.MaxLimit = &txs
 	handler := newJSONRPCHandler(cfg, testHandlerParams(t, seedServingRegistry(t)))
 	srv := httptest.NewServer(handler)
 	t.Cleanup(func() {

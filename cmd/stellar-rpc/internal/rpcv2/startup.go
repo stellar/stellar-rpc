@@ -440,7 +440,7 @@ type StartConfig struct {
 	// for minutes.
 	lifecycleGrace time.Duration
 
-	// FeeWindows is the daemon-owned getFeeStats state ([service.fee_stats]
+	// FeeWindows is the daemon-owned getFeeStats state ([service.methods.getFeeStats]
 	// sizes) the ingestion loop feeds per committed ledger. The daemon builds it
 	// once, before the daemon body; nil (tests without a fee consumer)
 	// means the loop never computes fees.

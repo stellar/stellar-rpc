@@ -20,11 +20,11 @@ func TestSampleConfig_ParsesStrict(t *testing.T) {
 	cfg, err := config.ParseConfig(data)
 	require.NoError(t, err)
 
-	assert.Equal(t, "/var/stellar/rpc-v2", cfg.Storage.DefaultDataDir)
+	assert.Equal(t, "/var/stellar/rpc-v2", cfg.Storage.DataPath)
 	assert.Equal(t, config.DefaultEndpoint, cfg.Service.Endpoint)
 	assert.Equal(t, "GCS", cfg.Backfill.DataStore.Type)
-	assert.Equal(t, "/etc/stellar/captive-core.toml", cfg.Ingestion.CaptiveCoreConfig)
-	assert.False(t, *cfg.Service.Preflight.EnableDebug,
+	assert.Equal(t, "/etc/stellar/captive-core.toml", cfg.CaptiveCore.ConfigPath)
+	assert.False(t, *cfg.Service.Methods.SimulateTransaction.EnableDebug,
 		"the sample deliberately departs from the true default: it is a production starting point")
 }
 
@@ -35,17 +35,19 @@ func TestSampleConfig_ShownValuesAreDefaults(t *testing.T) {
 	cfg, err := config.ParseConfig(uncommentedSample(t))
 	require.NoError(t, err)
 
-	cfg.Storage.DefaultDataDir = ""
+	cfg.Storage.DataPath = ""
 	cfg.Service.Methods.QueueLimit = nil
 	cfg.Service.Methods.MaxExecutionDuration = nil
 	cfg.Service.Methods.GetNetwork.FriendbotURL = ""
-	cfg.Service.Preflight = config.PreflightConfig{}
-	cfg.Backfill.Workers = nil
+	sim := &cfg.Service.Methods.SimulateTransaction
+	sim.WorkerCount, sim.WorkerQueueSize, sim.EnableDebug, sim.MemoryLimit = nil, nil, nil, nil
+	cfg.Backfill.WorkerCount = nil
 	cfg.Backfill.DataStore = config.DataStoreConfig{}
-	cfg.Ingestion.CaptiveCoreConfig = ""
-	cfg.Ingestion.HistoryArchiveURLs = nil
-	cfg.Ingestion.StellarCoreBinaryPath = ""
-	cfg.Ingestion.CoreHTTPQueryThreadPoolSize = nil
+	cfg.CaptiveCore.Network = "" // an example, not a default
+	cfg.CaptiveCore.ConfigPath = ""
+	cfg.CaptiveCore.HistoryArchiveURLs = nil
+	cfg.CaptiveCore.BinaryPath = ""
+	cfg.CaptiveCore.HTTPQueryThreadPoolSize = nil
 
 	assert.Equal(t, config.Config{}.WithDefaults(), cfg.WithDefaults())
 }
