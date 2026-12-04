@@ -2,6 +2,7 @@ package rocksdb
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -357,7 +358,7 @@ func TestStore_BatchMultiGet_RoundTrip(t *testing.T) {
 	}
 
 	keys := [][]byte{{0}, {1}, {2}, {3}, {4}}
-	values, err := s.BatchMultiGet(defaultCFName, keys)
+	values, err := s.BatchMultiGet(context.Background(), defaultCFName, keys)
 	require.NoError(t, err)
 	require.Len(t, values, len(keys))
 	for i, v := range values {
@@ -373,7 +374,7 @@ func TestStore_BatchMultiGet_MissingKeysReturnNil(t *testing.T) {
 
 	// Keys {0, 2, 4} are absent; {1, 3} are present. Strict ascending order.
 	keys := [][]byte{{0}, {1}, {2}, {3}, {4}}
-	values, err := s.BatchMultiGet(defaultCFName, keys)
+	values, err := s.BatchMultiGet(context.Background(), defaultCFName, keys)
 	require.NoError(t, err)
 	require.Len(t, values, 5)
 	assert.Nil(t, values[0])
@@ -383,9 +384,30 @@ func TestStore_BatchMultiGet_MissingKeysReturnNil(t *testing.T) {
 	assert.Nil(t, values[4])
 }
 
+// Split across goroutines, every value still lands at its key's position.
+func TestStore_BatchMultiGet_SplitAcrossGoroutines(t *testing.T) {
+	s, err := New(Config{Path: t.TempDir(), Logger: silentLogger(), MultiGetConcurrency: 4})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = s.Close() })
+	keys, want := make([][]byte, 0, 61), make([][]byte, 0, 61)
+	for key := range byte(61) {
+		var value []byte
+		if key%3 != 0 {
+			value = []byte{key, 'v'}
+			require.NoError(t, s.Put(defaultCFName, []byte{key}, value))
+		}
+		keys = append(keys, []byte{key})
+		want = append(want, value)
+	}
+
+	values, err := s.BatchMultiGet(context.Background(), defaultCFName, keys)
+	require.NoError(t, err)
+	require.Equal(t, want, values)
+}
+
 func TestStore_BatchMultiGet_EmptyInput(t *testing.T) {
 	s := openTestStore(t, nil)
-	values, err := s.BatchMultiGet(defaultCFName, nil)
+	values, err := s.BatchMultiGet(context.Background(), defaultCFName, nil)
 	require.NoError(t, err)
 	assert.Nil(t, values)
 }
@@ -394,13 +416,13 @@ func TestStore_BatchMultiGet_ClosedStoreErrors(t *testing.T) {
 	s := openTestStore(t, nil)
 	require.NoError(t, s.Close())
 
-	_, err := s.BatchMultiGet(defaultCFName, [][]byte{{0}})
+	_, err := s.BatchMultiGet(context.Background(), defaultCFName, [][]byte{{0}})
 	require.ErrorIs(t, err, ErrStoreClosed)
 }
 
 func TestStore_BatchMultiGet_UnknownCFErrors(t *testing.T) {
 	s := openTestStore(t, nil)
-	_, err := s.BatchMultiGet("missing", [][]byte{{0}})
+	_, err := s.BatchMultiGet(context.Background(), "missing", [][]byte{{0}})
 	require.ErrorIs(t, err, ErrCFNotFound)
 }
 

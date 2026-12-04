@@ -74,6 +74,8 @@ type LedgerResult struct {
 // ledger and fails run() before the loop starts — the daemon wedges rather
 // than serve fee stats that silently miss a ledger.
 func (s *HotService) Ingest(seq uint32, lcmView xdr.LedgerCloseMetaView) (LedgerResult, error) {
+	pending := s.db.StartCompress(seq, lcmView)
+	defer pending.Discard()
 	walkStart := time.Now()
 	txParts, err := sdkingest.ExtractLedgerTxParts(lcmView)
 	walkDur := time.Since(walkStart)
@@ -84,7 +86,7 @@ func (s *HotService) Ingest(seq uint32, lcmView xdr.LedgerCloseMetaView) (Ledger
 		return LedgerResult{}, fmt.Errorf("extract ledger tx parts seq %d: %w", seq, err)
 	}
 
-	rep, err := s.db.IngestLedger(seq, lcmView, txParts)
+	rep, err := s.db.IngestLedger(seq, lcmView, txParts, pending)
 	rep.Phases[hotchunk.PhaseExtract].Dur += walkDur
 
 	last := hotchunk.NumPhases - 1

@@ -156,6 +156,8 @@ func requireSealedSlabs(t *testing.T, store *rocksdb.Store, want uint32) {
 }
 
 func TestHotIndex_AnswersAcrossSealedAndLiveSlabs(t *testing.T) {
+	defer func(n int) { matchBatchSize = n }(matchBatchSize)
+	matchBatchSize = 7 // batches that end mid-slab and span two
 	x, store := openIndexForTest(t)
 	f := newIndexFeed()
 	// Ledgers that do not divide a slab, so slabs end mid-ledger.

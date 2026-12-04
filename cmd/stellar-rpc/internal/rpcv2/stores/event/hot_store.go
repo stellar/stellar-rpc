@@ -254,7 +254,7 @@ func (h *HotStore) FetchEvents(ctx context.Context, eventIDs []uint32) ([]Payloa
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		batch, err := h.chunkStore.BatchMultiGet(DataCF, keys[lo:min(lo+step, len(keys))])
+		batch, err := h.chunkStore.BatchMultiGet(ctx, DataCF, keys[lo:min(lo+step, len(keys))])
 		if err != nil {
 			return nil, fmt.Errorf("events: batch fetch from chunk %s: %w", h.chunkID, err)
 		}
