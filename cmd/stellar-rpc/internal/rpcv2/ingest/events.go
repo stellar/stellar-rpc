@@ -154,8 +154,8 @@ func (e *eventsCold) ingestSeq(seq uint32, closedAt int64, txParts []sdkingest.L
 	// events, or a V0 ledger that PayloadsFromLedgerEvents shapes to zero payloads)
 	// runs zero iterations but still emits term_index/write samples and advances
 	// offsets below, so every ledger contributes exactly one sample to each of the
-	// two per-ledger events stage histograms — a consumer can divide a stage total
-	// by the ledger count.
+	// two per-ledger events stages — a consumer of the IngestStage signal (the
+	// bench report) can divide a stage total by the ledger count.
 	var termDur, writeDur time.Duration
 	for i := range payloads {
 		tstart := time.Now()
@@ -181,7 +181,7 @@ func (e *eventsCold) ingestSeq(seq uint32, closedAt int64, txParts []sdkingest.L
 	// this writer emits. The PayloadsFromLedgerEvents shaping at the top of the
 	// function folds into the ColdIngest total without its own stage; the shared
 	// ExtractLedgerTxParts walk is metered once, ledger-scoped, by the ColdExtract
-	// signal (chunk_extract_duration_seconds). uint32(len(payloads)) is 0 for an
+	// signal. uint32(len(payloads)) is 0 for an
 	// empty ledger — an explicit Append(seq, 0) that records the empty ledger.
 	wstart := time.Now()
 	//nolint:gosec // the overflow guard above proved startID+len(payloads) fits in uint32

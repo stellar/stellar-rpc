@@ -70,8 +70,8 @@ type ColdDirs struct {
 // artifact model) and a retry's overwrite is the cleanup.
 //
 // A failed attempt reports no ColdChunkTotal and no ColdIngest. It reaches only
-// the scheduler's logs and its retry counter, which does not count the last
-// failed attempt: no retry follows it, and the process stops.
+// the scheduler's logs and its retry counter, which counts an attempt when its
+// retry is scheduled: the last failed attempt gets no count.
 func WriteColdChunk(
 	ctx context.Context,
 	logger *supportlog.Entry,

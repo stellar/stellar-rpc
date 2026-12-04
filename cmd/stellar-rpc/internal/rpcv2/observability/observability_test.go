@@ -18,81 +18,128 @@ func TestMetricsOrNop_NilNeverPanics(t *testing.T) {
 	m := MetricsOrNop(nil)
 	require.NotNil(t, m)
 	m.LastCommitted(5)
-	m.RetentionFloor(2)
-	m.ChunkBoundary()
+	m.LastCommittedCloseTime(1700000000)
 	m.LiveHotChunks(3)
-	m.BackfillPass(time.Second)
-	m.Freeze(time.Second)
+	m.ChunksRemaining(1)
+	m.TxHashIndexesRemaining(1)
 	m.Rebuild(time.Second)
-	m.Discard(1, time.Second)
-	m.Prune(2, time.Second)
-	m.BackfillRetry()
-	m.BackfillPlanned(1)
-	m.BackfillCompleted(1)
+	m.FailedDeletions(1)
+	m.TxIndexInconsistency()
+	m.Freeze(time.Second)
 }
 
 // ---------------------------------------------------------------------------
 // PrometheusMetrics — registration + signal recording into the registry.
 // ---------------------------------------------------------------------------
 
+// gather returns every exported series as "name" or "name{label value}" → value.
+func gather(t *testing.T, reg *prometheus.Registry) map[string]float64 {
+	t.Helper()
+	families, err := reg.Gather()
+	require.NoError(t, err)
+	values := map[string]float64{}
+	for _, mf := range families {
+		for _, metric := range mf.GetMetric() {
+			name := mf.GetName()
+			if labels := metric.GetLabel(); len(labels) == 1 &&
+				(labels[0].GetName() == "reason" || labels[0].GetName() == "task") {
+				name += "{" + labels[0].GetValue() + "}"
+			} else {
+				require.Empty(t, labels, "%s: only the reason and task labels are expected", name)
+			}
+			switch {
+			case metric.GetGauge() != nil:
+				values[name] = metric.GetGauge().GetValue()
+			case metric.GetCounter() != nil:
+				values[name] = metric.GetCounter().GetValue()
+			default:
+				t.Fatalf("unexpected metric type for %s", name)
+			}
+		}
+	}
+	return values
+}
+
 // NewPrometheusMetrics registers without panicking and every signal updates the
-// underlying collectors (asserted by gathering the registry).
+// underlying collectors (asserted by gathering the registry). A collector built
+// but left out of MustRegister is a silent no-op: it takes every signal and
+// exports nothing. Gathering each one is what makes that visible.
 func TestPrometheusMetrics_RegistersAndRecords(t *testing.T) {
 	reg := prometheus.NewRegistry()
 	m := NewPrometheusMetrics(reg, "test_ns")
 
 	m.LastCommitted(58)
-	m.RetentionFloor(12)
+	m.LastCommittedCloseTime(1700000000)
 	m.LiveHotChunks(4)
-	m.ChunkBoundary()
-	m.ChunkBoundary()
-	m.BackfillPass(250 * time.Millisecond)
-	m.Freeze(100 * time.Millisecond)
-	m.Rebuild(50 * time.Millisecond)
-	m.Discard(3, 20*time.Millisecond)
-	m.Prune(2, 5*time.Millisecond)
-	m.BackfillPlanned(200)
-	m.BackfillCompleted(37)
-	m.BackfillRetry()
-	m.BackfillRetry()
+	m.ChunksRemaining(200)
+	m.TxHashIndexesRemaining(3)
+	m.Rebuild(1500 * time.Millisecond)
+	m.TaskRetry(TaskChunk)
+	m.TaskRetry(TaskChunk)
+	m.FailedDeletions(2)
+	m.Freeze(100 * time.Millisecond) // not exported
 
-	families, err := reg.Gather()
-	require.NoError(t, err)
-
-	values := map[string]float64{}
-	counts := map[string]uint64{}
-	for _, mf := range families {
-		for _, metric := range mf.GetMetric() {
-			name := mf.GetName()
-			switch {
-			case metric.GetGauge() != nil:
-				values[name] = metric.GetGauge().GetValue()
-			case metric.GetCounter() != nil:
-				values[name] += metric.GetCounter().GetValue()
-			case metric.GetHistogram() != nil:
-				counts[name] += metric.GetHistogram().GetSampleCount()
-			}
-		}
+	values := gather(t, reg)
+	// Five integrity reasons read process-wide tallies, which other tests in
+	// this binary may move: pin that they are exported, not their values.
+	const integrity = "test_ns_storage_integrity_errors_total"
+	for _, reason := range []string{
+		reasonChunkUnavailable, reasonLedgerFileMissing, reasonEventsFileMissing,
+		reasonTxHashIndexFileMissing, reasonHotStoreClosed,
+	} {
+		series := integrity + "{" + reason + "}"
+		require.Contains(t, values, series, "every reason is exported, zero included")
+		delete(values, series)
 	}
+	mismatch := integrity + "{" + reasonHotTxIndexMismatch + "}"
+	assert.Equal(t, map[string]float64{
+		"test_ns_ingest_local_latest_ledger":                         58,
+		"test_ns_ingest_local_latest_ledger_close_timestamp_seconds": 1700000000,
+		"test_ns_ingest_ledgers_remaining":                           2_000_000,
+		"test_ns_ingest_txhash_indexes_remaining":                    3,
+		"test_ns_ingest_txhash_index_last_build_duration_seconds":    1.5,
+		"test_ns_ingest_task_retries_total{" + TaskChunk + "}":       2,
+		"test_ns_ingest_task_retries_total{" + TaskTxHashIndex + "}": 0,
+		"test_ns_storage_rocksdb_chunks":                             4,
+		"test_ns_storage_failed_deletions":                           2,
+		mismatch:                                                     0,
+	}, values, "exactly these series, with these values")
 
-	assert.InDelta(t, float64(58), values["test_ns_fullhistory_streaming_last_committed_ledger"], 0)
-	assert.InDelta(t, float64(12), values["test_ns_fullhistory_streaming_retention_floor_ledger"], 0)
-	assert.InDelta(t, float64(4), values["test_ns_fullhistory_streaming_live_hot_chunks"], 0)
-	assert.InDelta(t, float64(2), values["test_ns_fullhistory_streaming_chunk_boundaries_total"], 0)
-	assert.InDelta(t, float64(3), values["test_ns_fullhistory_streaming_discarded_hot_chunks_total"], 0)
-	assert.InDelta(t, float64(2), values["test_ns_fullhistory_streaming_pruned_artifacts_total"], 0)
-	// A collector built but left out of MustRegister is a silent no-op: it
-	// takes every signal and exports nothing. Gathering each one is what makes
-	// that visible.
-	assert.InDelta(t, float64(200), values["test_ns_fullhistory_streaming_backfill_chunks_planned"], 0)
-	assert.InDelta(t, float64(37), values["test_ns_fullhistory_streaming_backfill_chunks_completed"], 0)
-	assert.InDelta(t, float64(2), values["test_ns_fullhistory_streaming_backfill_task_retries_total"], 0)
+	m.TxIndexInconsistency()
+	assert.InDelta(t, 1, gather(t, reg)[mismatch], 0)
+}
 
-	_, exported := values["test_ns_fullhistory_streaming_open_snapshots"]
-	assert.True(t, exported, "open_snapshots gauge must be registered")
+// These gauges have no series until their first Set: a zero would read as a
+// real close time, a real build duration, a finished backfill, or a run with
+// no failed deletion.
+func TestPrometheusMetrics_UnsetGaugesExportNothing(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	m := NewPrometheusMetrics(reg, "test_ns")
 
-	// Phase-duration histogram saw backfill_pass + freeze + rebuild + discard + prune = 5 observations.
-	assert.Equal(t, uint64(5), counts["test_ns_fullhistory_streaming_phase_duration_seconds"])
+	values := gather(t, reg)
+	assert.NotContains(t, values, "test_ns_ingest_local_latest_ledger_close_timestamp_seconds")
+	assert.NotContains(t, values, "test_ns_ingest_txhash_index_last_build_duration_seconds")
+	assert.NotContains(t, values, "test_ns_ingest_ledgers_remaining")
+	assert.NotContains(t, values, "test_ns_ingest_txhash_indexes_remaining")
+	assert.NotContains(t, values, "test_ns_storage_failed_deletions")
+	assert.NotContains(t, values, "test_ns_storage_rocksdb_chunks")
+	assert.NotContains(t, values, "test_ns_ingest_local_latest_ledger")
+
+	m.LastCommitted(0)
+	m.LastCommittedCloseTime(0)
+	m.ChunksRemaining(0)
+	m.FailedDeletions(0)
+	m.LiveHotChunks(0)
+	values = gather(t, reg)
+	for _, name := range []string{
+		"test_ns_ingest_local_latest_ledger",
+		"test_ns_ingest_local_latest_ledger_close_timestamp_seconds",
+		"test_ns_ingest_ledgers_remaining",
+		"test_ns_storage_failed_deletions",
+		"test_ns_storage_rocksdb_chunks",
+	} {
+		assert.Contains(t, values, name, "a Set exports the series, zero included")
+	}
 }
 
 // Double-registration on the same registry panics (one sink per registry).
