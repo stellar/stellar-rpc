@@ -210,6 +210,8 @@ enable_debug = false
 [backfill]
 # Chunks backfilled in parallel. Default: GOMAXPROCS.
 #worker_count = 8
+# Workers each txhash index build uses. Default: half of GOMAXPROCS.
+#txhash_index_worker_count = 4
 # Retries for a failed chunk before the daemon stops; 0 means none.
 retry_limit = 3
 

@@ -23,6 +23,7 @@ import (
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/backfill"
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/chunk"
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/geometry"
+	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/stores/txhash"
 )
 
 // Config is the on-disk --config-path TOML schema for the full-history daemon (design
@@ -319,6 +320,10 @@ type BackfillConfig struct {
 	// Concurrent task-slot count for bulk backfill; >= 1. Default GOMAXPROCS.
 	// Named like [service.methods.simulateTransaction].worker_count.
 	WorkerCount *int `toml:"worker_count"`
+
+	// Worker count of each tx-hash index build; >= 1. Default half of
+	// GOMAXPROCS, at least 1.
+	TxhashIndexWorkerCount *int `toml:"txhash_index_worker_count"`
 
 	// Per-task retries before the daemon aborts; >= 0 (0 = run once). Default
 	// DefaultRetryLimit. Named like v1's buffered_storage_backend_config.retry_limit.
@@ -687,6 +692,10 @@ func (cfg Config) WithDefaults() Config {
 	if cfg.Backfill.WorkerCount == nil {
 		v := backfill.DefaultWorkers()
 		cfg.Backfill.WorkerCount = &v
+	}
+	if cfg.Backfill.TxhashIndexWorkerCount == nil {
+		v := txhash.DefaultBuildWorkers()
+		cfg.Backfill.TxhashIndexWorkerCount = &v
 	}
 	if cfg.Backfill.RetryLimit == nil {
 		v := DefaultRetryLimit

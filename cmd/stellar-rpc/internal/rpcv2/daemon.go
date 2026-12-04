@@ -425,6 +425,7 @@ func startConfig(
 			Backend: backend,
 			Sink:    sink,
 		},
+		Build: backfill.BuildConfig{Workers: deref(cfg.Backfill.TxhashIndexWorkerCount)},
 	}
 	return StartConfig{
 		Exec:       exec,
