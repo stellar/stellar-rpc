@@ -211,7 +211,7 @@ func legacyParseTransaction(lcm xdr.LedgerCloseMeta, ingestTx ingest.LedgerTrans
 	if err != nil {
 		return tx, err
 	}
-	tx.Events = make([][]byte, 0, len(diagEvents))
+	tx.Events = make([]xdr.DiagnosticEventView, 0, len(diagEvents))
 	for _, event := range diagEvents {
 		raw, ierr := event.MarshalBinary()
 		if ierr != nil {
@@ -219,7 +219,7 @@ func legacyParseTransaction(lcm xdr.LedgerCloseMeta, ingestTx ingest.LedgerTrans
 		}
 		tx.Events = append(tx.Events, raw)
 	}
-	tx.TransactionEvents = make([][]byte, 0, len(allEvents.TransactionEvents))
+	tx.TransactionEvents = make([]xdr.TransactionEventView, 0, len(allEvents.TransactionEvents))
 	for _, event := range allEvents.TransactionEvents {
 		raw, ierr := event.MarshalBinary()
 		if ierr != nil {
@@ -227,9 +227,9 @@ func legacyParseTransaction(lcm xdr.LedgerCloseMeta, ingestTx ingest.LedgerTrans
 		}
 		tx.TransactionEvents = append(tx.TransactionEvents, raw)
 	}
-	tx.ContractEvents = make([][][]byte, 0, len(allEvents.OperationEvents))
+	tx.ContractEvents = make([][]xdr.ContractEventView, 0, len(allEvents.OperationEvents))
 	for _, opEvents := range allEvents.OperationEvents {
-		events := make([][]byte, 0, len(opEvents))
+		events := make([]xdr.ContractEventView, 0, len(opEvents))
 		for _, event := range opEvents {
 			raw, ierr := event.MarshalBinary()
 			if ierr != nil {
@@ -700,9 +700,9 @@ func TestTransactionInfo_FieldMapping(t *testing.T) {
 		Result:            marshal(&result),
 		Meta:              marshal(&meta),
 		Envelope:          marshal(&envelope),
-		Events:            [][]byte{marshal(&diagnostic)},
-		TransactionEvents: [][]byte{marshal(&txEvent)},
-		ContractEvents:    [][][]byte{{marshal(&opEventA)}, {marshal(&opEventB)}},
+		Events:            []xdr.DiagnosticEventView{marshal(&diagnostic)},
+		TransactionEvents: []xdr.TransactionEventView{marshal(&txEvent)},
+		ContractEvents:    [][]xdr.ContractEventView{{marshal(&opEventA)}, {marshal(&opEventB)}},
 		FeeBump:           true,
 		ApplicationOrder:  7,
 		Successful:        true,

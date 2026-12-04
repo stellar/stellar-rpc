@@ -149,7 +149,7 @@ func getSimulationResults(
 			return nil, err
 		}
 
-		auths, err := budget.ConvertSlice(xdr.SorobanAuthorizationEntry{}, preflight.Auth)
+		auths, err := xdr2json.ConvertSlice(budget, xdr.SorobanAuthorizationEntry{}, preflight.Auth)
 		if err != nil {
 			return nil, err
 		}
@@ -253,7 +253,7 @@ func formatResponse(preflight Preflight,
 			return protocol.SimulateTransactionResponse{}, err
 		}
 
-		simResp.EventsJSON, err = budget.ConvertSlice(xdr.DiagnosticEvent{}, preflight.Events)
+		simResp.EventsJSON, err = xdr2json.ConvertSlice(budget, xdr.DiagnosticEvent{}, preflight.Events)
 		if err != nil {
 			return protocol.SimulateTransactionResponse{}, err
 		}

@@ -229,7 +229,7 @@ func validateAuthMode(opType xdr.OperationType, hasAuth bool, authModeRef *strin
 }
 
 // helper function to base64 encode slices of slices like ContractEvents
-func base64EncodeSliceOfSlices(in [][][]byte) [][]string {
+func base64EncodeSliceOfSlices[T ~[]byte](in [][]T) [][]string {
 	xdrStrings := make([][]string, 0, len(in))
 	for _, value := range in {
 		encodedVal := base64EncodeSlice(value)
@@ -238,7 +238,7 @@ func base64EncodeSliceOfSlices(in [][][]byte) [][]string {
 	return xdrStrings
 }
 
-func base64EncodeSlice(in [][]byte) []string {
+func base64EncodeSlice[T ~[]byte](in []T) []string {
 	result := make([]string, len(in))
 	for i, v := range in {
 		result[i] = base64.StdEncoding.EncodeToString(v)

@@ -43,7 +43,8 @@ func TestGetTransaction_HotHit(t *testing.T) {
 	assert.Equal(t, mustMarshal(t, &txs[0].meta), got.Meta)
 	require.Len(t, got.ContractEvents, 1, "one operation")
 	require.Len(t, got.ContractEvents[0], 1, "one event in the operation")
-	assert.Equal(t, mustMarshal(t, &txs[0].meta.V4.Operations[0].Events[0]), got.ContractEvents[0][0])
+	wantEvent := mustMarshal(t, &txs[0].meta.V4.Operations[0].Events[0])
+	assert.Equal(t, xdr.ContractEventView(wantEvent), got.ContractEvents[0][0])
 	assert.Empty(t, got.TransactionEvents)
 	assert.Empty(t, got.Events, "no diagnostic events in the fixture")
 }
