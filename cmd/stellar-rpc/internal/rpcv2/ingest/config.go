@@ -34,9 +34,9 @@ type Config struct {
 }
 
 // validate rejects a Config with no enabled data types, a txhash/events
-// config missing its cold-index secret, or a txhash config missing its
-// payload base.
-func (c Config) validate() error {
+// config missing its cold-index secret, a txhash config missing its payload
+// base, or an enabled data type whose path dirs leaves empty.
+func (c Config) validate(dirs ColdDirs) error {
 	if !c.Ledgers && !c.Txhash && !c.Events {
 		return errors.New("ingest: Config enables no data types (set at least one of Ledgers/Txhash/Events)")
 	}
@@ -59,6 +59,19 @@ func (c Config) validate() error {
 	}
 	if c.Events && isZeroSecret(c.EventsSecret) {
 		return errors.New("ingest: EventsSecret is all zero (blinding disabled — derive a per-index secret)")
+	}
+	return dirs.check(c)
+}
+
+// check refuses a data type cfg enables whose path dirs leaves empty.
+func (dirs ColdDirs) check(cfg Config) error {
+	switch {
+	case cfg.Ledgers && dirs.LedgerPack == "":
+		return errors.New("ingest: ledgers enabled but its ColdDirs path is empty")
+	case cfg.Txhash && (dirs.TxhashBin == "" || dirs.TxhashRuns == ""):
+		return errors.New("ingest: txhash enabled but its ColdDirs path is empty")
+	case cfg.Events && (dirs.Events.Data == "" || dirs.Events.Index == "" || dirs.Events.Scratch == ""):
+		return errors.New("ingest: events enabled but its ColdDirs path is empty")
 	}
 	return nil
 }

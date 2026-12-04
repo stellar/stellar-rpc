@@ -46,7 +46,9 @@ data_path = "/var/stellar/rpc-v2"
 # txhashes take the builds' bulk reads and writes, so keep them off the
 # volumes that serve queries: hot, ledgers, events, events_index and
 # txhash_index. A first start holds every window's .bin files at once, so size
-# txhashes for the full history.
+# txhashes for the full history. While the daemon serves queries, freezes
+# copy ledgers out of hot at up to 64 MiB/s, so give hot that much throughput
+# beyond what its queries read.
 #catalog = ""        # {data_path}/catalog/rocksdb  (catalog RocksDB)
 #ledgers = ""        # {data_path}/ledgers          (ledger packs)
 #events = ""         # {data_path}/events/data      (event packs)

@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"os"
 
+	"golang.org/x/time/rate"
+
 	"github.com/stellar/go-stellar-sdk/ingest/ledgerbackend"
 	supportlog "github.com/stellar/go-stellar-sdk/support/log"
 
@@ -44,6 +46,11 @@ type ProcessConfig struct {
 	// compaction and read a just-deleted file. Nil during the startup catch-up
 	// (before ingestion starts, so no writer is open), where a read-only reopen is safe.
 	HotHandle func(chunk.ID) (*hotchunk.DB, bool)
+
+	// FreezeCopyLimit, if set, limits the freezes' ledger copies (see
+	// ledger.NewFreezeCopyLimit). Nil during the startup catch-up, which runs
+	// before serving starts, so its freezes copy at full speed.
+	FreezeCopyLimit *rate.Limiter
 }
 
 func (cfg ProcessConfig) validate() error {
@@ -88,8 +95,9 @@ func ingestConfigFor(s catalog.ArtifactSet, chunkID chunk.ID, cfg ProcessConfig)
 // processChunk materializes the requested cold artifacts for ONE chunk via the
 // one-write protocol (rule 1): a "frozen" kind self-skips; the rest are marked
 // "freezing", written, fsynced, then flipped "frozen". It resolves the chunk's
-// ledger source, then drives the source-blind ingest.WriteColdChunk over its raw
-// ledger iterator.
+// source, then freezes a complete hot DB with ingest.FreezeColdChunk, or drives
+// the source-blind ingest.WriteColdChunk over any other source's raw ledgers. A
+// hot DB the freeze fails on gives way to the next source.
 func processChunk(ctx context.Context, chunkID chunk.ID, artifacts catalog.ArtifactSet, cfg ProcessConfig) error {
 	if err := cfg.validate(); err != nil {
 		return err
@@ -114,7 +122,7 @@ func processChunk(ctx context.Context, chunkID chunk.ID, artifacts catalog.Artif
 	// Choose the source before marking "freezing": a source error (a missing pack
 	// or a coverage timeout) must not leave "freezing" debris for a chunk we then
 	// refuse to produce. closeSource releases any opened hot DB after the pass.
-	src, closeSource, err := backfillSource(ctx, chunkID, artifacts, cfg)
+	src, hot, closeSource, err := backfillSource(ctx, chunkID, artifacts, cfg)
 	if err != nil {
 		return err
 	}
@@ -128,20 +136,34 @@ func processChunk(ctx context.Context, chunkID chunk.ID, artifacts catalog.Artif
 		return fmt.Errorf("mark freezing chunk %s %s: %w", chunkID, artifacts, merr)
 	}
 
-	// one-write:create — materialize this chunk's cold artifacts from the resolved
-	// source's raw ledger iterator. WriteColdChunk is source-blind.
+	// one-write:create — materialize this chunk's cold artifacts: from a complete
+	// hot DB's column families (FreezeColdChunk), or else from the resolved
+	// source's raw ledger iterator (WriteColdChunk, which is source-blind).
 	dirs := ingest.ColdDirs{
 		LedgerPack: layout.LedgerPackPath(chunkID),
 		TxhashBin:  layout.TxHashBinPath(chunkID),
 		TxhashRuns: layout.TxHashRunsDir(chunkID),
 		Events:     layout.EventsColdDirs(chunkID),
 	}
-	raw := src.RawLedgers(ctx, ledgerbackend.BoundedRange(chunkID.FirstLedger(), chunkID.LastLedger()))
 	ic := ingestConfigFor(artifacts, chunkID, cfg)
-	if rerr := ingest.WriteColdChunk(
-		ctx, cfg.Logger, chunkID, raw, dirs, cfg.Sink, ic,
-	); rerr != nil {
-		return fmt.Errorf("cold ingest chunk %s %s: %w", chunkID, artifacts, rerr)
+	if hot != nil {
+		err = ingest.FreezeColdChunk(ctx, cfg.Logger, chunkID, hot, dirs, cfg.Sink, ic, cfg.FreezeCopyLimit)
+		if err != nil && ctx.Err() == nil {
+			_ = closeSource()
+			// The next source's build overwrites whatever the failed freeze left.
+			cfg.Logger.WithError(err).WithField("chunk", chunkID.String()).
+				Error("freezing the chunk from its hot DB failed, building it from the next source")
+			src, err = streamSource(ctx, chunkID, artifacts, cfg)
+		}
+		if err != nil {
+			return fmt.Errorf("freeze chunk %s %s: %w", chunkID, artifacts, err)
+		}
+	}
+	if src != nil {
+		raw := src.RawLedgers(ctx, ledgerbackend.BoundedRange(chunkID.FirstLedger(), chunkID.LastLedger()))
+		if rerr := ingest.WriteColdChunk(ctx, cfg.Logger, chunkID, raw, dirs, cfg.Sink, ic); rerr != nil {
+			return fmt.Errorf("cold ingest chunk %s %s: %w", chunkID, artifacts, rerr)
+		}
 	}
 
 	// one-write:barrier — fsync each file and its dirents, and the removal of the
@@ -166,8 +188,9 @@ func processChunk(ctx context.Context, chunkID chunk.ID, artifacts catalog.Artif
 	return nil
 }
 
-// backfillSource picks a chunk's ledger source (+ a closer for an opened hot DB;
-// no-op otherwise), in preference order:
+// backfillSource picks a chunk's source (+ a closer for an opened hot DB; no-op
+// otherwise): a complete hot DB, which the chunk freezes from directly, or else
+// a ledger stream. In preference order:
 //  1. a ready, COMPLETE hot tier (decision (a): maxCommittedSeq >= last ledger);
 //     incomplete-but-present is staleness that falls through (re-derivation
 //     recovers it); a "ready" DB that won't open is an ordinary run-failing error
@@ -176,45 +199,53 @@ func processChunk(ctx context.Context, chunkID chunk.ID, artifacts catalog.Artif
 //  3. the bulk backend, gated by a bounded waitForCoverage on its Tip.
 func backfillSource(
 	ctx context.Context, chunkID chunk.ID, artifacts catalog.ArtifactSet, cfg ProcessConfig,
-) (ledgerbackend.LedgerStream, func() error, error) {
+) (ledgerbackend.LedgerStream, *hotchunk.DB, func() error, error) {
 	noClose := func() error { return nil }
-	cat := cfg.Catalog
-	layout := cat.Layout()
 	logger := cfg.Logger.WithField("chunk", chunkID.String())
 
 	// (1) Hot branch: only when the hot key is "ready". A "transient" key (mid-op
 	// or recovery-demoted) is not a read source; an absent key falls through.
-	src, closer, used, herr := resolveHotSource(chunkID, cfg)
+	hot, closer, used, herr := resolveHotSource(chunkID, cfg)
 	if herr != nil {
-		return nil, noClose, herr // hot-DB open failure — fails the run, never auto-healed
+		return nil, nil, noClose, herr // hot-DB open failure — fails the run, never auto-healed
 	}
 	if used {
 		logger.WithField("source", "hot tier").Info("chunk build started")
-		return src, closer, nil
+		return nil, hot, closer, nil
 	}
+	src, err := streamSource(ctx, chunkID, artifacts, cfg)
+	return src, nil, noClose, err
+}
+
+// streamSource is backfillSource's choice after the hot tier: steps 2 and 3.
+func streamSource(
+	ctx context.Context, chunkID chunk.ID, artifacts catalog.ArtifactSet, cfg ProcessConfig,
+) (ledgerbackend.LedgerStream, error) {
+	cat := cfg.Catalog
+	layout := cat.Layout()
+	logger := cfg.Logger.WithField("chunk", chunkID.String())
 
 	// (2) Frozen local .pack, only when ledgers is not requested (producing ledgers
 	// from the pack we'd write would be circular).
 	ledgersState, err := cat.State(chunkID, geometry.KindLedgers)
 	if err != nil {
-		return nil, noClose, fmt.Errorf("read ledgers state chunk %s: %w", chunkID, err)
+		return nil, fmt.Errorf("read ledgers state chunk %s: %w", chunkID, err)
 	}
 	if ledgersState == geometry.StateFrozen && !artifacts.Has(geometry.KindLedgers) {
 		packPath := layout.LedgerPackPath(chunkID)
 		if _, serr := os.Stat(packPath); serr == nil {
 			logger.WithField("source", "frozen pack").Info("chunk build started")
-			return ledger.NewPackStream(packPath, logger), noClose, nil
+			return ledger.NewPackStream(packPath, logger), nil
 		}
 		// frozen ⇒ file exists; a missing pack is a bug, not a re-download trigger.
-		return nil, noClose, fmt.Errorf(
+		return nil, fmt.Errorf(
 			"chunk %s ledgers is %q but pack file is missing at %s",
 			chunkID, geometry.StateFrozen, packPath)
 	}
 
 	// (3) Bulk backend — the only source for a chunk with no local copy.
 	if cfg.Backend == nil {
-		return nil, noClose, fmt.Errorf(
-			"chunk %s has no local copy and no bulk backend is configured", chunkID)
+		return nil, fmt.Errorf("chunk %s has no usable local copy and no bulk backend is configured", chunkID)
 	}
 	// The coverage wait is mandatory before reading the bulk backend: the freeze
 	// must block until the backend's tip covers the chunk (design: backfillSource
@@ -222,25 +253,25 @@ func backfillSource(
 	if werr := waitForCoverage(
 		ctx, cfg.Logger, cfg.Backend, chunkID.LastLedger(), defaultCoveragePollInterval, defaultCoverageTimeout,
 	); werr != nil {
-		return nil, noClose, werr
+		return nil, werr
 	}
 	logger.WithField("source", "bulk backend").Info("chunk build started")
-	return cfg.Backend, noClose, nil
+	return cfg.Backend, nil
 }
 
 // resolveHotSource applies the hot branch end to end: it reads the hot key and,
-// only when "ready", tries the hot tier. used=true → src/closer are the hot
+// only when "ready", tries the hot tier. used=true → the DB/closer are the hot
 // source; used=false → no "ready" key or present-but-incomplete (caller falls
 // through); err → a "ready" DB that won't open (fails the run). Keeps backfillSource's
 // hot branch flat.
 func resolveHotSource(
 	chunkID chunk.ID, cfg ProcessConfig,
-) (ledgerbackend.LedgerStream, func() error, bool, error) {
+) (*hotchunk.DB, func() error, bool, error) {
 	// Prefer the registry's shared handle when it holds this chunk; read through it
 	// and never close it — the registry owns the handle.
 	if cfg.HotHandle != nil {
 		if db, ok := cfg.HotHandle(chunkID); ok {
-			return db.Source(), func() error { return nil }, true, nil
+			return db, func() error { return nil }, true, nil
 		}
 	}
 	hotState, err := cfg.Catalog.HotState(chunkID)
@@ -260,11 +291,11 @@ func resolveHotSource(
 // — an ordinary run-failing error, detected lazily on the open.
 func tryHotSource(
 	state geometry.HotState, chunkID chunk.ID, cfg ProcessConfig,
-) (ledgerbackend.LedgerStream, func() error, bool, error) {
+) (*hotchunk.DB, func() error, bool, error) {
 	dirs := cfg.Catalog.Layout().HotChunkDirs(chunkID)
 	// Open the chunk's shared multi-CF DB READ-ONLY via the single ready-open
-	// enforcement site: the freeze reads its ledgers to re-derive the cold artifacts
-	// and must never mutate it (the read-only open replays any un-synced WAL into
+	// enforcement site: the freeze reads its column families to build the cold
+	// artifacts and must never mutate it (the read-only open replays any un-synced WAL into
 	// memtables but persists nothing). An absent or gutted "ready" DB fails the open
 	// — fails the run, never auto-created.
 	hot, err := hotchunk.OpenReadyView(state, dirs, chunkID, cfg.Catalog, cfg.Logger)
@@ -281,7 +312,7 @@ func tryHotSource(
 	// decision (a): complete iff the single DB's maxCommittedSeq reaches the chunk's
 	// last ledger. An empty DB (present==false) cannot be complete.
 	if present && maxSeq >= chunkID.LastLedger() {
-		return hot.Source(), hot.Close, true, nil
+		return hot, hot.Close, true, nil
 	}
 	// Present but incomplete: legitimate staleness — caller falls through.
 	cfg.Logger.Debugf("backfillSource: chunk %s hot tier present but incomplete; falling through", chunkID)

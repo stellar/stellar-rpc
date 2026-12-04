@@ -163,8 +163,7 @@ type Reader interface {
 
 	// All streams every event in this Chunk in chunk-relative
 	// eventID order without intermediate buffering. Equivalent to
-	// FetchRange(ctx, 0, EventCount). (The freeze path does NOT use
-	// this — it re-derives cold artifacts from raw LCMs.)
+	// FetchRange(ctx, 0, EventCount).
 	// Each Payload carries its LedgerSequence, so consumers can
 	// track ledger boundaries without separate signaling.
 	All(ctx context.Context) iter.Seq2[Payload, error]
