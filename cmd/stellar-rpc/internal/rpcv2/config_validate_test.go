@@ -107,7 +107,9 @@ func TestValidateConfig_AcceptsNumericFirstStart(t *testing.T) {
 
 func TestValidateConfig_AcceptsMinWorkersAndZeroRetries(t *testing.T) {
 	cat, _ := testCatalog(t)
-	_, err := callValidate(t, validCfg(1, 0, "genesis"), cat, downTip())
+	cfg := validCfg(1, 0, "genesis")
+	cfg.Backfill.TxhashIndexWorkerCount = new(1)
+	_, err := callValidate(t, cfg, cat, downTip())
 	require.NoError(t, err)
 }
 
@@ -125,6 +127,11 @@ func TestValidateConfig_AcceptsTheMinimumSimulationMemoryLimit(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestValidateConfig_RejectsMalformed(t *testing.T) {
+	indexWorkers := func(n int) config.Config {
+		cfg := validCfg(4, 3, "genesis")
+		cfg.Backfill.TxhashIndexWorkerCount = &n
+		return cfg
+	}
 	tests := []struct {
 		name string
 		cfg  config.Config
@@ -132,6 +139,8 @@ func TestValidateConfig_RejectsMalformed(t *testing.T) {
 	}{
 		{"zero workers", validCfg(0, 3, "genesis"), "worker_count"},
 		{"negative workers", validCfg(-1, 3, "genesis"), "worker_count"},
+		{"zero txhash_index_worker_count", indexWorkers(0), "txhash_index_worker_count"},
+		{"negative txhash_index_worker_count", indexWorkers(-1), "txhash_index_worker_count"},
 		{"negative retry_limit", validCfg(4, -1, "genesis"), "retry_limit"},
 		{"bogus earliest string", validCfg(4, 3, "yesterday"), "earliest_ledger"},
 		{"sub-genesis numeric floor", validCfg(4, 3, "1"), "earliest_ledger"},

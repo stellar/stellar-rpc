@@ -54,6 +54,7 @@ hot = "/mnt/hot"
 
 [backfill]
 worker_count = 8
+txhash_index_worker_count = 6
 retry_limit = 5
 
 [backfill.datastore]
@@ -109,6 +110,7 @@ func TestParseConfig_FullDocument(t *testing.T) {
 	assert.Equal(t, "/mnt/txhash/index", cfg.Storage.TxhashIndex)
 	assert.Equal(t, "/mnt/hot", cfg.Storage.Hot)
 	assert.Equal(t, 8, *cfg.Backfill.WorkerCount)
+	assert.Equal(t, 6, *cfg.Backfill.TxhashIndexWorkerCount)
 	assert.Equal(t, 5, *cfg.Backfill.RetryLimit)
 	assert.Equal(t, "GCS", cfg.Backfill.DataStore.Type)
 	assert.Equal(t, "my-bucket/ledgers", cfg.Backfill.DataStore.Params["destination_bucket_path"])
@@ -128,6 +130,7 @@ func TestParseConfig_MinimalAppliesDefaults(t *testing.T) {
 
 	// Documented defaults filled.
 	assert.Equal(t, runtime.GOMAXPROCS(0), *cfg.Backfill.WorkerCount)
+	assert.Equal(t, max(runtime.GOMAXPROCS(0)/2, 1), *cfg.Backfill.TxhashIndexWorkerCount)
 	assert.Equal(t, DefaultRetryLimit, *cfg.Backfill.RetryLimit)
 	assert.Equal(t, uint32(0), *cfg.History.RetentionWindow)
 	assert.Equal(t, EarliestLedger(DefaultEarliestLedger), cfg.History.EarliestLedger)
@@ -360,6 +363,7 @@ func TestParseConfig_ExplicitZeroPreserved(t *testing.T) {
 data_path = "/d"
 [backfill]
 worker_count = 0
+txhash_index_worker_count = 0
 retry_limit = 0
 [service.methods.getLedgers]
 queue_limit = 0
@@ -369,6 +373,7 @@ config_path = "/cc"
 	cfg, err := ParseConfig([]byte(cfgText))
 	require.NoError(t, err)
 	assert.Equal(t, 0, *cfg.Backfill.WorkerCount)
+	assert.Equal(t, 0, *cfg.Backfill.TxhashIndexWorkerCount)
 	assert.Equal(t, 0, *cfg.Backfill.RetryLimit)
 	assert.Equal(t, uint(0), *cfg.Service.Methods.GetLedgers.QueueLimit)
 }

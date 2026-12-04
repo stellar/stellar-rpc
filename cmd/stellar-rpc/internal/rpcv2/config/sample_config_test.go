@@ -42,6 +42,7 @@ func TestSampleConfig_ShownValuesAreDefaults(t *testing.T) {
 	sim := &cfg.Service.Methods.SimulateTransaction
 	sim.WorkerCount, sim.WorkerQueueSize, sim.EnableDebug, sim.MemoryLimit = nil, nil, nil, nil
 	cfg.Backfill.WorkerCount = nil
+	cfg.Backfill.TxhashIndexWorkerCount = nil
 	cfg.Backfill.DataStore = config.DataStoreConfig{}
 	cfg.CaptiveCore.Network = "" // an example, not a default
 	cfg.CaptiveCore.ConfigPath = ""

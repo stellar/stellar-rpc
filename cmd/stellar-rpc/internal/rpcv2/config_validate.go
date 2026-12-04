@@ -92,6 +92,9 @@ func validateForm(cfg config.Config) error {
 	if workers := deref(cfg.Backfill.WorkerCount); workers < 1 {
 		return fmt.Errorf("[backfill].worker_count must be >= 1 (got %d) — a zero pool deadlocks executePlan", workers)
 	}
+	if indexWorkers := deref(cfg.Backfill.TxhashIndexWorkerCount); indexWorkers < 1 {
+		return fmt.Errorf("[backfill].txhash_index_worker_count must be >= 1 (got %d)", indexWorkers)
+	}
 	if retries := deref(cfg.Backfill.RetryLimit); retries < 0 {
 		return fmt.Errorf("[backfill].retry_limit must be >= 0 (got %d) — 0 means run once, no retry", retries)
 	}

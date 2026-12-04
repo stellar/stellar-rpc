@@ -17,7 +17,9 @@ import (
 //	├── catalog/rocksdb/
 //	├── hot/{chunk:08d}/                     (a hot DB's data files, MANIFEST and other files)
 //	├── hot-wal/{chunk:08d}/                 (a hot DB's WAL)
-//	├── scratch/{chunk:08d}-index.runs/      (while a chunk's events index is built)
+//	├── scratch/
+//	│   ├── {chunk:08d}-index.runs/          (while a chunk's events index is built)
+//	│   └── {chunk:08d}-txhash.runs/         (while a chunk's .bin is built)
 //	├── ledgers/{bucket:05d}/{chunk:08d}.pack
 //	├── events/
 //	│   ├── data/{bucket:05d}/{chunk:08d}-events.pack
@@ -173,6 +175,11 @@ func (l Layout) ChunkPaths(c chunk.ID, kind Kind) ([]string, []string) {
 	return l.ArtifactPaths(c, kind), l.scratchPaths(c, kind)
 }
 
+// TxHashRunsDir is where a build of chunk c's .bin spills its sorted runs.
+func (l Layout) TxHashRunsDir(c chunk.ID) string {
+	return filepath.Join(l.roots.Scratch, txhash.RunsDirName(c))
+}
+
 // TxHashBinPath is a chunk's raw txhash run. Leaf owned by txhash.ColdBinName.
 func (l Layout) TxHashBinPath(c chunk.ID) string {
 	return filepath.Join(l.roots.TxHashRaw, c.BucketID(), txhash.ColdBinName(c))
@@ -228,6 +235,9 @@ func (l Layout) ArtifactPaths(c chunk.ID, kind Kind) []string {
 // before the kind is frozen. A crashed build leaves them, and they are not
 // in ArtifactPaths, so the sweep removes them with the key.
 func (l Layout) scratchPaths(c chunk.ID, kind Kind) []string {
+	if kind == KindTxHash {
+		return []string{l.TxHashRunsDir(c)}
+	}
 	if kind != KindEvents {
 		return nil
 	}
