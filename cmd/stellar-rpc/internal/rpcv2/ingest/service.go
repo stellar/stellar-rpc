@@ -11,10 +11,9 @@ import (
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/stores/hotchunk"
 )
 
-// HotService ingests one live ledger into the hot DB of its chunk. The ledger,
-// its tx hashes and its events commit together in one atomic write
-// (hotchunk.DB.IngestLedger). For each ledger it reports the time of each
-// phase to the sink, and then the total time.
+// HotService commits one live ledger to its chunk's hot DB in one atomic
+// write (hotchunk.DB.IngestLedger). For each ledger it reports the time of
+// each phase to the sink, and then the total time.
 //
 // It also owns the ONE ExtractLedgerTxParts walk of the live path: the walk
 // output feeds both the storage write (hotchunk takes the parts) and the fee
@@ -53,8 +52,9 @@ type LedgerResult struct {
 //   - Success: the time of every phase, the item counts of the three write
 //     phases, and then the total time. The total is more than the sum of the
 //     phases: it also includes the fee update, which is in no phase.
-//   - Failure: the phases up to the one that failed, each with zero items
-//     (nothing committed). No total, and no error: Ingest returns it.
+//   - Failure: the phases up to the one that failed. The write phases carry
+//     their item counts only if the commit landed, which only a failed apply
+//     follows. No total, and no error: Ingest returns it.
 //   - A failed fee update (see below) comes after the commit: every phase is
 //     reported, but no total.
 //
@@ -92,11 +92,7 @@ func (s *HotService) Ingest(seq uint32, lcmView xdr.LedgerCloseMetaView) (Ledger
 		last = rep.Failed
 	}
 	for p := hotchunk.Phase(0); p <= last; p++ {
-		items := rep.Phases[p].Items
-		if err != nil {
-			items = 0 // the failure path committed nothing durably
-		}
-		s.sink.HotPhase(p, rep.Phases[p].Dur, items)
+		s.sink.HotPhase(p, rep.Phases[p].Dur, rep.Phases[p].Items)
 	}
 	if err != nil {
 		return LedgerResult{}, err
