@@ -53,12 +53,12 @@ func ledgerToJSON(lcm, headerRaw []byte) ([]byte, []byte, error) {
 	return closeMetaJSON, headerJSON, nil
 }
 
-func jsonifySlice(xdr any, values [][]byte) ([]json.RawMessage, error) {
-	return (*xdr2json.Budget)(nil).ConvertSlice(xdr, values)
+func jsonifySlice[T ~[]byte](xdr any, values []T) ([]json.RawMessage, error) {
+	return xdr2json.ConvertSlice(nil, xdr, values)
 }
 
 // helper function to jsonify slices of slices like ContractEvents
-func jsonifySliceOfSlices(xdr any, values [][][]byte) ([][]json.RawMessage, error) {
+func jsonifySliceOfSlices[T ~[]byte](xdr any, values [][]T) ([][]json.RawMessage, error) {
 	jsonResult := make([][]json.RawMessage, 0, len(values))
 	for _, slice := range values {
 		convertedSlice, err := jsonifySlice(xdr, slice)
