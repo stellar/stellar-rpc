@@ -530,6 +530,7 @@ func (s *Store) IsClosed() bool {
 // in-flight ops to drain, then tears down. Auto-Flushes the memtable
 // (best-effort) so the next graceful New on the same path replays zero WAL; on
 // Flush failure teardown still proceeds and the WAL replays on the next New.
+// After a CloseIfIdle, whose store is being deleted, it skips the flush.
 func (s *Store) Close() error {
 	s.closed.Store(true)
 	s.mu.Lock()
@@ -587,8 +588,8 @@ func (s *Store) teardownLocked() {
 	}
 
 	// A read-only store has nothing to flush (and the RocksDB read-only handle
-	// would reject it); only a writable store flushes its memtable on close.
-	if !s.cfg.ReadOnly {
+	// would reject it), and a store closed for deletion is unlinked next.
+	if !s.cfg.ReadOnly && !s.deferredClose.Load() {
 		if err := s.doFlush(); err != nil {
 			s.cfg.Logger.WithError(err).Warnf(
 				"rocksdb: graceful close Flush failed at %s; next Open will replay WAL", s.cfg.Path)
