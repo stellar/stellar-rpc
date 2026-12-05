@@ -102,4 +102,10 @@ type Tuning struct {
 	// WALBytesPerSyncMB does the same for the WAL, which helps only a commit
 	// larger than 1 MiB: RocksDB never range-syncs a file's last 1 MiB.
 	WALBytesPerSyncMB int
+
+	// BottommostFileCompactionDelay is RocksDB's bottommost_file_compaction_delay:
+	// how many seconds old a bottom-level file must be before RocksDB rewrites
+	// it once a snapshot is released. grocksdb has no setter for it, so a
+	// writable store sets it on every CF by name after the open.
+	BottommostFileCompactionDelay uint32
 }

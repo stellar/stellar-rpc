@@ -224,11 +224,6 @@ func (r *Registry) DiscardHandle(c chunk.ID) {
 // transient key so a later run re-collects it and retries — the handle stays in
 // closing until it drains. Deferred deletion calls this after the grace period,
 // before unlinking the chunk's files.
-//
-// The close runs under mu, so a successful close's memtable flush briefly blocks a
-// concurrent boundary PublishHandle. Read-view acquisition is unaffected (it loads
-// handles without mu), and the stall is rare (a discard overlapping a boundary)
-// and bounded (one memtable), so it is not worth closing outside the lock.
 func (r *Registry) TryCloseHandle(c chunk.ID) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -244,10 +239,10 @@ func (r *Registry) TryCloseHandle(c chunk.ID) bool {
 }
 
 // Close closes every hot handle — both published and awaiting-close — and clears
-// the sets, flushing each DB on the way out. Called once on clean shutdown, after
-// ingestion and lifecycle have stopped, so nothing races it; handle Close is
-// idempotent, so the live chunk (also closed by the ingestion loop) double-closes
-// harmlessly. The catalog is caller-owned and is not closed here.
+// the sets. Called once on clean shutdown, after ingestion and lifecycle have
+// stopped, so nothing races it; handle Close is idempotent, so the live chunk
+// (also closed by the ingestion loop) double-closes harmlessly. The catalog is
+// caller-owned and is not closed here.
 func (r *Registry) Close() {
 	r.mu.Lock()
 	defer r.mu.Unlock()

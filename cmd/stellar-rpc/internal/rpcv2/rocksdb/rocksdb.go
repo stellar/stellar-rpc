@@ -530,6 +530,7 @@ func (s *Store) IsClosed() bool {
 // in-flight ops to drain, then tears down. Auto-Flushes the memtable
 // (best-effort) so the next graceful New on the same path replays zero WAL; on
 // Flush failure teardown still proceeds and the WAL replays on the next New.
+// After a CloseIfIdle, whose store is being deleted, it skips the flush.
 func (s *Store) Close() error {
 	s.closed.Store(true)
 	s.mu.Lock()
@@ -587,8 +588,8 @@ func (s *Store) teardownLocked() {
 	}
 
 	// A read-only store has nothing to flush (and the RocksDB read-only handle
-	// would reject it); only a writable store flushes its memtable on close.
-	if !s.cfg.ReadOnly {
+	// would reject it), and a store closed for deletion is unlinked next.
+	if !s.cfg.ReadOnly && !s.deferredClose.Load() {
 		if err := s.doFlush(); err != nil {
 			s.cfg.Logger.WithError(err).Warnf(
 				"rocksdb: graceful close Flush failed at %s; next Open will replay WAL", s.cfg.Path)
@@ -800,6 +801,14 @@ func (s *Store) constructAndOpen() error {
 		db, cfHandles, err = grocksdb.OpenDbForReadOnlyColumnFamilies(opts, abs, cfNames, cfOpts, false)
 	} else {
 		db, cfHandles, err = grocksdb.OpenDbColumnFamilies(opts, abs, cfNames, cfOpts)
+		if err == nil {
+			if err = setBottommostFileCompactionDelay(db, cfHandles, s.cfg.Tuning.BottommostFileCompactionDelay); err != nil {
+				for _, cfh := range cfHandles {
+					cfh.Destroy()
+				}
+				db.Close()
+			}
+		}
 	}
 	elapsed := time.Since(start)
 	if err != nil {
@@ -923,6 +932,19 @@ func applyDBTuning(opts *grocksdb.Options, t Tuning) {
 	if t.WALBytesPerSyncMB > 0 {
 		opts.SetWALBytesPerSync(uint64(t.WALBytesPerSyncMB) << 20)
 	}
+}
+
+func setBottommostFileCompactionDelay(db *grocksdb.DB, cfHandles []*grocksdb.ColumnFamilyHandle, seconds uint32) error {
+	if seconds == 0 {
+		return nil
+	}
+	value := strconv.FormatUint(uint64(seconds), 10)
+	for _, cfh := range cfHandles {
+		if err := db.SetOptionsCF(cfh, []string{"bottommost_file_compaction_delay"}, []string{value}); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // applySharedTableOptions builds one BBTO per CF, referencing the
