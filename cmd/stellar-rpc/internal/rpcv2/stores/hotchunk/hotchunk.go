@@ -13,6 +13,7 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"math"
 	"slices"
 	"time"
 
@@ -84,6 +85,11 @@ func dbTuning() rocksdb.Tuning {
 		// fsync, and the commit waits for them.
 		BytesPerSyncMB:    1,
 		WALBytesPerSyncMB: 1,
+
+		// A hot DB is append-only and deleted within a day, so rewriting its
+		// bottom-level files after a snapshot is released only costs I/O:
+		// about 2 GB of the ledgers CF per pubnet chunk.
+		BottommostFileCompactionDelay: math.MaxUint32,
 	}
 }
 
