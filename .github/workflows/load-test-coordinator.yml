@@ -151,7 +151,7 @@ jobs:
     name: Aggregate + report
     needs: [plan, load-test, backfill, blaster]
     if: ${{ !cancelled() && github.repository == 'stellar/stellar-rpc' }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       # Default checkout (github.sha): run renderer at workflow version even

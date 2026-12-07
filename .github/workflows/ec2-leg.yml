@@ -97,7 +97,7 @@ jobs:
     concurrency:
       group: ec2-leg-${{ inputs.target_ref }}-${{ inputs.run_label }}
       cancel-in-progress: false
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: ${{ inputs.budget_minutes }}
     env:
       AWS_REGION: us-east-1
