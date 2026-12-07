@@ -9,6 +9,7 @@ run rpcv2, so build with `RPCV2=true`.
 |---|---|
 | `bench ingest cold` | Runs the daemon backfill over a chunk range. Writes a cold dataset. |
 | `bench ingest hot` | Runs the daemon live ingestion loop over a chunk range. Writes a hot dataset. |
+| `bench ingest freeze` | Freezes a complete chunk of a hot dataset from its hot DB, which opens read-only as at daemon startup. The time includes rebuilding the tx-hash rows after the last seal, as every freeze does. |
 | `bench query` | Calls the daemon read handlers on a dataset at fixed request rates. Measures latency. |
 
 ```
@@ -42,6 +43,11 @@ A dataset is a directory with the layout of the daemon data directory.
 | `bench ingest hot --hot-dir DIR` | Hot chunk databases (`hot`) and a catalog |
 
 - `DIR` must be missing or empty. `--out` must be outside `DIR`.
+- Instead of `DIR`, `--storage-config FILE` places each store where the
+  `[storage]` table of a daemon config file says, for example to spread a
+  dataset over several volumes. `FILE` can hold just that table. Each store's
+  root must be missing or empty. `bench query` takes the same
+  `--storage-config FILE` in place of `--data-dir`.
 - When the ingest succeeds, it records the first ledger of the range as the
   earliest ledger. It also creates the hot database of the live chunk, as
   daemon startup does. Thus `bench query` changes no catalog key.
@@ -68,7 +74,7 @@ sum of the items in the samples. The bench drops samples of 0 ns, except in
 |---|---|
 | `ledgers.csv`, `txhash.csv`, `events.csv` | Cold: one row for each freeze stage of the data type (`term_index`, `write`, `finalize`) |
 | `hot.csv` | Hot: one row for each phase of one ledger (`extract`, `ledgers`, `txhash`, `events`, `commit`, `apply`) |
-| `driver.csv` | Cold: `backfill_wall`, `index_rebuild`, `chunk_total`, `<type>_total`, `cold_extract`. Hot: `ingest_total` (one whole ledger: the phases plus the small time between them; a bench run has no fee update), `run_wall`, `pace_lag` |
+| `driver.csv` | Cold: `backfill_wall`, `index_rebuild`, `chunk_total`, `<type>_total`, `cold_extract`. Hot: `ingest_total` (one whole ledger: the phases plus the small time between them; a bench run has no fee update), `run_wall`, `pace_lag`, and `index_rebuild` with `--txindex-bin-dir` |
 
 The row labels in `csvsink.go` say what each `driver.csv` row times.
 

@@ -19,6 +19,7 @@ import (
 
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/backfill"
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/chunk"
+	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/stores/txhash"
 )
 
 // NewCommand returns the `bench` root command for benchmarking ingestion and reads.
@@ -32,14 +33,15 @@ func NewCommand() *cobra.Command {
 }
 
 // newIngestCommand returns the `bench ingest` command tree: `cold` benchmarks
-// the daemon's backfill (backfill.RunBackfill), `hot` benchmarks the daemon's
-// live ingestion loop.
+// the daemon's backfill (backfill.RunBackfill), `hot` the daemon's live
+// ingestion loop, `freeze` the freeze of a complete hot chunk, and `txindex`
+// the build of a tx-hash window index.
 func newIngestCommand() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "ingest",
 		Short: "Benchmark ingestion",
 	}
-	cmd.AddCommand(newColdCommand(), newHotCommand())
+	cmd.AddCommand(newColdCommand(), newHotCommand(), newFreezeCommand(), newTxindexCommand())
 	return cmd
 }
 
@@ -226,22 +228,31 @@ func requireOutOutside(rootFlag, root, out string) error {
 	return nil
 }
 
+// ingestStorageConfigUsage describes --storage-config for an ingest command
+// whose dataset root flag is rootFlag.
+func ingestStorageConfigUsage(rootFlag string) string {
+	return "daemon config file whose [storage] table places each store, instead of all of them under --" +
+		rootFlag + "; each store's root must be missing or empty"
+}
+
 func newColdCommand() *cobra.Command {
 	var (
-		src        sourceFlags
-		startChunk uint32
-		numChunks  int
-		workers    int
-		coldOutDir string
-		prof       profileFlags
+		src           sourceFlags
+		startChunk    uint32
+		numChunks     int
+		workers       int
+		coldOutDir    string
+		storageConfig string
+		prof          profileFlags
 	)
 	opts := func() coldOptions {
 		return coldOptions{
-			Source:     src.config(),
-			StartChunk: chunk.ID(startChunk),
-			NumChunks:  numChunks,
-			Workers:    workers,
-			ColdRoot:   coldOutDir,
+			Source:        src.config(),
+			StartChunk:    chunk.ID(startChunk),
+			NumChunks:     numChunks,
+			Workers:       workers,
+			ColdRoot:      coldOutDir,
+			StorageConfig: storageConfig,
 		}
 	}
 	cmd := newBenchCommand("cold",
@@ -263,8 +274,10 @@ func newColdCommand() *cobra.Command {
 	fs.IntVar(&numChunks, "num-chunks", 1, "how many consecutive chunks to backfill starting at --start-chunk")
 	fs.IntVar(&workers, "workers", 1, "backfill worker-pool size, shared by chunk freezes and index builds")
 	fs.StringVar(&coldOutDir, "cold-out-dir", "",
-		"dataset root for the catalog and the cold artifacts (required); must be missing or empty")
-	markRequired(cmd, "start-chunk", "cold-out-dir")
+		"dataset root for the catalog and the cold artifacts (required unless --"+storageConfigFlag+
+			" is set); must be missing or empty")
+	fs.StringVar(&storageConfig, storageConfigFlag, "", ingestStorageConfigUsage("cold-out-dir"))
+	markRequired(cmd, "start-chunk")
 	return cmd
 }
 
@@ -275,7 +288,10 @@ func newHotCommand() *cobra.Command {
 		numChunks     int
 		numLedgers    uint32
 		hotDir        string
+		storageConfig string
 		closeInterval time.Duration
+		trace         bool
+		txindex       hotTxindexOptions
 		prof          profileFlags
 	)
 	opts := func() hotOptions {
@@ -285,7 +301,10 @@ func newHotCommand() *cobra.Command {
 			NumChunks:     numChunks,
 			NumLedgers:    numLedgers,
 			HotRoot:       hotDir,
+			StorageConfig: storageConfig,
 			CloseInterval: closeInterval,
+			Trace:         trace,
+			Txindex:       txindex,
 		}
 	}
 	cmd := newBenchCommand("hot",
@@ -308,11 +327,78 @@ func newHotCommand() *cobra.Command {
 		"how many consecutive chunks to ingest starting at --start-chunk (>1 exercises the hot DB rotation)")
 	fs.Uint32Var(&numLedgers, "num-ledgers", 0, "cap on ledgers ingested from the range's start (0 = whole range)")
 	fs.StringVar(&hotDir, "hot-dir", "",
-		"dataset root for the catalog and the hot chunk databases (required); must be missing or empty")
+		"dataset root for the catalog and the hot chunk databases (required unless --"+storageConfigFlag+
+			" is set); must be missing or empty")
+	fs.StringVar(&storageConfig, storageConfigFlag, "", ingestStorageConfigUsage("hot-dir"))
 	fs.DurationVar(&closeInterval, "close-interval", 0,
 		"assumed time between ledger closes; >0 paces ingestion to that steady-state cadence "+
 			"and reports pace_lag (0 = ingest back-to-back, catch-up throughput)")
-	markRequired(cmd, "start-chunk", "hot-dir")
+	fs.BoolVar(&trace, "trace", false, "also write "+traceFile+": one row per ingested ledger with every phase's duration")
+	fs.StringVar(&txindex.BinDir, "txindex-bin-dir", "",
+		"dir of a window's <chunkID:08d>.bin files; when set, the run rebuilds the window's index from them "+
+			"back to back beside the ingest loop and writes "+txindexFile)
+	fs.IntVar(&txindex.NumBins, "txindex-bins", 0, "cap on the .bin files the builds take, in chunk order (0 = all)")
+	fs.IntVar(&txindex.Workers, "txindex-workers", txhash.DefaultBuildWorkers(), "workers of each index build")
+	fs.BoolVar(&txindex.Yield, "txindex-yield", true,
+		"the index builds wait before each block while the ingest loop holds its gate, as the daemon's do")
+	fs.StringVar(&txindex.IndexOut, "txindex-out", "",
+		".idx output path, overwritten by each build (required with --txindex-bin-dir)")
+	markRequired(cmd, "start-chunk")
+	return cmd
+}
+
+func newFreezeCommand() *cobra.Command {
+	var (
+		hotDir     string
+		chunkID    uint32
+		coldOutDir string
+		prof       profileFlags
+	)
+	opts := func() freezeOptions {
+		return freezeOptions{HotRoot: hotDir, Chunk: chunk.ID(chunkID), ColdRoot: coldOutDir}
+	}
+	cmd := newBenchCommand("freeze",
+		"Benchmark the freeze: the daemon's backfill freezing a complete hot chunk",
+		&prof,
+		func(outDir string) error {
+			o := opts()
+			o.OutDir = outDir
+			return o.validate()
+		},
+		func(ctx context.Context, logger *supportlog.Entry, env runEnv) error {
+			o := opts()
+			o.OutDir = env.OutDir
+			return runFreeze(ctx, logger, o)
+		})
+	fs := cmd.Flags()
+	fs.StringVar(&hotDir, "hot-dir", "",
+		"dataset root bench ingest hot left the chunk complete in (required); its hot DB is read, not changed")
+	fs.Uint32Var(&chunkID, "chunk", 0, "chunk ID to freeze (required)")
+	fs.StringVar(&coldOutDir, "cold-out-dir", "",
+		"dataset root for the run's catalog and the cold artifacts (required); must be missing or empty")
+	markRequired(cmd, "hot-dir", "chunk", "cold-out-dir")
+	return cmd
+}
+
+func newTxindexCommand() *cobra.Command {
+	var (
+		opts txindexOptions
+		prof profileFlags
+	)
+	cmd := newBenchCommand("txindex",
+		"Benchmark the tx-hash window index build over consecutive chunks' .bin files",
+		&prof,
+		func(string) error { return opts.validate() },
+		func(ctx context.Context, logger *supportlog.Entry, env runEnv) error {
+			o := opts
+			o.OutDir = env.OutDir
+			return runTxindex(ctx, logger, o)
+		})
+	fs := cmd.Flags()
+	fs.StringVar(&opts.BinDir, "bin-dir", "", "dir of the window's <chunkID:08d>.bin files (required)")
+	fs.IntVar(&opts.NumBins, "num-bins", 0, "cap on the .bin files taken, in chunk order (0 = all)")
+	fs.StringVar(&opts.IndexOut, "index-out", "", ".idx output path (required); overwritten")
+	markRequired(cmd, "bin-dir", "index-out")
 	return cmd
 }
 

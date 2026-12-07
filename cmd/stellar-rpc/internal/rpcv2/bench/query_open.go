@@ -28,6 +28,7 @@ func newQueryCommand() *cobra.Command {
 		cmd  *cobra.Command
 
 		dataDir       string
+		storageConfig string
 		startChunk    uint32
 		sampleLedgers uint32
 	)
@@ -38,6 +39,7 @@ func newQueryCommand() *cobra.Command {
 		}
 		return queryOptions{
 			DataDir:       dataDir,
+			StorageConfig: storageConfig,
 			StartChunk:    chunk.ID(startChunk),
 			HasStartChunk: cmd.Flags().Changed("start-chunk"),
 			SampleLedgers: sampleLedgers,
@@ -65,13 +67,14 @@ func newQueryCommand() *cobra.Command {
 	qf.bind(cmd)
 	fs := cmd.Flags()
 	fs.StringVar(&dataDir, "data-dir", "",
-		"dataset root, as bench ingest's --cold-out-dir or --hot-dir laid it out (required)")
+		"dataset root, as bench ingest's --cold-out-dir or --hot-dir laid it out (required unless --"+
+			storageConfigFlag+" is set)")
+	fs.StringVar(&storageConfig, storageConfigFlag, "", "the --"+storageConfigFlag+" bench ingest wrote the dataset with")
 	fs.Uint32Var(&startChunk, "start-chunk", 0,
 		"first chunk to query; default: the dataset's first chunk")
 	fs.Uint32Var(&sampleLedgers, "sample-ledgers", 0,
 		"use only this many ledgers from the first queried chunk's start for the requests "+
 			"(0 = every committed ledger)")
-	markRequired(cmd, "data-dir")
 	return cmd
 }
 
@@ -80,6 +83,10 @@ type queryOptions struct {
 	// DataDir is the dataset root, laid out by geometry.NewLayout. The
 	// dataset's catalog and hot databases are opened read-write.
 	DataDir string
+
+	// StorageConfig, instead of DataDir, is the TOML file whose [storage]
+	// table placed the dataset's stores when it was ingested.
+	StorageConfig string
 
 	// StartChunk is the first queried chunk when HasStartChunk is set;
 	// otherwise the dataset's first chunk is.
@@ -99,26 +106,33 @@ type queryOptions struct {
 
 // validate checks the flags, and that --data-dir holds a catalog.
 func (o queryOptions) validate() error {
-	if o.DataDir == "" {
-		return errors.New("--data-dir is required")
+	layout, err := o.dataset().layout()
+	if err != nil {
+		return err
 	}
 	if o.StartChunk > maxChunkID {
 		return fmt.Errorf("--start-chunk=%d is past the last valid chunk ID %d",
 			uint32(o.StartChunk), uint32(maxChunkID))
 	}
-	if err := checkInputDir("data-dir", o.DataDir); err != nil {
-		return err
+	if o.StorageConfig == "" {
+		if err := checkInputDir("data-dir", o.DataDir); err != nil {
+			return err
+		}
 	}
-	path := geometry.NewLayout(o.DataDir).CatalogPath()
+	path := layout.CatalogPath()
 	info, err := os.Stat(path)
 	switch {
 	case errors.Is(err, fs.ErrNotExist) || (err == nil && !info.IsDir()):
-		return fmt.Errorf("--data-dir %s has no dataset catalog at %s: ingest it with this version's bench ingest",
-			o.DataDir, path)
+		return fmt.Errorf("%s has no dataset catalog at %s: ingest it with this version's bench ingest",
+			o.dataset(), path)
 	case err != nil:
-		return fmt.Errorf("read --data-dir catalog %s: %w", path, err)
+		return fmt.Errorf("read %s catalog %s: %w", o.dataset(), path, err)
 	}
 	return nil
+}
+
+func (o queryOptions) dataset() datasetDirs {
+	return datasetDirs{rootFlag: "data-dir", root: o.DataDir, storageConfig: o.StorageConfig}
 }
 
 // openDataset opens the dataset under opts.DataDir the way daemon startup opens
@@ -127,7 +141,11 @@ func (o queryOptions) validate() error {
 // the last committed ledger, or less with --sample-ledgers; the live chunk
 // above it serves nothing.
 func openDataset(logger *supportlog.Entry, opts queryOptions) (*queryDataset, func(), error) {
-	cat, err := openDatasetCatalog(geometry.NewLayout(opts.DataDir), logger)
+	layout, err := opts.dataset().layout()
+	if err != nil {
+		return nil, nil, err
+	}
+	cat, err := openDatasetCatalog(layout, logger)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -195,7 +213,7 @@ func servedBounds(cat *catalog.Catalog, opts queryOptions) (chunk.ID, uint32, er
 		return 0, 0, fmt.Errorf("read the dataset's earliest ledger: %w", err)
 	}
 	if !pinned {
-		return 0, 0, fmt.Errorf("--data-dir %s holds no ingested dataset: %s", opts.DataDir, unfinishedHint)
+		return 0, 0, fmt.Errorf("%s holds no ingested dataset: %s", opts.dataset(), unfinishedHint)
 	}
 	floor := chunk.IDFromLedger(earliest)
 	if opts.HasStartChunk {

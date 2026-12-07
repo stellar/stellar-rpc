@@ -2,7 +2,6 @@ package bench
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -14,7 +13,6 @@ import (
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/backfill"
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/chunk"
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/config"
-	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/geometry"
 )
 
 // maxChunkID is the last chunk ID whose LastLedger fits in a uint32 ledger
@@ -42,8 +40,16 @@ type coldOptions struct {
 	// catalog and the artifacts. It must be missing or empty.
 	ColdRoot string
 
+	// StorageConfig, instead of ColdRoot, is a TOML file whose [storage]
+	// table places each store. Each store's root must be missing or empty.
+	StorageConfig string
+
 	// OutDir receives the CSV report.
 	OutDir string
+}
+
+func (o coldOptions) dataset() datasetDirs {
+	return datasetDirs{rootFlag: "cold-out-dir", root: o.ColdRoot, storageConfig: o.StorageConfig}
 }
 
 // validate checks the flags and chunk range before runCold touches the
@@ -63,25 +69,15 @@ func (o coldOptions) validate() error {
 		return fmt.Errorf("--start-chunk=%d with --num-chunks=%d ends at chunk %d, past the last valid chunk ID %d",
 			uint32(o.StartChunk), o.NumChunks, end, uint32(maxChunkID))
 	}
-	if o.ColdRoot == "" {
-		return errors.New("--cold-out-dir is required")
-	}
-	if err := requireEmptyDir("cold-out-dir", o.ColdRoot); err != nil {
+	layout, err := o.dataset().freshLayout(o.OutDir)
+	if err != nil {
 		return err
-	}
-	if o.OutDir != "" {
-		if err := requireOutOutside("cold-out-dir", o.ColdRoot, o.OutDir); err != nil {
-			return err
-		}
 	}
 	// Refuse re-packing a source pack tree in place: the backfill always
 	// materializes ledger packs, the cold ledger writer overwrites its
 	// destination, and destination == source would corrupt the pack mid-read.
-	if o.Source.Kind == sourcePack {
-		outLedgers := geometry.NewLayout(o.ColdRoot).LedgersRoot()
-		if samePath(o.Source.PackDir, outLedgers) {
-			return fmt.Errorf("--cold-out-dir's ledgers tree (%s) must differ from --pack-dir", outLedgers)
-		}
+	if o.Source.Kind == sourcePack && samePath(o.Source.PackDir, layout.LedgersRoot()) {
+		return fmt.Errorf("the ledgers tree of %s (%s) must differ from --pack-dir", o.dataset(), layout.LedgersRoot())
 	}
 	return nil
 }
@@ -93,9 +89,12 @@ func runCold(ctx context.Context, logger *supportlog.Entry, opts coldOptions) er
 		return err
 	}
 	// Create and fsync the write roots up front — the daemon's own root prep.
-	layout := geometry.NewLayout(opts.ColdRoot)
+	layout, err := opts.dataset().layout()
+	if err != nil {
+		return err
+	}
 	if err := config.PrepareRoots(layout.Roots().All()...); err != nil {
-		return fmt.Errorf("prepare --cold-out-dir write roots: %w", err)
+		return fmt.Errorf("prepare %s write roots: %w", opts.dataset(), err)
 	}
 	cat, err := openDatasetCatalog(layout, logger)
 	if err != nil {
