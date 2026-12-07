@@ -51,18 +51,24 @@ func OpenColdReader(path string) (*ColdReader, error) {
 		if errors.Is(err, fs.ErrNotExist) {
 			missingIndexOpens.Add(1)
 		}
+		if stores.IsDamagedIndex(err) {
+			return nil, stores.Corruptf("txhash: open cold index %s: %w", path, err)
+		}
 		return nil, fmt.Errorf("txhash: open cold index %s: %w", path, err)
 	}
 	// A wider payload would silently truncate to a wrong seq in Get;
 	// reject it at open.
 	if got := idx.PayloadSize(); got != ColdPayloadSize {
 		_ = idx.Close()
-		return nil, fmt.Errorf("txhash: cold index %s payload size %d, want %d", path, got, ColdPayloadSize)
+		return nil, stores.Corruptf("txhash: cold index %s payload size %d, want %d", path, got, ColdPayloadSize)
 	}
 	minLedger, maxLedger, secret, err := ParseColdMetadata(idx.UserMetadata())
 	if err != nil {
 		_ = idx.Close()
-		return nil, fmt.Errorf("txhash: open cold index %s: %w", path, err)
+		if errors.Is(err, stores.ErrUnsupportedVersion) {
+			return nil, fmt.Errorf("txhash: open cold index %s: %w", path, err)
+		}
+		return nil, stores.Corruptf("txhash: open cold index %s: %w", path, err)
 	}
 	return &ColdReader{idx: idx, secret: secret, minLedger: minLedger, maxLedger: maxLedger}, nil
 }
@@ -81,6 +87,9 @@ func (r *ColdReader) Get(hash [32]byte) (uint32, error) {
 	if err != nil {
 		if errors.Is(err, streamhash.ErrNotFound) {
 			return 0, stores.ErrNotFound
+		}
+		if stores.IsDamagedIndex(err) {
+			return 0, stores.Corruptf("txhash: cold index query: %w", err)
 		}
 		return 0, fmt.Errorf("txhash: cold index query: %w", err)
 	}

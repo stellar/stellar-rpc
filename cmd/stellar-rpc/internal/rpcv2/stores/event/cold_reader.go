@@ -72,6 +72,16 @@ var missingFileOpens atomic.Uint64
 // that found no file.
 func MissingFileOpens() uint64 { return missingFileOpens.Load() }
 
+// coldPayloadErr turns a payload decode failure into a counted corruption
+// error: the record passed its checksum, so the file holds bad content. An
+// unknown version is an upgrade problem and stays as it is.
+func coldPayloadErr(err error) error {
+	if err == nil || errors.Is(err, ErrUnknownPayloadVersion) {
+		return err
+	}
+	return stores.Corruptf("%w", err)
+}
+
 // countIfMissing tallies err when it is a missing file. One reader counts each
 // of its files once: the events.pack and index.pack sites sit behind a
 // sync.OnceValues, and the index.hash site runs once, when the reader opens.
@@ -553,7 +563,7 @@ func (c *ColdReader) FetchEvents(ctx context.Context, eventIDs []uint32) ([]Payl
 		// the duration of fn (see Reader.ReadItems docstring). FetchEvents
 		// returns the Payloads in a slice that outlives fn, so clone before
 		// Unmarshal aliases the bytes into ContractEventBytes.
-		return results[idx].Unmarshal(bytes.Clone(data))
+		return coldPayloadErr(results[idx].Unmarshal(bytes.Clone(data)))
 	}); err != nil {
 		// packfile.ReadItems also validates sorted positions as defense in
 		// depth; translate its sentinel to ours so callers can errors.Is
@@ -616,7 +626,7 @@ func (c *ColdReader) FetchRange(ctx context.Context, start, count uint32) iter.S
 			// Reader.ReadRange); Unmarshal aliases it into
 			// ContractEventBytes, so the yielded Payload is borrowed (see
 			// the FetchRange doc). A retaining consumer clones.
-			if err := p.Unmarshal(raw); err != nil {
+			if err := coldPayloadErr(p.Unmarshal(raw)); err != nil {
 				yield(Payload{}, fmt.Errorf("events: decode event from chunk %s: %w", c.chunkID, err))
 				return
 			}
@@ -676,9 +686,7 @@ func (c *ColdReader) loadMeta(eventsPath string) (coldMeta, error) {
 	}
 	offsets, err := decodeLedgerOffsets(appData)
 	if err != nil {
-		// An unknown version is an upgrade problem, not damage (see
-		// stores.CheckBlobVersion), so it is not a corruption error.
-		if stores.CheckBlobVersion(appData, ledgerOffsetsFormatVersion) != nil {
+		if errors.Is(err, stores.ErrUnsupportedVersion) {
 			return coldMeta{}, fmt.Errorf("events: decode offsets from %s: %w", eventsPath, err)
 		}
 		return coldMeta{}, stores.Corruptf("events: decode offsets from %s: %w", eventsPath, err)

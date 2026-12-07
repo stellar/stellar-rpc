@@ -1070,3 +1070,42 @@ func TestColdReader_RejectsMismatchedBuildStamp(t *testing.T) {
 		}
 	}
 }
+
+// A truncated index.hash is damage: the lookup returns stores.ErrCorrupt and
+// counts, and it is not a missing file.
+func TestColdReader_TruncatedIndexHashIsCorrupt(t *testing.T) {
+	const chunkID = chunk.ID(0)
+	dir, payloads := buildColdFixture(t, chunkID, 4, 1)
+	hashPath := filepath.Join(dir, IndexHashName(chunkID))
+	b, err := os.ReadFile(hashPath)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(hashPath, b[:len(b)/2], 0o600))
+
+	missing, corrupt := MissingFileOpens(), stores.CorruptFileReads()
+	cr, err := OpenColdReader(chunkID, ColdDirs{Data: dir, Index: dir}, ColdReaderOptions{})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = cr.Close() })
+
+	_, _, err = cr.LookupKeys(context.Background(), []TermKey{contractTermKey(payloads[0])}, everyID)
+	require.ErrorIs(t, err, stores.ErrCorrupt)
+	assert.Equal(t, missing, MissingFileOpens())
+	assert.Greater(t, stores.CorruptFileReads(), corrupt)
+}
+
+// A payload that passed its record checksum but does not decode is bad
+// content, so it counts. An unknown version is an upgrade problem.
+func TestColdPayloadErr(t *testing.T) {
+	require.NoError(t, coldPayloadErr(nil))
+
+	before := stores.CorruptFileReads()
+	version := fmt.Errorf("%w: 0x09", ErrUnknownPayloadVersion)
+	require.NotErrorIs(t, coldPayloadErr(version), stores.ErrCorrupt)
+	require.Equal(t, before, stores.CorruptFileReads())
+
+	for _, cause := range []error{ErrShortPayloadBuffer, ErrPayloadLengthMismatch} {
+		err := coldPayloadErr(cause)
+		require.ErrorIs(t, err, stores.ErrCorrupt)
+		require.ErrorIs(t, err, cause)
+	}
+	require.Equal(t, before+2, stores.CorruptFileReads())
+}

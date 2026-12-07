@@ -259,6 +259,9 @@ func encodeIndexAppData(l indexLayout) []byte {
 // The layout's rows alias data.
 func decodeIndexAppData(data []byte) (uint16, uint64, indexLayout, error) {
 	if err := stores.CheckBlobVersion(data, indexStampVersion); err != nil {
+		if !errors.Is(err, stores.ErrUnsupportedVersion) {
+			return 0, 0, indexLayout{}, stores.Corruptf("events: index.pack build stamp: %w", err)
+		}
 		return 0, 0, indexLayout{}, fmt.Errorf("events: index.pack build stamp: %w", err)
 	}
 	if len(data) < indexAppDataLen || (len(data)-indexAppDataLen)%indexRowLen != 0 {
@@ -578,12 +581,18 @@ func buildMPHF(
 func openMPHF(path string) (*mphf, error) {
 	idx, err := streamhash.Open(path)
 	if err != nil {
+		if stores.IsDamagedIndex(err) {
+			return nil, stores.Corruptf("events: open %s: %w", path, err)
+		}
 		return nil, fmt.Errorf("events: open %s: %w", path, err)
 	}
 	secret, merr := decodeEventsMeta(idx.UserMetadata())
 	if merr != nil {
 		_ = idx.Close()
-		return nil, fmt.Errorf("events: parse %s: %w", path, merr)
+		if errors.Is(merr, stores.ErrUnsupportedVersion) {
+			return nil, fmt.Errorf("events: parse %s: %w", path, merr)
+		}
+		return nil, stores.Corruptf("events: parse %s: %w", path, merr)
 	}
 	return &mphf{idx: idx, secret: secret}, nil
 }
@@ -648,6 +657,9 @@ func slotOf(rank uint64, err error) (uint32, error) {
 	if err != nil {
 		if errors.Is(err, streamhash.ErrNotFound) {
 			return 0, ErrKeyNotFound
+		}
+		if stores.IsDamagedIndex(err) {
+			return 0, stores.Corruptf("events: query: %w", err)
 		}
 		return 0, fmt.Errorf("events: query: %w", err)
 	}

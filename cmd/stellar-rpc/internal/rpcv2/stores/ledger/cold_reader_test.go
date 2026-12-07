@@ -209,6 +209,27 @@ func TestColdReader_RejectsWrongAppDataSize(t *testing.T) {
 	}
 }
 
+// A pack with no AppData has no version byte, so it is a bad file and not an
+// upgrade problem: it counts.
+func TestColdReader_EmptyAppDataIsCorrupt(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "no-appdata.pack")
+	pw, err := packfile.Create(path, packfile.WriterOptions{
+		ItemsPerRecord: 1,
+		Format:         formatLedgerCold,
+	})
+	require.NoError(t, err)
+	require.NoError(t, pw.AppendItem([]byte("v")))
+	require.NoError(t, pw.Finish(nil))
+
+	c, err := OpenColdReader(path)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = c.Close() })
+	before := stores.CorruptFileReads()
+	_, err = c.LastSeq()
+	require.ErrorIs(t, err, stores.ErrCorrupt)
+	assert.Greater(t, stores.CorruptFileReads(), before)
+}
+
 func TestColdReader_RejectsNewerAppDataVersion(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "newer-appdata.pack")
 	pw, err := packfile.Create(path, packfile.WriterOptions{

@@ -119,7 +119,10 @@ func (c *ColdReader) loadHeader() (coldHeader, error) {
 		return coldHeader{}, fmt.Errorf("cold: read AppData %q: %w", c.path, err)
 	}
 	if err := stores.CheckBlobVersion(ad, coldAppDataVersion); err != nil {
-		return coldHeader{}, fmt.Errorf("cold %q: AppData: %w", c.path, err)
+		if errors.Is(err, stores.ErrUnsupportedVersion) {
+			return coldHeader{}, fmt.Errorf("cold %q: AppData: %w", c.path, err)
+		}
+		return coldHeader{}, stores.Corruptf("cold %q: AppData: %w", c.path, err)
 	}
 	if len(ad) != appDataSize {
 		return coldHeader{}, stores.Corruptf("cold %q: expected %d-byte AppData, got %d", c.path, appDataSize, len(ad))

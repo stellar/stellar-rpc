@@ -108,6 +108,7 @@ func TestOpenColdReader_BadMetadataErrors(t *testing.T) {
 
 	_, err = OpenColdReader(path)
 	require.ErrorIs(t, err, ErrInvalidMetadata, "a metadata-less index must fail open")
+	require.ErrorIs(t, err, stores.ErrCorrupt, "no metadata is a bad file, not an upgrade problem")
 	require.ErrorContains(t, err, "empty")
 }
 
@@ -127,6 +128,6 @@ func TestOpenColdReader_WrongPayloadSizeErrors(t *testing.T) {
 	require.NoError(t, sb.Close())
 
 	_, err = OpenColdReader(path)
-	require.Error(t, err)
+	require.ErrorIs(t, err, stores.ErrCorrupt)
 	assert.Contains(t, err.Error(), "payload size")
 }

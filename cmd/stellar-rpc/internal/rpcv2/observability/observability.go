@@ -169,7 +169,7 @@ func NewPrometheusMetrics(registry *prometheus.Registry, namespace string) *Prom
 				"chunk_unavailable (no store serves a chunk inside the served range), " +
 				"ledgers_file_missing, events_file_missing, txhash_index_file_missing " +
 				"(an immutable file the catalog holds is not on disk), " +
-				"file_corrupt (a ledgers or events file is damaged, truncated, or does not match its chunk or its index; " +
+				"file_corrupt (an immutable file is damaged, truncated, or does not match its chunk or its index; " +
 				"counts each read that finds the damage, so one file can count more than once), " +
 				"db_txhash_mismatch (a hot transaction index names a ledger without the transaction), " +
 				"db_closed (an operation on a hot database that deferred deletion had closed); " +

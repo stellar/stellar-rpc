@@ -2,6 +2,7 @@ package txhash
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -123,4 +124,39 @@ func TestColdReader_ConcurrentGets(t *testing.T) {
 	for err := range errCh {
 		t.Error(err)
 	}
+}
+
+// A truncated index is damage, not a missing file. A short cut fails the
+// open; a longer cut opens and fails each lookup. Both return
+// stores.ErrCorrupt and count.
+func TestColdReader_TruncatedIndexIsCorrupt(t *testing.T) {
+	truncated := func(t *testing.T, keep int) (string, []fixtureEntry) {
+		t.Helper()
+		idxPath, entries := buildColdFixture(t, 64)
+		b, err := os.ReadFile(idxPath)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(idxPath, b[:len(b)/keep], 0o600))
+		return idxPath, entries
+	}
+
+	t.Run("open", func(t *testing.T) {
+		idxPath, _ := truncated(t, 4)
+		missing, corrupt := MissingIndexOpens(), stores.CorruptFileReads()
+		_, err := OpenColdReader(idxPath)
+		require.ErrorIs(t, err, stores.ErrCorrupt)
+		assert.Equal(t, missing, MissingIndexOpens())
+		assert.Greater(t, stores.CorruptFileReads(), corrupt)
+	})
+
+	t.Run("lookup", func(t *testing.T) {
+		idxPath, entries := truncated(t, 2)
+		r, err := OpenColdReader(idxPath)
+		require.NoError(t, err, "the header and metadata are whole")
+		t.Cleanup(func() { _ = r.Close() })
+
+		corrupt := stores.CorruptFileReads()
+		_, err = r.Get(entries[0].hash)
+		require.ErrorIs(t, err, stores.ErrCorrupt)
+		assert.Greater(t, stores.CorruptFileReads(), corrupt)
+	})
 }

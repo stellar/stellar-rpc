@@ -2,9 +2,12 @@ package stores
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/stellar/streamhash"
 
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/packfile"
 )
@@ -169,5 +172,23 @@ func TestCorruptf_ThroughReadCallbackCountsOnce(t *testing.T) {
 	}
 	if n := CorruptFileReads() - before; n != 1 {
 		t.Errorf("callback corruption counted %d times, want 1", n)
+	}
+}
+
+// The four streamhash damage errors classify as a damaged index. An
+// unsupported version and a miss do not.
+func TestIsDamagedIndex(t *testing.T) {
+	for _, err := range []error{
+		streamhash.ErrInvalidMagic, streamhash.ErrChecksumFailed,
+		streamhash.ErrTruncatedFile, streamhash.ErrCorruptedIndex,
+	} {
+		if !IsDamagedIndex(fmt.Errorf("open: %w", err)) {
+			t.Errorf("IsDamagedIndex(%v) = false, want true", err)
+		}
+	}
+	for _, err := range []error{nil, streamhash.ErrInvalidVersion, streamhash.ErrNotFound, os.ErrNotExist} {
+		if IsDamagedIndex(err) {
+			t.Errorf("IsDamagedIndex(%v) = true, want false", err)
+		}
 	}
 }
