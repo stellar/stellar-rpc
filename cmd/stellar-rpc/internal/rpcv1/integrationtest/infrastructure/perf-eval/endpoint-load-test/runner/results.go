@@ -8,8 +8,8 @@ import (
 	"strings"
 )
 
-// expectedTrafficProfile is the traffic-model version blaster stamps on modeled
-// endpoints at dev HEAD; a mismatch breaks cross-run comparability.
+// expectedTrafficProfile is the traffic-model version the blaster image stamps on
+// modeled endpoints; a mismatch breaks cross-run comparability.
 // see cmd/stellar-rpc-blaster/internal/run/parameters/endpoints.go
 const expectedTrafficProfile = 3
 
