@@ -16,7 +16,6 @@ import (
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2"
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/chunk"
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/config"
-	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/geometry"
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/ingest"
 )
 
@@ -44,6 +43,10 @@ type hotOptions struct {
 	// missing or empty.
 	HotRoot string
 
+	// StorageConfig, instead of HotRoot, is a TOML file whose [storage] table
+	// places each store. Each store's root must be missing or empty.
+	StorageConfig string
+
 	// CloseInterval is the assumed time between ledger closes. When positive,
 	// the run gives each ledger a due time interval apart and waits out the
 	// idle gap after ingesting one, asking the steady-state question "if
@@ -69,16 +72,8 @@ func (o hotOptions) validate() error {
 	if err := o.Source.validate(); err != nil {
 		return err
 	}
-	if o.HotRoot == "" {
-		return errors.New("--hot-dir is required")
-	}
-	if err := requireEmptyDir("hot-dir", o.HotRoot); err != nil {
+	if _, err := o.dataset().freshLayout(o.OutDir); err != nil {
 		return err
-	}
-	if o.OutDir != "" {
-		if err := requireOutOutside("hot-dir", o.HotRoot, o.OutDir); err != nil {
-			return err
-		}
 	}
 	if o.NumChunks < 1 {
 		return fmt.Errorf("--num-chunks must be >= 1, got %d", o.NumChunks)
@@ -93,6 +88,10 @@ func (o hotOptions) validate() error {
 	return o.Txindex.validate()
 }
 
+func (o hotOptions) dataset() datasetDirs {
+	return datasetDirs{rootFlag: "hot-dir", root: o.HotRoot, storageConfig: o.StorageConfig}
+}
+
 // runHot times the daemon's ingestion loop over the range's ledgers into new
 // hot databases in the dataset under HotRoot, with no freeze, and writes the
 // CSV report. With CloseInterval set it measures keep-up at that close cadence
@@ -101,10 +100,13 @@ func runHot(ctx context.Context, logger *supportlog.Entry, opts hotOptions) erro
 	if err := opts.validate(); err != nil {
 		return err
 	}
-	layout := geometry.NewLayout(opts.HotRoot)
+	layout, err := opts.dataset().layout()
+	if err != nil {
+		return err
+	}
 	// Create + fsync the roots up front — the daemon's own root prep.
 	if err := config.PrepareRoots(layout.CatalogPath(), layout.HotRoot(), layout.HotWALRoot()); err != nil {
-		return fmt.Errorf("prepare --hot-dir roots: %w", err)
+		return fmt.Errorf("prepare %s roots: %w", opts.dataset(), err)
 	}
 	cat, err := openDatasetCatalog(layout, logger)
 	if err != nil {

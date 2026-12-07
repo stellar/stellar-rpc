@@ -19,8 +19,8 @@ func TestNewCommand(t *testing.T) {
 	require.Equal(t, "ingest", cmd.Use)
 
 	requiredBySubcommand := map[string][]string{
-		"cold":    {"start-chunk", "cold-out-dir"},
-		"hot":     {"start-chunk", "hot-dir"},
+		"cold":    {"start-chunk"},
+		"hot":     {"start-chunk"},
 		"freeze":  {"hot-dir", "chunk", "cold-out-dir"},
 		"txindex": {"bin-dir", "index-out"},
 	}
@@ -42,7 +42,6 @@ func TestNewCommand(t *testing.T) {
 	query, _, err := root.Find([]string{"query"})
 	require.NoError(t, err)
 	require.Equal(t, "query", query.Use)
-	f := query.Flags().Lookup("data-dir")
-	require.NotNil(t, f, "query: flag --data-dir missing")
-	require.Contains(t, f.Annotations, cobra.BashCompOneRequiredFlag, "query: flag --data-dir not marked required")
+	require.NotNil(t, query.Flags().Lookup("data-dir"), "query: flag --data-dir missing")
+	require.NotNil(t, query.Flags().Lookup(storageConfigFlag), "query: flag --storage-config missing")
 }

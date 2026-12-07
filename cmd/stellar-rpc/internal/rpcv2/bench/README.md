@@ -43,6 +43,11 @@ A dataset is a directory with the layout of the daemon data directory.
 | `bench ingest hot --hot-dir DIR` | Hot chunk databases (`hot`) and a catalog |
 
 - `DIR` must be missing or empty. `--out` must be outside `DIR`.
+- Instead of `DIR`, `--storage-config FILE` places each store where the
+  `[storage]` table of a daemon config file says, for example to spread a
+  dataset over several volumes. `FILE` can hold just that table. Each store's
+  root must be missing or empty. `bench query` takes the same
+  `--storage-config FILE` in place of `--data-dir`.
 - When the ingest succeeds, it records the first ledger of the range as the
   earliest ledger. It also creates the hot database of the live chunk, as
   daemon startup does. Thus `bench query` changes no catalog key.

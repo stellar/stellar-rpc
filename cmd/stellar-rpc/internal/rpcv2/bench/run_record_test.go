@@ -75,7 +75,7 @@ func TestCommandRejectsBadFlagsBeforeOut(t *testing.T) {
 			"hot", "--source", "bogus", "--start-chunk", "0",
 			"--hot-dir", t.TempDir(),
 		}, "--source=bogus"},
-		{"hot missing required flags", []string{"hot"}, `required flag(s) "hot-dir", "start-chunk" not set`},
+		{"hot missing required flags", []string{"hot"}, `required flag(s) "start-chunk" not set`},
 		{"hot txindex without its output", []string{
 			"hot", "--start-chunk", "0", "--hot-dir", t.TempDir(), "--pack-dir", t.TempDir(),
 			"--txindex-bin-dir", t.TempDir(),

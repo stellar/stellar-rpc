@@ -228,22 +228,31 @@ func requireOutOutside(rootFlag, root, out string) error {
 	return nil
 }
 
+// ingestStorageConfigUsage describes --storage-config for an ingest command
+// whose dataset root flag is rootFlag.
+func ingestStorageConfigUsage(rootFlag string) string {
+	return "daemon config file whose [storage] table places each store, instead of all of them under --" +
+		rootFlag + "; each store's root must be missing or empty"
+}
+
 func newColdCommand() *cobra.Command {
 	var (
-		src        sourceFlags
-		startChunk uint32
-		numChunks  int
-		workers    int
-		coldOutDir string
-		prof       profileFlags
+		src           sourceFlags
+		startChunk    uint32
+		numChunks     int
+		workers       int
+		coldOutDir    string
+		storageConfig string
+		prof          profileFlags
 	)
 	opts := func() coldOptions {
 		return coldOptions{
-			Source:     src.config(),
-			StartChunk: chunk.ID(startChunk),
-			NumChunks:  numChunks,
-			Workers:    workers,
-			ColdRoot:   coldOutDir,
+			Source:        src.config(),
+			StartChunk:    chunk.ID(startChunk),
+			NumChunks:     numChunks,
+			Workers:       workers,
+			ColdRoot:      coldOutDir,
+			StorageConfig: storageConfig,
 		}
 	}
 	cmd := newBenchCommand("cold",
@@ -265,8 +274,10 @@ func newColdCommand() *cobra.Command {
 	fs.IntVar(&numChunks, "num-chunks", 1, "how many consecutive chunks to backfill starting at --start-chunk")
 	fs.IntVar(&workers, "workers", 1, "backfill worker-pool size, shared by chunk freezes and index builds")
 	fs.StringVar(&coldOutDir, "cold-out-dir", "",
-		"dataset root for the catalog and the cold artifacts (required); must be missing or empty")
-	markRequired(cmd, "start-chunk", "cold-out-dir")
+		"dataset root for the catalog and the cold artifacts (required unless --"+storageConfigFlag+
+			" is set); must be missing or empty")
+	fs.StringVar(&storageConfig, storageConfigFlag, "", ingestStorageConfigUsage("cold-out-dir"))
+	markRequired(cmd, "start-chunk")
 	return cmd
 }
 
@@ -277,6 +288,7 @@ func newHotCommand() *cobra.Command {
 		numChunks     int
 		numLedgers    uint32
 		hotDir        string
+		storageConfig string
 		closeInterval time.Duration
 		trace         bool
 		txindex       hotTxindexOptions
@@ -289,6 +301,7 @@ func newHotCommand() *cobra.Command {
 			NumChunks:     numChunks,
 			NumLedgers:    numLedgers,
 			HotRoot:       hotDir,
+			StorageConfig: storageConfig,
 			CloseInterval: closeInterval,
 			Trace:         trace,
 			Txindex:       txindex,
@@ -314,7 +327,9 @@ func newHotCommand() *cobra.Command {
 		"how many consecutive chunks to ingest starting at --start-chunk (>1 exercises the hot DB rotation)")
 	fs.Uint32Var(&numLedgers, "num-ledgers", 0, "cap on ledgers ingested from the range's start (0 = whole range)")
 	fs.StringVar(&hotDir, "hot-dir", "",
-		"dataset root for the catalog and the hot chunk databases (required); must be missing or empty")
+		"dataset root for the catalog and the hot chunk databases (required unless --"+storageConfigFlag+
+			" is set); must be missing or empty")
+	fs.StringVar(&storageConfig, storageConfigFlag, "", ingestStorageConfigUsage("hot-dir"))
 	fs.DurationVar(&closeInterval, "close-interval", 0,
 		"assumed time between ledger closes; >0 paces ingestion to that steady-state cadence "+
 			"and reports pace_lag (0 = ingest back-to-back, catch-up throughput)")
@@ -328,7 +343,7 @@ func newHotCommand() *cobra.Command {
 		"the index builds wait before each block while the ingest loop holds its gate, as the daemon's do")
 	fs.StringVar(&txindex.IndexOut, "txindex-out", "",
 		".idx output path, overwritten by each build (required with --txindex-bin-dir)")
-	markRequired(cmd, "start-chunk", "hot-dir")
+	markRequired(cmd, "start-chunk")
 	return cmd
 }
 
