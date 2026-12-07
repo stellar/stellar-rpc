@@ -125,13 +125,16 @@ bootstrap_box() {
 }
 
 # install_native_libs builds the static zstd and RocksDB archives stellar-rpc
-# links into /usr/local, like CI's setup-go does. Call after bootstrap_box.
+# links into /usr/local, and sets the cgo flags make and CI set, so plain go
+# build/test match a make build. Call after bootstrap_box.
 install_native_libs() {
   log "building native libs (zstd, rocksdb)"
   apt-get install -y -qq --no-install-recommends cmake ninja-build
   ./scripts/install-zstd.sh
   ZSTD_HOME=/usr/local ./scripts/install-rocksdb.sh
   export GOFLAGS=-tags=grocksdb_clean_link
+  # the daemon refuses a SQLite built with the default 1 GB blob limit
+  export CGO_CPPFLAGS="${CGO_CPPFLAGS:-} -DSQLITE_MAX_LENGTH=2147483647"
 }
 
 # run_leg hands off to a leg's runner package. The Go runner owns the
