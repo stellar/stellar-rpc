@@ -55,7 +55,7 @@ func TestColdWriter_AppendRejectsGapAndKeepsCounter(t *testing.T) {
 	require.NoError(t, w.AppendLedger(101, []byte("b")))
 	require.NoError(t, w.Commit())
 
-	c, err := OpenColdReader(path)
+	c, err := OpenColdReader(path, nil)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = c.Close() })
 
@@ -136,7 +136,7 @@ func TestNewColdWriter_TruncatesPreexistingFile(t *testing.T) {
 	require.NoError(t, err)
 	assert.Less(t, final.Size(), preSize, "fresh pack must be smaller than the 64 KiB junk seed")
 
-	c, err := OpenColdReader(path)
+	c, err := OpenColdReader(path, nil)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = c.Close() })
 
@@ -218,4 +218,21 @@ func TestColdWriterOptions_Plumbing(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, raws[i], got)
 	}
+}
+
+// A copying writer takes only checked frames, and a compressing writer
+// takes none.
+func TestColdWriter_PreCompressedTakesOnlyFrames(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "x.pack")
+	w, err := NewColdWriter(path, 2, ColdWriterOptions{PreCompressed: true})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = w.Close() })
+	frame, err := newColdPackEncoder().Encode(nil, []byte("ledger"))
+	require.NoError(t, err)
+	require.NoError(t, w.AppendCompressedLedger(2, frame))
+	require.ErrorContains(t, w.AppendCompressedLedger(3, []byte("ledger")), "not a zstd frame")
+	require.ErrorContains(t, w.AppendLedger(3, []byte("ledger")), "PreCompressed")
+
+	raw, _ := newTestColdWriter(t, 2)
+	require.Error(t, raw.AppendCompressedLedger(2, frame))
 }

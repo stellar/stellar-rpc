@@ -1,7 +1,6 @@
 package lifecycle
 
 import (
-	"os"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -25,8 +24,9 @@ func TestDiscardHotTier_RemovesDirAndKey(t *testing.T) {
 	has, err := hotKeyExists(cat, c)
 	require.NoError(t, err)
 	assert.False(t, has, "the hot key is deleted")
-	_, statErr := os.Stat(cat.Layout().HotChunkPath(c))
-	assert.True(t, os.IsNotExist(statErr), "the dir is removed")
+	for _, dir := range cat.Layout().HotChunkDirs(c).All() {
+		assert.NoDirExists(t, dir, "the dir is removed")
+	}
 
 	require.NoError(t, cat.DestroyHotChunk(c), "second destroy is a no-op")
 }

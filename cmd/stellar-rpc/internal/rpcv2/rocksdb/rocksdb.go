@@ -5,6 +5,8 @@ package rocksdb
 
 import (
 	"bytes"
+	"cmp"
+	"context"
 	"errors"
 	"fmt"
 	"iter"
@@ -17,8 +19,11 @@ import (
 
 	"github.com/dustin/go-humanize"
 	"github.com/linxGnu/grocksdb"
+	"golang.org/x/sync/errgroup"
 
 	supportlog "github.com/stellar/go-stellar-sdk/support/log"
+
+	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/packfile"
 )
 
 var (
@@ -64,6 +69,13 @@ type Config struct {
 	// Created (with parents) by New if missing.
 	Path string
 
+	// WalDir, if set, is where the store's WAL goes, so the writes every commit
+	// waits on can sit on another volume than Path, which keeps the data files,
+	// the MANIFEST and RocksDB's other files. Every open of the store must pass
+	// the same value: an open that looks for the WAL elsewhere misses the
+	// writes it holds.
+	WalDir string
+
 	// ColumnFamilies — full CF list, fixed for the store's lifetime.
 	// nil or [] means default-CF only. "default" is implicitly added
 	// if the caller leaves it out. Empty string at the call site
@@ -94,11 +106,14 @@ type Config struct {
 	// MustExist opens read-WRITE but with create-if-missing OFF, so opening a
 	// missing or gutted DB fails instead of silently fabricating a fresh empty one
 	// — the "never auto-heal" hot-DB open under a "ready" key, a DB the filesystem
-	// should already hold. (RocksDB's env layer may still leave a stub leaf dir with
-	// a LOG file behind on the failed open; correctness holds — every retry still
-	// fails on the missing CURRENT — but no usable DB is created.) Ignored when
-	// ReadOnly is set (read-only never creates regardless).
+	// should already hold. Ignored when ReadOnly is set (read-only never creates
+	// regardless).
 	MustExist bool
+
+	// MultiGetConcurrency is how many goroutines one BatchMultiGet reads on,
+	// each taking a contiguous share of the keys. RocksDB is built without
+	// io_uring, so a MultiGet reads one block after another. Zero means 1.
+	MultiGetConcurrency int
 }
 
 // Store is the Layer-1 RocksDB handle. Concrete struct: one impl,
@@ -113,7 +128,7 @@ type Store struct {
 
 	db        *grocksdb.DB
 	opts      *grocksdb.Options
-	cfOpts    []*grocksdb.Options
+	cfOpts    map[string]*grocksdb.Options
 	cfHandles map[string]*grocksdb.ColumnFamilyHandle
 	ro        *grocksdb.ReadOptions
 	wo        *grocksdb.WriteOptions
@@ -222,7 +237,7 @@ func (s *Store) GetPinned(cf string, key []byte, fn func(value []byte) error) (b
 	return s.getPinnedWith(s.ro, cf, key, fn)
 }
 
-// BatchMultiGet reads many keys from cf in a single batched call.
+// BatchMultiGet reads many keys from cf.
 // Returns a [][]byte of length len(keys) where result[i] is the
 // value for keys[i] (a fresh copy the caller owns), or nil if that
 // key is absent. An empty keys slice returns (nil, nil).
@@ -232,14 +247,16 @@ func (s *Store) GetPinned(cf string, key []byte, fn func(value []byte) error) (b
 // merge adjacent SST seeks across the input set. Behavior on
 // unsorted input is undefined per RocksDB semantics.
 //
-// Uses async_io read options so the kernel can issue overlapping
-// I/Os under the hood (notable on EBS / high random-latency
-// storage). The batched call is a single CGO crossing; callers
-// needing cancellation between individual key reads should not use
-// this API — split into multiple calls or use Get in a loop.
-func (s *Store) BatchMultiGet(cf string, keys [][]byte) ([][]byte, error) {
+// The keys are read in up to Config.MultiGetConcurrency contiguous shares, the
+// first on the calling goroutine and each other on its own. A done ctx fails
+// the call before it reads. A panic in a read is logged and returned as a
+// *packfile.PanicError.
+func (s *Store) BatchMultiGet(ctx context.Context, cf string, keys [][]byte) ([][]byte, error) {
 	if len(keys) == 0 {
 		return nil, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -251,26 +268,21 @@ func (s *Store) BatchMultiGet(cf string, keys [][]byte) ([][]byte, error) {
 		return nil, err
 	}
 
-	// Fresh ReadOptions: mutating s.ro would surface async_io to
-	// every concurrent reader on this Store.
-	ro := grocksdb.NewDefaultReadOptions()
-	ro.SetAsyncIO(true)
-	defer ro.Destroy()
-
-	pinned, err := s.db.BatchedMultiGetCF(ro, cfh, true /* sortedInput */, keys...)
+	results := make([][]byte, len(keys))
+	workers := min(max(1, s.cfg.MultiGetConcurrency), len(keys))
+	if workers == 1 {
+		err = s.multiGetInto(cfh, keys, results)
+	} else {
+		share := (len(keys) + workers - 1) / workers
+		var group errgroup.Group
+		for lo := share; lo < len(keys); lo += share {
+			hi := min(lo+share, len(keys))
+			group.Go(func() error { return s.multiGetInto(cfh, keys[lo:hi], results[lo:hi]) })
+		}
+		err = errors.Join(s.multiGetInto(cfh, keys[:share], results[:share]), group.Wait())
+	}
 	if err != nil {
 		return nil, fmt.Errorf("rocksdb: batched multi get on %q: %w", cf, err)
-	}
-	defer pinned.Destroy()
-
-	results := make([][]byte, len(keys))
-	for i, p := range pinned {
-		if !p.Exists() {
-			continue
-		}
-		// p.Data() points into the pinned cache page; copy before
-		// Destroy invalidates it.
-		results[i] = bytes.Clone(p.Data())
 	}
 	return results, nil
 }
@@ -434,7 +446,7 @@ func (s *Store) GetAsOf(snap *Snapshot, cf string, key []byte) ([]byte, bool, er
 		return nil, false, ErrSnapshotReleased
 	}
 	// Fresh ReadOptions: setting the snapshot on shared s.ro would surface it
-	// to every concurrent live reader (same reason as BatchMultiGet).
+	// to every concurrent live reader.
 	ro := grocksdb.NewDefaultReadOptions()
 	ro.SetSnapshot(snap.snap)
 	defer ro.Destroy()
@@ -452,6 +464,32 @@ func (s *Store) IterateAsOf(snap *Snapshot, cf string, prefix []byte) iter.Seq2[
 		}
 		ro := grocksdb.NewDefaultReadOptions()
 		ro.SetSnapshot(snap.snap)
+		defer ro.Destroy()
+		s.iterateWith(ro, cf, prefix)(yield)
+	}
+}
+
+// IterateUncached is Iterate without adding the blocks it reads to the block
+// cache, for a one-pass scan that would otherwise evict the cached working set.
+func (s *Store) IterateUncached(cf string, prefix []byte) iter.Seq2[Entry, error] {
+	return func(yield func(Entry, error) bool) {
+		ro := grocksdb.NewDefaultReadOptions()
+		ro.SetFillCache(false)
+		defer ro.Destroy()
+		s.iterateWith(ro, cf, prefix)(yield)
+	}
+}
+
+// IterateUncachedAsOf is IterateAsOf without filling the block cache.
+func (s *Store) IterateUncachedAsOf(snap *Snapshot, cf string, prefix []byte) iter.Seq2[Entry, error] {
+	return func(yield func(Entry, error) bool) {
+		if snap == nil || snap.snap == nil {
+			yield(Entry{}, ErrSnapshotReleased)
+			return
+		}
+		ro := grocksdb.NewDefaultReadOptions()
+		ro.SetSnapshot(snap.snap)
+		ro.SetFillCache(false)
 		defer ro.Destroy()
 		s.iterateWith(ro, cf, prefix)(yield)
 	}
@@ -501,6 +539,29 @@ func (s *Store) CloseIfIdle() (bool, error) {
 	defer s.mu.Unlock()
 	s.teardownLocked()
 	return true, nil
+}
+
+// multiGetInto reads one share of a BatchMultiGet's keys in one batched call
+// and copies each value found into results at the key's position.
+func (s *Store) multiGetInto(cfh *grocksdb.ColumnFamilyHandle, keys, results [][]byte) (err error) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			err = packfile.NewPanicError(s.cfg.Logger, "rocksdb: batched multi get", recovered)
+		}
+	}()
+	pinned, err := s.db.BatchedMultiGetCF(s.ro, cfh, true /* sortedInput */, keys...)
+	if err != nil {
+		return err
+	}
+	defer pinned.Destroy()
+	for i, p := range pinned {
+		if p.Exists() {
+			// p.Data() points into the pinned cache page; copy before
+			// Destroy invalidates it.
+			results[i] = bytes.Clone(p.Data())
+		}
+	}
+	return nil
 }
 
 // teardownLocked frees every C resource once. The caller MUST hold mu.Lock so
@@ -588,8 +649,7 @@ func (s *Store) getPinnedWith(
 	return true, fn(handle.Data())
 }
 
-// iterateWith is the shared body for Iterate and IterateAsOf; ro selects the read
-// view (s.ro for a live scan, a snapshot-pinned ReadOptions for IterateAsOf).
+// iterateWith is the shared body of the Iterate variants; ro selects their read options.
 func (s *Store) iterateWith(ro *grocksdb.ReadOptions, cf string, prefix []byte) iter.Seq2[Entry, error] {
 	return func(yield func(Entry, error) bool) {
 		s.mu.RLock()
@@ -678,17 +738,30 @@ func (s *Store) constructAndOpen() error {
 	if err != nil {
 		return fmt.Errorf("rocksdb: canonicalize path %s: %w", s.cfg.Path, err)
 	}
-	// Read-only and must-exist opens require a pre-existing DB; neither creates
-	// the directory. Only a plain read-write open (create-if-missing) does.
-	if !s.cfg.ReadOnly && !s.cfg.MustExist {
-		if err := os.MkdirAll(abs, dirPerm); err != nil {
-			return fmt.Errorf("mkdir %s: %w", abs, err)
+	walPath := cmp.Or(s.cfg.WalDir, s.cfg.Path)
+	walDir, err := filepath.Abs(walPath)
+	if err != nil {
+		return fmt.Errorf("rocksdb: canonicalize path %s: %w", walPath, err)
+	}
+	creating := !s.cfg.ReadOnly && !s.cfg.MustExist
+	// Only a plain read-write open (create-if-missing) creates directories.
+	// Read-only and must-exist opens require the DB to exist, and a missing
+	// directory fails them instead of RocksDB recreating it, say on an
+	// unmounted volume's mount point.
+	for _, dir := range []string{abs, walDir} {
+		if creating {
+			err = os.MkdirAll(dir, dirPerm)
+		} else {
+			_, err = os.Stat(dir)
+		}
+		if err != nil {
+			return fmt.Errorf("rocksdb: open %s: %w", dir, err)
 		}
 	}
 
 	cfNames := resolveCFNames(s.cfg)
 	opts := grocksdb.NewDefaultOptions()
-	if !s.cfg.ReadOnly && !s.cfg.MustExist {
+	if creating {
 		opts.SetCreateIfMissing(true)
 		opts.SetCreateIfMissingColumnFamilies(true)
 	}
@@ -699,6 +772,7 @@ func (s *Store) constructAndOpen() error {
 	}
 
 	s.applyTuning(opts, cfNames, cfOpts)
+	opts.SetWalDir(walDir)
 
 	start := time.Now()
 	var (
@@ -734,15 +808,16 @@ func (s *Store) constructAndOpen() error {
 		return fmt.Errorf("rocksdb: open %s: %w", abs, err)
 	}
 
-	cfMap := make(map[string]*grocksdb.ColumnFamilyHandle, len(cfHandles))
-	for i, name := range cfNames {
-		cfMap[name] = cfHandles[i]
-	}
+	s.removeUnfinishedLoads(abs)
 
 	s.db = db
 	s.opts = opts
-	s.cfOpts = cfOpts
-	s.cfHandles = cfMap
+	s.cfOpts = make(map[string]*grocksdb.Options, len(cfNames))
+	s.cfHandles = make(map[string]*grocksdb.ColumnFamilyHandle, len(cfNames))
+	for i, name := range cfNames {
+		s.cfOpts[name] = cfOpts[i]
+		s.cfHandles[name] = cfHandles[i]
+	}
 	s.ro = grocksdb.NewDefaultReadOptions()
 	s.wo = grocksdb.NewDefaultWriteOptions()
 
@@ -754,7 +829,7 @@ func (s *Store) constructAndOpen() error {
 	s.wo.DisableWAL(false)
 	s.wo.SetSync(true)
 
-	logOpenState(s.cfg.Logger, abs, s, elapsed)
+	logOpenState(s.cfg.Logger, abs, walDir, s, elapsed)
 	return nil
 }
 
@@ -828,20 +903,27 @@ func applyDBTuning(opts *grocksdb.Options, t Tuning) {
 	if t.MaxTotalWalSizeMB > 0 {
 		opts.SetMaxTotalWalSize(uint64(t.MaxTotalWalSizeMB) << 20)
 	}
+	if t.BytesPerSyncMB > 0 {
+		opts.SetBytesPerSync(uint64(t.BytesPerSyncMB) << 20)
+	}
+	if t.WALBytesPerSyncMB > 0 {
+		opts.SetWALBytesPerSync(uint64(t.WALBytesPerSyncMB) << 20)
+	}
 }
 
 // applySharedTableOptions builds one BBTO per CF, referencing the
-// DB-wide block cache (when set), a fresh per-CF bloom filter (when
-// that CF sets BloomFilterBitsPerKey), and the per-CF BlockSize
-// override (when set). The Store retains every BBTO and the cache;
-// Close destroys them after opts/cfOpts.
+// DB-wide block cache (when set, unless the CF sets NoBlockCache), a
+// fresh per-CF Bloom or Ribbon filter (when that CF sets
+// BloomFilterBitsPerKey), and the per-CF BlockSize override (when set).
+// The Store retains every BBTO and the cache; Close destroys them after
+// opts/cfOpts.
 //
 // Every CF gets an explicit BBTO, tuned or not, so the on-disk table
 // format stays pinned (pinnedTableFormatVersion) instead of riding
 // grocksdb's default; restoring a skip-when-untuned path would
 // silently unpin it.
 //
-// The bloom filter is built per CF because SetFilterPolicy MOVES the
+// The filter is built per CF because SetFilterPolicy MOVES the
 // policy into the BBTO (it nils the source pointer), so a single
 // shared filter would install on the first CF only and every later
 // CF would silently get none.
@@ -853,14 +935,24 @@ func (s *Store) applySharedTableOptions(cfNames []string, cfOpts []*grocksdb.Opt
 		override := s.cfg.PerCFOptions[cfNames[i]]
 		bbto := grocksdb.NewDefaultBlockBasedTableOptions()
 		bbto.SetFormatVersion(pinnedTableFormatVersion)
-		if s.cache != nil {
+		switch {
+		case override.NoBlockCache:
+			bbto.SetNoBlockCache(true)
+		case s.cache != nil:
 			bbto.SetBlockCache(s.cache)
 		}
-		if override.BloomFilterBitsPerKey > 0 {
-			bbto.SetFilterPolicy(grocksdb.NewBloomFilter(float64(override.BloomFilterBitsPerKey)))
+		if bits := float64(override.BloomFilterBitsPerKey); bits > 0 {
+			if override.RibbonFilter {
+				bbto.SetFilterPolicy(grocksdb.NewRibbonFilterPolicy(bits))
+			} else {
+				bbto.SetFilterPolicy(grocksdb.NewBloomFilter(bits))
+			}
 		}
 		if override.BlockSize > 0 {
 			bbto.SetBlockSize(override.BlockSize)
+		}
+		if override.CacheIndexAndFilterBlocks {
+			bbto.SetCacheIndexAndFilterBlocks(true)
 		}
 		o.SetBlockBasedTableFactory(bbto)
 		s.bbtos = append(s.bbtos, bbto)
@@ -870,13 +962,13 @@ func (s *Store) applySharedTableOptions(cfNames []string, cfOpts []*grocksdb.Opt
 // logOpenState emits one Info line summarizing on-disk state and
 // open elapsed. Diagnoses slow restarts: big WAL → replay; high L0
 // → pending compaction; large memtable → crash with unflushed data.
-func logOpenState(log *supportlog.Entry, abs string, s *Store, elapsed time.Duration) {
+func logOpenState(log *supportlog.Entry, abs, walDir string, s *Store, elapsed time.Duration) {
 	// These are per-CF properties; a DB-level GetProperty resolves against the
 	// always-empty default CF, so sum each across every CF instead.
 	memtable := s.sumUintPropertyCF("rocksdb.cur-size-active-mem-table")
 	l0Count := s.sumUintPropertyCF("rocksdb.num-files-at-level0")
 	sstSize := s.sumUintPropertyCF("rocksdb.total-sst-files-size")
-	walSize := walDirSize(abs) // DB-level: one WAL spans all CFs.
+	walSize := walDirSize(walDir) // DB-level: one WAL spans all CFs.
 
 	log.Infof(
 		"[ROCKSDB:OPEN] path=%s elapsed=%s WAL size=%s L0 file count=%d data size=%s memtable size=%s",

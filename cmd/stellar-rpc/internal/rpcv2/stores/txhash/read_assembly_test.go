@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"maps"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -163,11 +164,16 @@ func buildColdReader(t *testing.T, baseChunk chunk.ID, entries []fixtureEntry) *
 		minSeq = min(minSeq, e.seq)
 		maxSeq = max(maxSeq, e.seq)
 	}
-	inputs := writeFixtureBins(t, dir, entries)
+	inputs := writeFixtureBinsAt(t, dir, entries, testSecret(), baseChunk.FirstLedger())
 	idxPath := filepath.Join(dir, indexFileName(baseChunk))
-	require.NoError(t, BuildColdIndex(
-		context.Background(), inputs, idxPath, minSeq, maxSeq))
-	rd, err := OpenColdReader(idxPath)
+	meta := ColdMetadata{
+		MinLedger:    chunk.IDFromLedger(minSeq).FirstLedger(),
+		FirstCovered: chunk.IDFromLedger(minSeq).FirstLedger(),
+		MaxLedger:    chunk.IDFromLedger(maxSeq).LastLedger(),
+		Secret:       testSecret(),
+	}
+	require.NoError(t, BuildColdIndex(context.Background(), inputs, idxPath, meta))
+	rd, err := OpenColdReader(idxPath, meta)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = rd.Close() })
 	return rd
@@ -347,6 +353,29 @@ func TestTxReader_HotHitSkipsColdEnumeration(t *testing.T) {
 	assert.Equal(t, hotSeq, txv.LedgerSequence)
 }
 
+func TestTxReader_MadeUpHashSharingAHotPrefixIsAMiss(t *testing.T) {
+	// A made-up hash sharing a real one's first 16 bytes must miss.
+	hotSeq := chunk.ID(10).FirstLedger()
+	fl := buildLedgers(t, []uint32{hotSeq}, 3)
+	hot, err := Open(openTestRocks(t, t.TempDir()), chunk.ID(10), hotSecret)
+	require.NoError(t, err)
+	require.NoError(t, commit(t, hot, hotSeq, slices.Collect(maps.Keys(fl.byHash))))
+	reader, err := NewTxReader([]HashIndex{hot}, nil, fl.src, network.TestNetworkPassphrase)
+	require.NoError(t, err)
+
+	for h := range fl.byHash {
+		madeUp := h
+		madeUp[31] ^= 0xFF
+		_, found, err := reader.GetTransaction(madeUp)
+		require.NoError(t, err)
+		assert.False(t, found)
+
+		_, found, err = reader.GetTransaction(h)
+		require.NoError(t, err)
+		assert.True(t, found)
+	}
+}
+
 func TestTxReader_ColdProviderErrorIsHard(t *testing.T) {
 	sentinel := errors.New("cold enumeration failed")
 	cold := func() ([]HashIndex, error) { return nil, sentinel }
@@ -389,10 +418,9 @@ func TestTxReader_ExactSourceUnavailableLedgerErrors(t *testing.T) {
 func TestTxReader_HotAndColdFederation(t *testing.T) {
 	hotSeq := chunk.ID(10).FirstLedger()
 	flHot := buildLedgers(t, []uint32{hotSeq}, 1)
-	hotStore := openTestHotStore(t)
-	for h, seq := range flHot.byHash {
-		require.NoError(t, addEntries(hotStore, []Entry{{Hash: h, LedgerSeq: seq}}))
-	}
+	hotStore, err := Open(openTestRocks(t, t.TempDir()), chunk.ID(10), hotSecret)
+	require.NoError(t, err)
+	require.NoError(t, commit(t, hotStore, hotSeq, slices.Collect(maps.Keys(flHot.byHash))))
 
 	coldSeq := chunk.ID(5).FirstLedger()
 	flCold := buildLedgers(t, []uint32{coldSeq}, 1)
@@ -639,9 +667,9 @@ func TestCompactView_CopiesOutOfTheLedgerBuffer(t *testing.T) {
 		Envelope:          at("ENVELOPE"),
 		Result:            at("RESULT"),
 		Meta:              at("META"),
-		DiagnosticEvents:  [][]byte{at("DIAG1"), at("DIAG2")},
-		TransactionEvents: [][]byte{at("TXEV")},
-		ContractEvents:    [][][]byte{{at("OPA")}, nil, {at("OPB"), buf[:0]}},
+		DiagnosticEvents:  []xdr.DiagnosticEventView{at("DIAG1"), at("DIAG2")},
+		TransactionEvents: []xdr.TransactionEventView{at("TXEV")},
+		ContractEvents:    [][]xdr.ContractEventView{{at("OPA")}, nil, {at("OPB"), buf[:0]}},
 		LedgerSequence:    99,
 		LedgerCloseTime:   1234,
 	}
@@ -653,9 +681,9 @@ func TestCompactView_CopiesOutOfTheLedgerBuffer(t *testing.T) {
 		Envelope:          []byte("ENVELOPE"),
 		Result:            []byte("RESULT"),
 		Meta:              []byte("META"),
-		DiagnosticEvents:  [][]byte{[]byte("DIAG1"), []byte("DIAG2")},
-		TransactionEvents: [][]byte{[]byte("TXEV")},
-		ContractEvents:    [][][]byte{{[]byte("OPA")}, nil, {[]byte("OPB"), {}}},
+		DiagnosticEvents:  []xdr.DiagnosticEventView{[]byte("DIAG1"), []byte("DIAG2")},
+		TransactionEvents: []xdr.TransactionEventView{[]byte("TXEV")},
+		ContractEvents:    [][]xdr.ContractEventView{{[]byte("OPA")}, nil, {[]byte("OPB"), {}}},
 		LedgerSequence:    in.LedgerSequence,
 		LedgerCloseTime:   in.LedgerCloseTime,
 	}

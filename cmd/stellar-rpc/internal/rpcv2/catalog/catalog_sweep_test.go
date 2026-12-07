@@ -3,6 +3,7 @@ package catalog
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -51,6 +52,27 @@ func TestSweepChunkArtifacts(t *testing.T) {
 	}
 }
 
+// A build that crashed after spilling runs leaves the runs directory beside
+// the "freezing" key; the sweep removes it with the key.
+func TestSweepChunkArtifactsRemovesScratch(t *testing.T) {
+	for _, kind := range []geometry.Kind{geometry.KindEvents, geometry.KindTxHash} {
+		cat, _ := testCatalog(t)
+		_, scratch := cat.layout.ChunkPaths(4, kind)
+		runs := scratch[0]
+		require.NoError(t, os.MkdirAll(runs, 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(runs, "runs"), []byte("run"), 0o600))
+		require.NoError(t, cat.MarkChunkFreezing(4, kind))
+
+		require.NoError(t, cat.SweepChunkArtifacts([]ArtifactRef{
+			{Chunk: 4, Kind: kind, State: geometry.StateFreezing},
+		}))
+		require.NoDirExists(t, runs, kind)
+		s, err := cat.State(4, kind)
+		require.NoError(t, err)
+		require.Equal(t, geometry.State(""), s)
+	}
+}
+
 func TestSweepChunkArtifactsIdempotentOnMissingFiles(t *testing.T) {
 	cat, _ := testCatalog(t)
 
@@ -71,6 +93,8 @@ func TestSweepIndexKey(t *testing.T) {
 	cov, err := cat.MarkTxHashIndexFreezing(5, 5100, 5349)
 	require.NoError(t, err)
 	idxPath := cat.layout.TxHashIndexFilePath(cov)
+	require.True(t, strings.HasPrefix(idxPath, cat.layout.TxHashIndexRoot()),
+		"a window still filling lives under the txhash index root")
 	writeArtifact(t, idxPath)
 	require.NoError(t, cat.CommitTxHashIndex(cov))
 
@@ -118,10 +142,12 @@ func TestDestroyHotChunkResumesTransient(t *testing.T) {
 	cat, _ := testCatalog(t)
 	c := chunk.ID(4)
 
-	// The mid-discard crash state: a "transient" key + a real leftover dir.
+	// The mid-discard crash state: a "transient" key + real leftover dirs.
 	require.NoError(t, cat.PutHotTransient(c))
-	dir := cat.layout.HotChunkPath(c)
-	require.NoError(t, os.MkdirAll(dir, 0o755))
+	dirs := cat.layout.HotChunkDirs(c).All()
+	for _, dir := range dirs {
+		require.NoError(t, os.MkdirAll(dir, 0o755))
+	}
 
 	require.NoError(t, cat.DestroyHotChunk(c))
 
@@ -129,7 +155,9 @@ func TestDestroyHotChunkResumesTransient(t *testing.T) {
 	state, err := cat.HotState(c)
 	require.NoError(t, err)
 	require.Equal(t, geometry.HotState(""), state, "transient key finished")
-	require.NoDirExists(t, dir, "leftover hot dir swept")
+	for _, dir := range dirs {
+		require.NoDirExists(t, dir, "leftover hot dir swept")
+	}
 }
 
 // TestDestroyHotChunkAbsentKeyNoop: an absent hot key is a clean no-op (nothing
@@ -231,7 +259,7 @@ func TestDestroyTxHashIndexKey_SkipsUndemoted(t *testing.T) {
 func TestDestroyHotChunk_SkipsUnmarked(t *testing.T) {
 	cat, _ := testCatalog(t)
 	const c chunk.ID = 6
-	marker := filepath.Join(cat.Layout().HotChunkPath(c), "CURRENT")
+	marker := filepath.Join(cat.Layout().HotChunkDirs(c).DB, "CURRENT")
 	writeArtifact(t, marker)
 	require.NoError(t, cat.FlipHotReady(c))
 

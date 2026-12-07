@@ -18,10 +18,10 @@ import (
 //
 // Single-process enforcement rides on the catalog: catalog.Open holds RocksDB's
 // own exclusive LOCK, so a second daemon on the same catalog fails to start.
-// The other roots need no lock of their own — cold artifact trees are
-// write-once behind the one-write protocol (two writers produce identical
-// bytes and the atomic rename resolves the race: redundant work, not
-// corruption), and each hot chunk DB carries its own RocksDB LOCK.
+// Nothing else is locked. Two deployments must not share any root, and nothing
+// detects it if they do: writers truncate and delete files in place, each
+// catalog keys its cold files by its own secret and prunes them on its own, and
+// creating a hot DB wipes its directories before RocksDB locks them.
 
 // PrepareRoots creates each non-empty root (if absent) and fsyncs the new
 // directory chain. Idempotent — existing roots are left untouched.

@@ -2,6 +2,8 @@ package rpcv2
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -17,6 +19,7 @@ import (
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/catalog"
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/chunk"
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/config"
+	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/geometry"
 )
 
 // wantNanosecondHint is the fragment every sub-millisecond-duration rejection
@@ -104,7 +107,9 @@ func TestValidateConfig_AcceptsNumericFirstStart(t *testing.T) {
 
 func TestValidateConfig_AcceptsMinWorkersAndZeroRetries(t *testing.T) {
 	cat, _ := testCatalog(t)
-	_, err := callValidate(t, validCfg(1, 0, "genesis"), cat, downTip())
+	cfg := validCfg(1, 0, "genesis")
+	cfg.Backfill.TxhashIndexWorkerCount = new(1)
+	_, err := callValidate(t, cfg, cat, downTip())
 	require.NoError(t, err)
 }
 
@@ -122,6 +127,11 @@ func TestValidateConfig_AcceptsTheMinimumSimulationMemoryLimit(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestValidateConfig_RejectsMalformed(t *testing.T) {
+	indexWorkers := func(n int) config.Config {
+		cfg := validCfg(4, 3, "genesis")
+		cfg.Backfill.TxhashIndexWorkerCount = &n
+		return cfg
+	}
 	tests := []struct {
 		name string
 		cfg  config.Config
@@ -129,6 +139,8 @@ func TestValidateConfig_RejectsMalformed(t *testing.T) {
 	}{
 		{"zero workers", validCfg(0, 3, "genesis"), "worker_count"},
 		{"negative workers", validCfg(-1, 3, "genesis"), "worker_count"},
+		{"zero txhash_index_worker_count", indexWorkers(0), "txhash_index_worker_count"},
+		{"negative txhash_index_worker_count", indexWorkers(-1), "txhash_index_worker_count"},
 		{"negative retry_limit", validCfg(4, -1, "genesis"), "retry_limit"},
 		{"bogus earliest string", validCfg(4, 3, "yesterday"), "earliest_ledger"},
 		{"sub-genesis numeric floor", validCfg(4, 3, "1"), "earliest_ledger"},
@@ -461,6 +473,37 @@ func TestValidateConfig_FirstStartPinsEarliest(t *testing.T) {
 	el, ok, _ := cat.EarliestLedger()
 	require.True(t, ok)
 	assert.Equal(t, uint32(chunk.FirstLedgerSeq), el)
+}
+
+// A first start beside an earlier start's data is what an unmounted catalog
+// volume looks like, so it refuses. Files that aren't RPC's don't count.
+func TestValidateConfig_FirstStartRefusesEarlierData(t *testing.T) {
+	for name, path := range map[string]func(geometry.Layout) string{
+		"ledger pack":  func(layout geometry.Layout) string { return layout.LedgerPackPath(5) },
+		"hot DB":       func(layout geometry.Layout) string { return layout.HotChunkDirs(5).DB },
+		"hot DB's WAL": func(layout geometry.Layout) string { return layout.HotChunkDirs(5).WAL },
+	} {
+		t.Run(name, func(t *testing.T) {
+			cat, _ := testCatalog(t)
+			existing := path(cat.Layout())
+			require.NoError(t, os.MkdirAll(filepath.Dir(existing), 0o755))
+			require.NoError(t, os.WriteFile(existing, nil, 0o600))
+			_, err := callValidate(t, validCfg(4, 3, "genesis"), cat, downTip())
+			require.ErrorContains(t, err, "mount the catalog's volume")
+			_, pinned, err := cat.EarliestLedger()
+			require.NoError(t, err)
+			require.False(t, pinned)
+		})
+	}
+	t.Run("other files", func(t *testing.T) {
+		cat, _ := testCatalog(t)
+		roots := cat.Layout().Roots()
+		for _, root := range []string{roots.Ledgers, roots.Hot, roots.HotWAL} {
+			require.NoError(t, os.MkdirAll(filepath.Join(root, "lost+found"), 0o755))
+		}
+		_, err := callValidate(t, validCfg(4, 3, "genesis"), cat, downTip())
+		require.NoError(t, err)
+	})
 }
 
 // ---------------------------------------------------------------------------

@@ -28,6 +28,7 @@ import (
 
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/chunk"
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/feewindow"
+	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/geometry"
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/rpcv2test"
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/stores"
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/stores/event"
@@ -53,12 +54,40 @@ func testTxhashSecret() [stores.SecretLen]byte { return txhash.ColdIndexSecret(t
 // testTxhashSecretBytes is testTxhashSecret as a slice, for ingest.Config.TxhashSecret.
 func testTxhashSecretBytes() []byte { s := testTxhashSecret(); return s[:] }
 
+// testTxhashBase is the payload base of the tests' fixed chunk 0: the first
+// ledger of its window, index 0.
+var testTxhashBase = chunk.ID(0).FirstLedger()
+
+// testTxhashBin is what the tests' chunk 0 .bin records in its header.
+func testTxhashBin() txhash.ColdBin {
+	return txhash.ColdBin{Secret: testTxhashSecret(), Base: testTxhashBase, Chunk: 0}
+}
+
+// testColdConfig enables every data type for the tests' chunk 0.
+func testColdConfig() Config {
+	return Config{
+		Ledgers: true, Txhash: true, Events: true,
+		TxhashSecret: testTxhashSecretBytes(), TxhashPayloadBase: testTxhashBase,
+		EventsSecret: testEventsSecretBytes(),
+	}
+}
+
 // testEventsSecret is the routing secret the events cold index builds use;
 // chunk 0 matches the tests' fixed chunk 0.
 func testEventsSecret() [stores.SecretLen]byte { return event.ColdIndexSecret(testTxhashKey, 0) }
 
 // testEventsSecretBytes is testEventsSecret as a slice, for ingest.Config.EventsSecret.
 func testEventsSecretBytes() []byte { s := testEventsSecret(); return s[:] }
+
+// testHotSecrets is the secret source hot DBs open with: testTxhashKey is
+// the catalog secret.
+type testHotSecrets struct{}
+
+func (testHotSecrets) Secret() [32]byte { return [32]byte(testTxhashKey) }
+
+func (testHotSecrets) TxHashIndexLayout() geometry.TxHashIndexLayout {
+	return geometry.NewLayout("").TxHashIndex()
+}
 
 // ───────────────────────── test metric sink ─────────────────────────
 
@@ -236,7 +265,7 @@ func packPath(ledgersRoot string, c chunk.ID) string {
 // sameDirs points both events roots at one directory — the shape a test that
 // only cares about the files wants, and one the store supports even though a
 // deployment must keep the two roots apart.
-func sameDirs(dir string) event.ColdDirs { return event.ColdDirs{Data: dir, Index: dir} }
+func sameDirs(dir string) event.ColdDirs { return event.ColdDirs{Data: dir, Index: dir, Scratch: dir} }
 
 // coldDirsAt resolves chunk c's cold-artifact paths under one dir's per-type
 // roots — mirroring what geometry.Layout derives in production, so the readback
@@ -247,6 +276,7 @@ func coldDirsAt(dir string, c chunk.ID) ColdDirs {
 	return ColdDirs{
 		LedgerPack: packPath(filepath.Join(dir, dataTypeLedgers), c),
 		TxhashBin:  txhashBinPath(filepath.Join(dir, dataTypeTxhash)),
+		TxhashRuns: filepath.Join(dir, "scratch", txhash.RunsDirName(c)),
 		Events:     sameDirs(filepath.Join(dir, dataTypeEvents, c.BucketID())),
 	}
 }
@@ -277,9 +307,9 @@ const eventTopic = "ingest_test"
 
 // marshalLCMWithEvent builds a V2 LCM carrying one transaction with one
 // operation-level contract event (topic=eventTopic). It returns the wire bytes,
-// the transaction hash (for txhash lookups), and the event's term key (for event
-// index lookups).
-func marshalLCMWithEvent(t *testing.T, seq uint32) ([]byte, [32]byte, event.TermKey) {
+// the transaction hash (for txhash lookups), and the event's first term (for
+// event index lookups).
+func marshalLCMWithEvent(t *testing.T, seq uint32) ([]byte, [32]byte, event.Term) {
 	t.Helper()
 	ev := buildContractEvent(eventTopic)
 	meta := xdr.TransactionMeta{
@@ -292,10 +322,10 @@ func marshalLCMWithEvent(t *testing.T, seq uint32) ([]byte, [32]byte, event.Term
 
 	evBytes, err := ev.MarshalBinary()
 	require.NoError(t, err)
-	keys, err := event.TermsForBytes(evBytes)
+	terms, err := event.TermsForBytes(evBytes)
 	require.NoError(t, err)
-	require.NotEmpty(t, keys)
-	return rawBytes, hash, keys[0]
+	require.NotEmpty(t, terms)
+	return rawBytes, hash, terms[0]
 }
 
 // buildContractEvent returns a contract ContractEvent with a single symbol
@@ -492,7 +522,7 @@ func TestLedgerColdWriter_Readback(t *testing.T) {
 	require.NoError(t, ing.write(seq, raw))
 	require.NoError(t, ing.finalize(context.Background()))
 
-	cr, err := ledger.OpenColdReader(packPath(coldDir, chunkID))
+	cr, err := ledger.OpenColdReader(packPath(coldDir, chunkID), nil)
 	require.NoError(t, err)
 	defer func() { require.NoError(t, cr.Close()) }()
 	got, err := readLedgerRaw(cr, seq)
@@ -514,7 +544,7 @@ func TestTxhashColdWriter_Bin(t *testing.T) {
 	first := chunkID.FirstLedger()
 	coldDir := t.TempDir()
 
-	ing, err := newTxhashCold(txhashBinPath(coldDir), chunkID, nil, testTxhashSecret())
+	ing, err := newTxhashCold(txhashBinPath(coldDir), filepath.Join(coldDir, "runs"), nil, testTxhashBin())
 	require.NoError(t, err)
 	defer func() { require.NoError(t, ing.close()) }()
 
@@ -525,8 +555,85 @@ func TestTxhashColdWriter_Bin(t *testing.T) {
 	}
 	require.NoError(t, ing.finalize(context.Background()))
 
-	entries := rpcv2test.ReadColdBin(t, txhashBinPath(coldDir))
+	entries := rpcv2test.ReadColdBin(t, txhashBinPath(coldDir), testTxhashBin())
 	require.Len(t, entries, 2)
+}
+
+// A writer that spilled runs merges them into the .bin it would have written
+// from memory. Its runs directory, with what an earlier attempt left in it,
+// is removed whether or not it spills or finalizes.
+func TestTxhashColdWriter_SpilledRunsMergeToTheSameBin(t *testing.T) {
+	first := chunk.ID(0).FirstLedger()
+	ledgers := make([][]sdkingest.LedgerTxParts, 9)
+	for i := range ledgers {
+		raw, _, _ := marshalLCMWithEvent(t, first+uint32(i))
+		ledgers[i], _ = extractFor(t, raw)
+	}
+	build := func(spillAt int, finalize bool) []byte {
+		dir := t.TempDir()
+		runs := filepath.Join(dir, "runs")
+		plantStaleRun(t, runs)
+		ing, err := newTxhashCold(txhashBinPath(dir), runs, nil, testTxhashBin())
+		require.NoError(t, err)
+		ing.spillAt = spillAt
+		for i, txParts := range ledgers {
+			require.NoError(t, ing.write(first+uint32(i), txParts))
+		}
+		if finalize {
+			require.NoError(t, ing.finalize(context.Background()))
+		}
+		require.NoError(t, ing.close())
+		require.NoDirExists(t, runs)
+		if !finalize {
+			return nil
+		}
+		b, err := os.ReadFile(txhashBinPath(dir))
+		require.NoError(t, err)
+		return b
+	}
+	require.Equal(t, build(txhashSpillEntries, true), build(2, true))
+	build(2, false)
+	build(txhashSpillEntries, false)
+}
+
+// A run is written in the background, and a failed write fails the build.
+func TestTxhashColdWriter_FailedSpillFailsTheBuild(t *testing.T) {
+	first := chunk.ID(0).FirstLedger()
+	raw, _, _ := marshalLCMWithEvent(t, first)
+	txParts, _ := extractFor(t, raw)
+	dir := t.TempDir()
+	runs := filepath.Join(dir, "runs")
+	// A directory where the first run belongs fails its write.
+	require.NoError(t, os.MkdirAll(filepath.Join(runs, "00000.bin"), 0o755))
+	ing, err := newTxhashCold(txhashBinPath(dir), runs, nil, testTxhashBin())
+	require.NoError(t, err)
+	ing.spillAt = 1
+	require.NoError(t, ing.write(first, txParts))
+	require.ErrorContains(t, ing.finalize(context.Background()), "00000.bin")
+	require.NoError(t, ing.close())
+	require.NoDirExists(t, runs)
+}
+
+// A ledger outside the writer's chunk fails the build: the .bin's payloads
+// name the chunk's ledgers only.
+func TestTxhashColdWriter_RefusesALedgerOutsideTheChunk(t *testing.T) {
+	seq := chunk.ID(1).FirstLedger()
+	raw, _, _ := marshalLCMWithEvent(t, seq)
+	txParts, _ := extractFor(t, raw)
+	dir := t.TempDir()
+	ing, err := newTxhashCold(txhashBinPath(dir), filepath.Join(dir, "runs"), nil, testTxhashBin())
+	require.NoError(t, err)
+	require.NoError(t, ing.write(seq, txParts))
+	require.ErrorContains(t, ing.finalize(context.Background()), "outside chunk")
+	require.NoError(t, ing.close())
+	require.NoFileExists(t, txhashBinPath(dir))
+}
+
+// plantStaleRun leaves a run in dir as a crashed build would.
+func plantStaleRun(t *testing.T, dir string) {
+	t.Helper()
+	require.NoError(t, os.MkdirAll(dir, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "99999.bin"), []byte("stale"), 0o600))
 }
 
 // TestEventsColdWriter_Readback ingests two event-bearing ledgers via the cold
@@ -540,7 +647,7 @@ func TestEventsColdWriter_Readback(t *testing.T) {
 	require.NoError(t, err)
 	defer func() { require.NoError(t, ing.close()) }()
 
-	var term event.TermKey
+	var term event.Term
 	for _, seq := range []uint32{first, first + 1} {
 		raw, _, tk := marshalLCMWithEvent(t, seq)
 		term = tk
@@ -556,7 +663,7 @@ func TestEventsColdWriter_Readback(t *testing.T) {
 	cnt, err := cr.EventCount()
 	require.NoError(t, err)
 	require.Equal(t, uint32(2), cnt)
-	bms, _, err := cr.LookupKeys(context.Background(), []event.TermKey{term}, termWindow)
+	bms, _, err := cr.LookupTerms(context.Background(), []event.Term{term}, termWindow)
 	require.NoError(t, err)
 	require.NotNil(t, bms[0])
 	require.Equal(t, uint64(2), bms[0].GetCardinality())
@@ -612,7 +719,7 @@ func TestEventsColdWriter_V0KeepsOffsetsContiguous(t *testing.T) {
 	require.Equal(t, uint32(1), evEnd)
 
 	// And the event is queryable by its term.
-	bms, _, err := cr.LookupKeys(context.Background(), []event.TermKey{term}, termWindow)
+	bms, _, err := cr.LookupTerms(context.Background(), []event.Term{term}, termWindow)
 	require.NoError(t, err)
 	require.NotNil(t, bms[0])
 	require.Equal(t, uint64(1), bms[0].GetCardinality())
@@ -621,7 +728,7 @@ func TestEventsColdWriter_V0KeepsOffsetsContiguous(t *testing.T) {
 // TestWriteColdChunk_EventlessChunk_FullyReadable drives a full cold chunk of V0
 // (pre-Soroban, eventless) ledgers with Events enabled — the common backfill
 // case for early history. The whole chunk has zero contract events;
-// event.WriteColdIndex publishes a valid EMPTY index for it, so all
+// the events index writer publishes a valid EMPTY index for it, so all
 // three cold artifacts exist and the chunk is fully readable: a term-filtered
 // Lookup resolves to "no matches" through the ordinary path instead of a
 // missing-file error.
@@ -657,8 +764,8 @@ func TestWriteColdChunk_EventlessChunk_FullyReadable(t *testing.T) {
 	cnt, err := cr.EventCount()
 	require.NoError(t, err)
 	require.Zero(t, cnt)
-	anyKey := event.ComputeTermKey([]byte("any"), event.FieldContractID)
-	bms, _, lerr := cr.LookupKeys(context.Background(), []event.TermKey{anyKey}, termWindow)
+	anyTerm := event.NewTerm(event.FieldContractID, []byte("any"))
+	bms, _, lerr := cr.LookupTerms(context.Background(), []event.Term{anyTerm}, termWindow)
 	require.NoError(t, lerr)
 	require.Nil(t, bms[0], "a term with no matching events misses cleanly (nil bitmap)")
 
@@ -677,16 +784,11 @@ func TestColdChunk_Success(t *testing.T) {
 	coldDir := t.TempDir()
 	sink := &testSink{}
 
-	cc, err := openColdChunk(
-		coldDirsAt(coldDir, chunkID), chunkID, sink,
-		Config{
-			Ledgers: true, Txhash: true, Events: true,
-			TxhashSecret: testTxhashSecretBytes(), EventsSecret: testEventsSecretBytes(),
-		})
+	cc, err := openColdChunk(coldDirsAt(coldDir, chunkID), chunkID, sink, testColdConfig())
 	require.NoError(t, err)
 	defer func() { require.NoError(t, cc.close()) }()
 
-	var term event.TermKey
+	var term event.Term
 	for _, seq := range []uint32{first, first + 1} {
 		raw, _, tk := marshalLCMWithEvent(t, seq)
 		term = tk
@@ -697,7 +799,7 @@ func TestColdChunk_Success(t *testing.T) {
 	// Ledger cold readback: tx hashes use random keypairs, so bytes can't be
 	// regenerated for comparison — assert the boundary ledger reads back and
 	// decodes to the right sequence.
-	lcr, err := ledger.OpenColdReader(packPath(filepath.Join(coldDir, dataTypeLedgers), chunkID))
+	lcr, err := ledger.OpenColdReader(packPath(filepath.Join(coldDir, dataTypeLedgers), chunkID), nil)
 	require.NoError(t, err)
 	defer func() { require.NoError(t, lcr.Close()) }()
 	gotFirst, err := readLedgerRaw(lcr, first)
@@ -711,12 +813,12 @@ func TestColdChunk_Success(t *testing.T) {
 		chunkID, sameDirs(filepath.Join(coldDir, dataTypeEvents, chunkID.BucketID())), event.ColdReaderOptions{})
 	require.NoError(t, err)
 	defer func() { require.NoError(t, ecr.Close()) }()
-	bms, _, err := ecr.LookupKeys(context.Background(), []event.TermKey{term}, termWindow)
+	bms, _, err := ecr.LookupTerms(context.Background(), []event.Term{term}, termWindow)
 	require.NoError(t, err)
 	require.Equal(t, uint64(2), bms[0].GetCardinality())
 
 	// Txhash .bin count.
-	binEntries := rpcv2test.ReadColdBin(t, txhashBinPath(filepath.Join(coldDir, dataTypeTxhash)))
+	binEntries := rpcv2test.ReadColdBin(t, txhashBinPath(filepath.Join(coldDir, dataTypeTxhash)), testTxhashBin())
 	require.Len(t, binEntries, 2)
 
 	// Metrics: the writers report nothing by themselves. WriteColdChunk owns
@@ -973,7 +1075,7 @@ func TestWriteColdChunk_RoundTrip(t *testing.T) {
 		"the successful attempt reports each enabled writer once, with its items")
 
 	path := packPath(filepath.Join(coldDir, dataTypeLedgers), chunkID)
-	cr, err := ledger.OpenColdReader(path)
+	cr, err := ledger.OpenColdReader(path, nil)
 	require.NoError(t, err)
 	defer func() { require.NoError(t, cr.Close()) }()
 
@@ -1047,11 +1149,7 @@ func TestWriteColdChunk_ByteIdentity_SharedWalk(t *testing.T) {
 	}
 	require.NoError(t, WriteColdChunk(
 		context.Background(), testLogger(), chunkID, rawChunk(fullStream(t, chunkID, gen), chunkID),
-		coldDirsAt(coldDir, chunkID), nil,
-		Config{
-			Ledgers: true, Txhash: true, Events: true,
-			TxhashSecret: testTxhashSecretBytes(), EventsSecret: testEventsSecretBytes(),
-		},
+		coldDirsAt(coldDir, chunkID), nil, testColdConfig(),
 	))
 
 	// Reference #1 — txhash: sorted, keyed entries for every resolvable
@@ -1062,24 +1160,24 @@ func TestWriteColdChunk_ByteIdentity_SharedWalk(t *testing.T) {
 		require.NoError(t, err)
 		for i := range txParts {
 			wantEntries = append(wantEntries, txhash.ColdEntry{
-				Key: stores.BlindKey(testTxhashSecret(), txParts[i].Hash[:txhash.ColdKeySize]),
+				Key: txhash.RoutingKey(testTxhashSecret(), txParts[i].Hash),
 				Seq: seq,
 			})
 			if txParts[i].FeeBump {
 				wantEntries = append(wantEntries, txhash.ColdEntry{
-					Key: stores.BlindKey(testTxhashSecret(), txParts[i].InnerHash[:txhash.ColdKeySize]),
+					Key: txhash.RoutingKey(testTxhashSecret(), txParts[i].InnerHash),
 					Seq: seq,
 				})
 			}
 		}
 	}
 	slices.SortFunc(wantEntries, func(a, b txhash.ColdEntry) int { return bytes.Compare(a.Key[:], b.Key[:]) })
-	gotEntries := rpcv2test.ReadColdBin(t, txhashBinPath(filepath.Join(coldDir, dataTypeTxhash)))
+	gotEntries := rpcv2test.ReadColdBin(t, txhashBinPath(filepath.Join(coldDir, dataTypeTxhash)), testTxhashBin())
 	require.Equal(t, wantEntries, gotEntries, "cold .bin must hold every resolvable hash, sorted and keyed")
 
 	// Reference #2 — events: PayloadsFromLedgerEvents with chunk-relative IDs
-	// assigned in ingest (ascending-seq) order, mapped to their term keys.
-	wantTermIDs := map[event.TermKey][]uint32{}
+	// assigned in ingest (ascending-seq) order, mapped to their terms.
+	wantTermIDs := map[event.Term][]uint32{}
 	var nextID uint32
 	for _, seq := range sentinels {
 		view := xdr.LedgerCloseMetaView(raws[seq])
@@ -1090,10 +1188,10 @@ func TestWriteColdChunk_ByteIdentity_SharedWalk(t *testing.T) {
 		payloads, err := event.PayloadsFromLedgerEvents(txParts, seq, closedAt)
 		require.NoError(t, err)
 		for i := range payloads {
-			keys, kerr := event.TermsForBytes(payloads[i].ContractEventBytes)
+			terms, kerr := event.TermsForBytes(payloads[i].ContractEventBytes)
 			require.NoError(t, kerr)
-			for _, k := range keys {
-				wantTermIDs[k] = append(wantTermIDs[k], nextID)
+			for _, term := range terms {
+				wantTermIDs[term] = append(wantTermIDs[term], nextID)
 			}
 			nextID++
 		}
@@ -1109,11 +1207,11 @@ func TestWriteColdChunk_ByteIdentity_SharedWalk(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, nextID, cnt, "cold event count must match the reference payload count")
 
-	terms := make([]event.TermKey, 0, len(wantTermIDs))
+	terms := make([]event.Term, 0, len(wantTermIDs))
 	for k := range wantTermIDs {
 		terms = append(terms, k)
 	}
-	bms, _, err := ecr.LookupKeys(context.Background(), terms, termWindow)
+	bms, _, err := ecr.LookupTerms(context.Background(), terms, termWindow)
 	require.NoError(t, err)
 	for i, k := range terms {
 		require.NotNil(t, bms[i], "term %d present in reference must resolve", i)
@@ -1191,10 +1289,11 @@ func TestWriteColdChunk_TxhashCold_Bin(t *testing.T) {
 
 	require.NoError(t, WriteColdChunk(
 		context.Background(), logger, chunkID, rawChunk(fullStream(t, chunkID, gen), chunkID),
-		coldDirsAt(coldDir, chunkID), nil, Config{Txhash: true, TxhashSecret: testTxhashSecretBytes()},
+		coldDirsAt(coldDir, chunkID), nil,
+		Config{Txhash: true, TxhashSecret: testTxhashSecretBytes(), TxhashPayloadBase: testTxhashBase},
 	))
 
-	entries := rpcv2test.ReadColdBin(t, txhashBinPath(filepath.Join(coldDir, dataTypeTxhash)))
+	entries := rpcv2test.ReadColdBin(t, txhashBinPath(filepath.Join(coldDir, dataTypeTxhash)), testTxhashBin())
 	require.Len(t, entries, len(txSeqs))
 }
 
@@ -1207,7 +1306,7 @@ func TestWriteColdChunk_EventsCold_Readback(t *testing.T) {
 	logger := testLogger()
 
 	evSeqs := map[uint32]bool{first: true, first + 1: true}
-	var term event.TermKey
+	var term event.Term
 	gen := func(tt *testing.T, seq uint32) []byte {
 		if evSeqs[seq] {
 			raw, _, tk := marshalLCMWithEvent(tt, seq)
@@ -1230,7 +1329,7 @@ func TestWriteColdChunk_EventsCold_Readback(t *testing.T) {
 	cnt, err := cr.EventCount()
 	require.NoError(t, err)
 	require.Equal(t, uint32(len(evSeqs)), cnt)
-	bms, _, err := cr.LookupKeys(context.Background(), []event.TermKey{term}, termWindow)
+	bms, _, err := cr.LookupTerms(context.Background(), []event.Term{term}, termWindow)
 	require.NoError(t, err)
 	require.NotNil(t, bms[0])
 	require.Equal(t, uint64(len(evSeqs)), bms[0].GetCardinality())
@@ -1239,10 +1338,10 @@ func TestWriteColdChunk_EventsCold_Readback(t *testing.T) {
 // ───────────────────────── drain stream errors ─────────────────────────
 //
 // The per-seq order guard the shared cursor used to run in drain moved to the
-// SOURCE (packStream reads positionally; hotLedgerStream key-checks its keyspace,
-// see TestSource_RejectsGap; the SDK backends validate their own output), so drain
-// keeps only its overrun + completeness checks on a local counter. The tests that
-// fed an artificially mis-ordered stream to drain were deleted with the cursor.
+// SOURCE (packStream reads positionally; the SDK backends validate their own
+// output), so drain keeps only its overrun + completeness checks on a local
+// counter. The tests that fed an artificially mis-ordered stream to drain were
+// deleted with the cursor.
 
 // TestWriteColdChunk_DrainStreamError_NoArtifact exercises the drain mid-stream error
 // path: the backend yields valid ledgers, then hands back (nil, err) at a seq in
@@ -1273,12 +1372,16 @@ func TestWriteColdChunk_DrainStreamError_NoArtifact(t *testing.T) {
 	require.True(t, os.IsNotExist(statErr), "expected no cold artifact at %s, stat err: %v", path, statErr)
 }
 
-// The txhash .bin codec itself — atomic publish, create/rename failure
-// cleanup, layout, and the reader round-trip — is owned and tested by
-// pkg/stores/txhash (cold_bin_test.go); these tests only cover the
-// ingester-level behavior on top of it.
-
 // ───────────────────────── hot service emission ─────────────────────────
+
+func openTestHotDB(t *testing.T) *hotchunk.DB {
+	t.Helper()
+	dirs := geometry.NewLayout(t.TempDir()).HotChunkDirs(0)
+	db, err := hotchunk.Open(dirs, chunk.ID(0), testHotSecrets{}, hotTestLogger())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	return db
+}
 
 func hotTestLogger() *supportlog.Entry {
 	l := supportlog.New()
@@ -1289,15 +1392,13 @@ func hotTestLogger() *supportlog.Entry {
 // TestHotService_FeedsFeeWindowsAfterCommit: a successfully committed ledger's
 // fee observations land in the injected windows.
 func TestHotService_FeedsFeeWindowsAfterCommit(t *testing.T) {
-	db, err := hotchunk.Open(t.TempDir(), chunk.ID(0), hotTestLogger())
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = db.Close() })
+	db := openTestHotDB(t)
 
 	windows := feewindow.NewFeeWindows(10, 10)
 	svc := NewHotService(db, windows, &testSink{})
 	first := chunk.ID(0).FirstLedger()
 	raw := rpcv2test.FeeTxLCMBytes(t, first, 500)
-	_, err = svc.Ingest(first, xdr.LedgerCloseMetaView(raw))
+	_, err := svc.Ingest(first, xdr.LedgerCloseMetaView(raw))
 	require.NoError(t, err)
 
 	classic := windows.ClassicFeeDistribution()
@@ -1311,16 +1412,14 @@ func TestHotService_FeedsFeeWindowsAfterCommit(t *testing.T) {
 // next-expected seq) contributes nothing to the windows, so its retry cannot
 // double-count.
 func TestHotService_RejectedLedgerFeedsNoFees(t *testing.T) {
-	db, err := hotchunk.Open(t.TempDir(), chunk.ID(0), hotTestLogger())
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = db.Close() })
+	db := openTestHotDB(t)
 
 	windows := feewindow.NewFeeWindows(10, 10)
 	svc := NewHotService(db, windows, &testSink{})
 	first := chunk.ID(0).FirstLedger()
 
 	skipped := rpcv2test.FeeTxLCMBytes(t, first+5, 500)
-	_, err = svc.Ingest(first+5, xdr.LedgerCloseMetaView(skipped))
+	_, err := svc.Ingest(first+5, xdr.LedgerCloseMetaView(skipped))
 	require.Error(t, err)
 	assert.Zero(t, windows.ClassicFeeDistribution().LedgerCount, "a rejected ledger must not feed the windows")
 
@@ -1338,16 +1437,14 @@ func TestHotService_RejectedLedgerFeedsNoFees(t *testing.T) {
 // the ledger is durably committed, the windows stay unfed, and the loop's
 // caller sees the error (tip-only trusted input, mirroring extract failures).
 func TestHotService_FeeClassificationErrorFailsCommittedLedger(t *testing.T) {
-	db, err := hotchunk.Open(t.TempDir(), chunk.ID(0), hotTestLogger())
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = db.Close() })
+	db := openTestHotDB(t)
 
 	windows := feewindow.NewFeeWindows(10, 10)
 	sink := &testSink{}
 	svc := NewHotService(db, windows, sink)
 	first := chunk.ID(0).FirstLedger()
 
-	_, err = svc.Ingest(first, xdr.LedgerCloseMetaView(rpcv2test.FeeTxLCMBytes(t, first, -1)))
+	_, err := svc.Ingest(first, xdr.LedgerCloseMetaView(rpcv2test.FeeTxLCMBytes(t, first, -1)))
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "fees")
 	assert.Zero(t, sink.hotLedgers, "no whole-ledger sample when the fee append fails")
@@ -1364,9 +1461,7 @@ func TestHotService_FeeClassificationErrorFailsCommittedLedger(t *testing.T) {
 // once, and the write phases carry per-type volume (extract/commit/apply carry
 // none).
 func TestHotService_EmitsEveryPhaseOnSuccess(t *testing.T) {
-	db, err := hotchunk.Open(t.TempDir(), chunk.ID(0), hotTestLogger())
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = db.Close() })
+	db := openTestHotDB(t)
 
 	sink := &testSink{}
 	svc := NewHotService(db, nil, sink)
@@ -1388,19 +1483,57 @@ func TestHotService_EmitsEveryPhaseOnSuccess(t *testing.T) {
 	assert.Equal(t, 1, sink.hotLedgers, "one whole-ledger sample on success")
 }
 
+// A failed apply reports every phase, the write phases with what landed, and
+// no whole-ledger sample.
+func TestHotService_EmitsEveryPhaseOnFailedApply(t *testing.T) {
+	dirs := geometry.NewLayout(t.TempDir()).HotChunkDirs(0)
+	db, err := hotchunk.Open(dirs, chunk.ID(0), testHotSecrets{}, hotTestLogger())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	// A file where the events index wants its load directory makes every
+	// seal fail.
+	require.NoError(t, os.WriteFile(filepath.Join(dirs.DB, "loading"), nil, 0o600))
+
+	sink := &testSink{}
+	svc := NewHotService(db, nil, sink)
+	first := chunk.ID(0).FirstLedger()
+	var contractID xdr.ContractId
+	contractID[0] = 0xab
+	events := func(n int) []xdr.ContractEvent {
+		evs := make([]xdr.ContractEvent, n)
+		for i := range evs {
+			evs[i] = rpcv2test.SymbolContractEvent(contractID, "x", "x")
+		}
+		return evs
+	}
+	// The first ledger fills index slab 0, whose seal fails; the second
+	// reaches the next slab boundary and learns of it.
+	_, err = svc.Ingest(first, xdr.LedgerCloseMetaView(rpcv2test.EventsLCMBytes(t, first, events(1<<16+1)...)))
+	require.NoError(t, err)
+	sink.hotPhases, sink.hotLedgers = nil, 0
+	_, err = svc.Ingest(first+1, xdr.LedgerCloseMetaView(rpcv2test.EventsLCMBytes(t, first+1, events(1<<16)...)))
+	require.ErrorContains(t, err, "seal index slab 0")
+
+	require.Len(t, sink.hotPhases, int(hotchunk.NumPhases), "every phase emitted once")
+	items := sink.hotPhaseItems()
+	assert.Equal(t, 1, items[hotchunk.PhaseLedgers])
+	assert.Equal(t, 1, items[hotchunk.PhaseTxhash])
+	assert.Equal(t, 1<<16, items[hotchunk.PhaseEvents])
+	assert.Zero(t, sink.hotLedgers, "no whole-ledger sample on failure")
+}
+
 // TestHotService_CommitErrorLandsOnCommitPhase asserts a commit failure (a closed
 // DB) surfaces the error on the commit phase — by construction, not by a
 // separately-maintained label — and emits no items on the failure path.
 func TestHotService_CommitErrorLandsOnCommitPhase(t *testing.T) {
-	db, err := hotchunk.Open(t.TempDir(), chunk.ID(0), hotTestLogger())
-	require.NoError(t, err)
+	db := openTestHotDB(t)
 	require.NoError(t, db.Close()) // closed => the batch commit fails
 
 	sink := &testSink{}
 	svc := NewHotService(db, nil, sink)
 	first := chunk.ID(0).FirstLedger()
 	raw, _, _ := marshalLCMWithEvent(t, first)
-	_, err = svc.Ingest(first, xdr.LedgerCloseMetaView(raw))
+	_, err := svc.Ingest(first, xdr.LedgerCloseMetaView(raw))
 	require.Error(t, err)
 	assert.Zero(t, sink.hotLedgers, "no whole-ledger sample on failure")
 
@@ -1415,16 +1548,14 @@ func TestHotService_CommitErrorLandsOnCommitPhase(t *testing.T) {
 // failure lands by construction — and emits ONLY that phase (no batch was opened, so
 // no later phase ran).
 func TestHotService_ExtractFailureLandsOnExtractPhase(t *testing.T) {
-	db, err := hotchunk.Open(t.TempDir(), chunk.ID(0), hotTestLogger())
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = db.Close() })
+	db := openTestHotDB(t)
 
 	sink := &testSink{}
 	svc := NewHotService(db, nil, sink)
 	first := chunk.ID(0).FirstLedger()
 	// Garbage bytes fail XDR decode in ExtractLedgerTxParts, before any batch opens.
 	garbage := bytes.Repeat([]byte{0xff}, 16)
-	_, err = svc.Ingest(first, xdr.LedgerCloseMetaView(garbage))
+	_, err := svc.Ingest(first, xdr.LedgerCloseMetaView(garbage))
 	require.Error(t, err)
 
 	assert.Equal(t, hotchunk.PhaseExtract, sink.lastHotPhase(), "a decode failure stops at the extract phase")
@@ -1437,9 +1568,7 @@ func TestHotService_ExtractFailureLandsOnExtractPhase(t *testing.T) {
 // Failed's zero value, a NON-zero Failed is the discriminator that proves the phase was
 // actually assigned rather than defaulted.
 func TestHotService_EventsQueueFailureLandsOnEventsPhase(t *testing.T) {
-	db, err := hotchunk.Open(t.TempDir(), chunk.ID(0), hotTestLogger())
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = db.Close() })
+	db := openTestHotDB(t)
 
 	sink := &testSink{}
 	svc := NewHotService(db, nil, sink)
@@ -1448,7 +1577,7 @@ func TestHotService_EventsQueueFailureLandsOnEventsPhase(t *testing.T) {
 	// chunk's first ledger and rejects first+5 as out of order (ErrLedgerOutOfOrder).
 	// The ledger + txhash queue steps do not sequence-check, so they run first.
 	raw, _, _ := marshalLCMWithEvent(t, first+5)
-	_, err = svc.Ingest(first+5, xdr.LedgerCloseMetaView(raw))
+	_, err := svc.Ingest(first+5, xdr.LedgerCloseMetaView(raw))
 	require.Error(t, err)
 
 	assert.Equal(t, hotchunk.PhaseEvents, sink.lastHotPhase(), "an events-queue failure stops at the events phase")
@@ -1465,15 +1594,13 @@ func TestHotService_EventsQueueFailureLandsOnEventsPhase(t *testing.T) {
 // that completed earlier phases carry theirs too. Uses the same out-of-order failure as
 // above, whose failed phase is the events queue.
 func TestHotService_FailedPhaseCarriesPartialDuration(t *testing.T) {
-	db, err := hotchunk.Open(t.TempDir(), chunk.ID(0), hotTestLogger())
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = db.Close() })
+	db := openTestHotDB(t)
 
 	sink := &testSink{}
 	svc := NewHotService(db, nil, sink)
 	first := chunk.ID(0).FirstLedger()
 	raw, _, _ := marshalLCMWithEvent(t, first+5)
-	_, err = svc.Ingest(first+5, xdr.LedgerCloseMetaView(raw))
+	_, err := svc.Ingest(first+5, xdr.LedgerCloseMetaView(raw))
 	require.Error(t, err)
 
 	durs := sink.hotPhaseDurs()
@@ -1485,16 +1612,16 @@ func TestHotService_FailedPhaseCarriesPartialDuration(t *testing.T) {
 
 // TestTxhashColdWriter_BinContent ingests two tx-bearing ledgers, finalizes,
 // then reads the .bin back through the store codec and asserts the contract
-// the deferred streamhash builder relies on: each key == the secret-keyed
-// routing key of the fixture tx hash truncated to txhash.ColdKeySize (keyed
-// at ingest — never the raw hash prefix), each seq == the ledger it was
-// ingested in, and entries are in non-decreasing (keyed) key order.
+// the deferred streamhash builder relies on: each key == the fixture tx
+// hash's txhash.RoutingKey (keyed at ingest, never the raw hash), each seq ==
+// the ledger it was ingested in, and entries are in non-decreasing (keyed)
+// key order.
 func TestTxhashColdWriter_BinContent(t *testing.T) {
 	chunkID := chunk.ID(0)
 	first := chunkID.FirstLedger()
 	coldDir := t.TempDir()
 
-	ing, err := newTxhashCold(txhashBinPath(coldDir), chunkID, nil, testTxhashSecret())
+	ing, err := newTxhashCold(txhashBinPath(coldDir), filepath.Join(coldDir, "runs"), nil, testTxhashBin())
 	require.NoError(t, err)
 	defer func() { require.NoError(t, ing.close()) }()
 
@@ -1502,13 +1629,13 @@ func TestTxhashColdWriter_BinContent(t *testing.T) {
 	wantSeqByKey := map[[txhash.ColdKeySize]byte]uint32{}
 	for _, seq := range []uint32{first, first + 1} {
 		raw, hash, _ := marshalLCMWithEvent(t, seq)
-		wantSeqByKey[stores.BlindKey(testTxhashSecret(), hash[:txhash.ColdKeySize])] = seq
+		wantSeqByKey[txhash.RoutingKey(testTxhashSecret(), hash)] = seq
 		txParts, _ := extractFor(t, raw)
 		require.NoError(t, ing.write(seq, txParts))
 	}
 	require.NoError(t, ing.finalize(context.Background()))
 
-	entries := rpcv2test.ReadColdBin(t, txhashBinPath(coldDir))
+	entries := rpcv2test.ReadColdBin(t, txhashBinPath(coldDir), testTxhashBin())
 	require.Len(t, entries, 2)
 
 	var prevKey [txhash.ColdKeySize]byte
@@ -1550,8 +1677,8 @@ func TestWriteColdChunk_CanceledContext(t *testing.T) {
 // ───────────────────────── Config validate / guard negatives (P2-g) ─────────────────────────
 
 // TestWriteColdChunk_ConfigGuards covers the validate guard on the cold materializer:
-// an empty Config (no data types enabled) is rejected. (The numChunks/chunkWorkers
-// guards went away with the multi-chunk RunCold path.)
+// an empty Config (no data types enabled), and a txhash Config without its payload
+// base, are rejected.
 func TestWriteColdChunk_ConfigGuards(t *testing.T) {
 	logger := testLogger()
 	chunkID := chunk.ID(0)
@@ -1560,6 +1687,11 @@ func TestWriteColdChunk_ConfigGuards(t *testing.T) {
 		rawChunk(fullStream(t, chunkID, nil), chunkID), coldDirsAt(t.TempDir(), chunkID), nil, Config{})
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "enables no data types")
+
+	err = WriteColdChunk(context.Background(), logger, chunkID,
+		rawChunk(fullStream(t, chunkID, nil), chunkID), coldDirsAt(t.TempDir(), chunkID), nil,
+		Config{Txhash: true, TxhashSecret: testTxhashSecretBytes()})
+	require.ErrorContains(t, err, "TxhashPayloadBase is unset")
 }
 
 // ───────────────────────── constructor-rollback metrics ─────────────────────────
@@ -1581,7 +1713,10 @@ func TestOpenColdChunk_RollbackOneBuilt(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(coldDir, dataTypeTxhash), []byte("not a dir"), 0o644))
 
 	_, err := openColdChunk(coldDirsAt(coldDir, chunkID), chunkID, sink,
-		Config{Ledgers: true, Txhash: true, TxhashSecret: testTxhashSecretBytes()})
+		Config{
+			Ledgers: true, Txhash: true,
+			TxhashSecret: testTxhashSecretBytes(), TxhashPayloadBase: testTxhashBase,
+		})
 	require.Error(t, err, "the txhash open must fail on the planted file")
 
 	// The ledger writer was opened then rolled back with no write/finalize, so
@@ -1604,11 +1739,7 @@ func TestOpenColdChunk_RollbackTwoBuilt(t *testing.T) {
 	packPath := filepath.Join(coldDir, dataTypeEvents, chunkID.BucketID(), event.EventsPackName(chunkID))
 	require.NoError(t, os.MkdirAll(packPath, 0o755))
 
-	_, err := openColdChunk(coldDirsAt(coldDir, chunkID), chunkID, sink,
-		Config{
-			Ledgers: true, Txhash: true, Events: true,
-			TxhashSecret: testTxhashSecretBytes(), EventsSecret: testEventsSecretBytes(),
-		})
+	_, err := openColdChunk(coldDirsAt(coldDir, chunkID), chunkID, sink, testColdConfig())
 	require.Error(t, err, "the events open must fail on the planted directory")
 
 	// Both the ledger and txhash writers were opened then rolled back with no
@@ -1638,9 +1769,9 @@ func TestWriteColdChunk_ConstructorFailure_NoAggregate(t *testing.T) {
 	require.Empty(t, sink.coldDataTypes(), "no ColdIngest on the rollback path")
 }
 
-// ───────────────────────── events Finish-then-WriteColdIndex failure ─────────────────────────
+// ───────────────────────── events Finish-then-ColdIndexBuilder.Write failure ─────────────────────────
 
-// TestEventsCold_FinishThenIndexFails_LeavesInertPack forces WriteColdIndex to
+// TestEventsCold_FinishThenIndexFails_LeavesInertPack forces ColdIndexBuilder.Write to
 // fail AFTER writer.Finish has committed events.pack, by planting a directory
 // where the index.hash file must be written (buildMPHF then hits EISDIR).
 // Finalize must surface the error; the index-less events.pack stays on disk —
@@ -1654,7 +1785,7 @@ func TestEventsCold_FinishThenIndexFails_LeavesInertPack(t *testing.T) {
 	ing, err := newEventsCold(sameDirs(filepath.Join(coldDir, chunkID.BucketID())), chunkID, nil, testEventsSecret())
 	require.NoError(t, err)
 
-	// Ingest one event-bearing ledger so the mirror is non-empty, exercising a
+	// Ingest one event-bearing ledger so the index is non-empty, exercising a
 	// real (non-empty) MPHF build.
 	rawEv, _, _ := marshalLCMWithEvent(t, first)
 	txParts, closedAt := extractFor(t, rawEv)
@@ -1666,14 +1797,14 @@ func TestEventsCold_FinishThenIndexFails_LeavesInertPack(t *testing.T) {
 	require.NoError(t, os.Mkdir(indexHashPath, 0o755))
 
 	ferr := ing.finalize(context.Background())
-	require.Error(t, ferr, "Finalize must fail when WriteColdIndex fails")
-	require.Contains(t, ferr.Error(), "WriteColdIndex")
+	require.Error(t, ferr, "Finalize must fail when ColdIndexBuilder.Write fails")
+	require.Contains(t, ferr.Error(), "write cold index")
 
 	// The committed events.pack stays in place as inert scratch (Finish ran,
 	// so the later Close does not drop it either).
 	packPath := filepath.Join(bucketDir, event.EventsPackName(chunkID))
 	_, statErr := os.Stat(packPath)
-	require.NoError(t, statErr, "the index-less events.pack stays on disk after WriteColdIndex failure")
+	require.NoError(t, statErr, "the index-less events.pack stays on disk after ColdIndexBuilder.Write failure")
 
 	// Close is still safe/idempotent afterwards and does not remove the pack.
 	require.NoError(t, ing.close())
@@ -1683,7 +1814,7 @@ func TestEventsCold_FinishThenIndexFails_LeavesInertPack(t *testing.T) {
 
 // TestEventsCold_FinalizeAfterFailedIngest_Refuses asserts the failed-write
 // latch: once a write errors (here shaping a malformed TransactionEvent),
-// finalize must refuse rather than commit a pack+index whose mirror may be ahead
+// finalize must refuse rather than commit a pack+index whose index may be ahead
 // of the offsets commit point.
 func TestEventsCold_FinalizeAfterFailedIngest_Refuses(t *testing.T) {
 	chunkID := chunk.ID(0)
@@ -1693,10 +1824,12 @@ func TestEventsCold_FinalizeAfterFailedIngest_Refuses(t *testing.T) {
 	require.NoError(t, err)
 	defer func() { require.NoError(t, ing.close()) }()
 
-	// A txParts element with a garbage meta view fails the events-product read
-	// inside PayloadsFromLedgerEvents — the walk itself is coldChunk's job, so
-	// the per-writer failure is a shaping error over the shared walk's output.
-	badParts := []sdkingest.LedgerTxParts{{Meta: xdr.TransactionMetaView([]byte{0xff, 0xff})}}
+	// A part with a garbage transaction event fails shaping inside
+	// PayloadsFromLedgerEvents. The walk itself is coldChunk's job, so the
+	// per-writer failure is a shaping error over the shared walk's output.
+	badParts := []sdkingest.LedgerTxParts{{Events: sdkingest.TxEvents{
+		TransactionEvents: []xdr.TransactionEventView{{0xff, 0xff}},
+	}}}
 	require.Error(t, ing.write(chunkID.FirstLedger(), 0, badParts))
 
 	ferr := ing.finalize(context.Background())
@@ -1722,18 +1855,14 @@ func TestColdChunk_Finalize_FirstErrorStopsRemaining(t *testing.T) {
 	coldDir := t.TempDir()
 	sink := &testSink{}
 
-	cc, err := openColdChunk(coldDirsAt(coldDir, chunkID), chunkID, sink,
-		Config{
-			Ledgers: true, Txhash: true, Events: true,
-			TxhashSecret: testTxhashSecretBytes(), EventsSecret: testEventsSecretBytes(),
-		})
+	cc, err := openColdChunk(coldDirsAt(coldDir, chunkID), chunkID, sink, testColdConfig())
 	require.NoError(t, err)
 
 	raw, _, _ := marshalLCMWithEvent(t, first)
 	require.NoError(t, cc.ingest(first, xdr.LedgerCloseMetaView(raw)))
 
-	// Plant a DIRECTORY at the .bin path: txhash's finalize (WriteColdBin's
-	// os.Create) fails after the ledgers finalize already ran.
+	// Plant a DIRECTORY at the .bin path: txhash's finalize (the sorted-file
+	// writer's os.Create) fails after the ledgers finalize already ran.
 	binPath := txhashBinPath(filepath.Join(coldDir, dataTypeTxhash))
 	require.NoError(t, os.Mkdir(binPath, 0o755))
 
@@ -1913,7 +2042,7 @@ func TestTxhashColdWriter_FeeBumpBothHashes(t *testing.T) {
 	seq := chunkID.FirstLedger()
 	coldDir := t.TempDir()
 
-	ing, err := newTxhashCold(txhashBinPath(coldDir), chunkID, nil, testTxhashSecret())
+	ing, err := newTxhashCold(txhashBinPath(coldDir), filepath.Join(coldDir, "runs"), nil, testTxhashBin())
 	require.NoError(t, err)
 	defer func() { require.NoError(t, ing.close()) }()
 
@@ -1924,15 +2053,15 @@ func TestTxhashColdWriter_FeeBumpBothHashes(t *testing.T) {
 	require.NoError(t, ing.write(seq, txParts))
 	require.NoError(t, ing.finalize(context.Background()))
 
-	entries := rpcv2test.ReadColdBin(t, txhashBinPath(coldDir))
+	entries := rpcv2test.ReadColdBin(t, txhashBinPath(coldDir), testTxhashBin())
 	require.Len(t, entries, 2)
 	keys := make([][]byte, 0, len(entries))
 	for i := range entries {
 		require.Equal(t, seq, entries[i].Seq)
 		keys = append(keys, entries[i].Key[:])
 	}
-	outerKey := stores.BlindKey(testTxhashSecret(), outerHash[:txhash.ColdKeySize])
-	innerKey := stores.BlindKey(testTxhashSecret(), innerHash[:txhash.ColdKeySize])
+	outerKey := txhash.RoutingKey(testTxhashSecret(), outerHash)
+	innerKey := txhash.RoutingKey(testTxhashSecret(), innerHash)
 	assert.Contains(t, keys, outerKey[:])
 	assert.Contains(t, keys, innerKey[:])
 }
@@ -1972,8 +2101,9 @@ func TestEventsCold_CreatesBothRootsOnFreeze(t *testing.T) {
 	// Two roots, neither of which exists, as an operator gets on a fresh
 	// deployment that puts the index on separate storage.
 	dirs := event.ColdDirs{
-		Data:  filepath.Join(root, "events", "data", chunkID.BucketID()),
-		Index: filepath.Join(root, "events", "index", chunkID.BucketID()),
+		Data:    filepath.Join(root, "events", "data", chunkID.BucketID()),
+		Index:   filepath.Join(root, "events", "index", chunkID.BucketID()),
+		Scratch: filepath.Join(root, "hot", "scratch"),
 	}
 	require.NoDirExists(t, dirs.Data)
 	require.NoDirExists(t, dirs.Index)

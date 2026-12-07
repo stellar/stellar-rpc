@@ -34,10 +34,7 @@ import (
 // read-back assertions (closed via t.Cleanup).
 func openCatalogAt(t *testing.T, dataDir string) *catalog.Catalog {
 	t.Helper()
-	txLayout, err := geometry.NewTxHashIndexLayout(geometry.ChunksPerTxhashIndex)
-	require.NoError(t, err)
-	cat, err := catalog.Open(
-		filepath.Join(dataDir, "catalog", "rocksdb"), geometry.NewLayout(dataDir), txLayout, silentLogger())
+	cat, err := catalog.Open(filepath.Join(dataDir, "catalog", "rocksdb"), geometry.NewLayout(dataDir), silentLogger())
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = cat.Close() })
 	return cat
@@ -118,8 +115,8 @@ func TestRunDaemon_LoadValidateWireStartCleanShutdown(t *testing.T) {
 	assert.Equal(t, uint32(chunk.FirstLedgerSeq), earliest)
 }
 
-// someTxGen generates mostly zero-tx ledgers with a sparse few carrying one tx:
-// an all-zero-tx chunk can't build a txhash index ("zero keys"), so it needs some.
+// someTxGen generates mostly zero-tx ledgers with a sparse few carrying one tx,
+// so the txhash index build has keys to index.
 func someTxGen(t *testing.T) func(*testing.T, uint32) []byte {
 	t.Helper()
 	src := xdr.MustMuxedAddress(keypair.MustRandom().Address())
@@ -267,7 +264,7 @@ func TestRunDaemon_BackfillMaterializesAllColdTypesAndIndex(t *testing.T) {
 	assert.FileExists(t, layout.TxHashIndexFilePath(cov))
 
 	// (3) Non-terminal build keeps its inputs: chunk 0's txhash key stays frozen,
-	// .bin retained for a future merge (terminal demote+sweep is in txindex_test).
+	// .bin retained for the next rebuild (terminal demote+sweep is in txindex_test).
 	ts, err := cat.State(0, geometry.KindTxHash)
 	require.NoError(t, err)
 	assert.Equal(t, geometry.StateFrozen, ts, "chunk 0 txhash key retained (non-terminal rolling index)")
@@ -280,6 +277,8 @@ func TestRunDaemon_StoragePathOverridesHonored(t *testing.T) {
 	dataDir := t.TempDir()
 	overrideRoot := t.TempDir() // a distinct mount, e.g. /mnt/nvme
 	hotOverride := filepath.Join(overrideRoot, "hot")
+	hotWALOverride := filepath.Join(overrideRoot, "hotwal")
+	scratchOverride := filepath.Join(overrideRoot, "scratch")
 	ledgersOverride := filepath.Join(overrideRoot, "ledgers")
 	eventsOverride := filepath.Join(overrideRoot, "events")
 	eventsIndexOverride := filepath.Join(overrideRoot, "eventsidx")
@@ -297,6 +296,8 @@ func TestRunDaemon_StoragePathOverridesHonored(t *testing.T) {
 			Txhashes:    txhashRawOverride,
 			TxhashIndex: txhashIndexOverride,
 			Hot:         hotOverride,
+			HotWAL:      hotWALOverride,
+			Scratch:     scratchOverride,
 		},
 	}.WithDefaults()
 
@@ -307,7 +308,11 @@ func TestRunDaemon_StoragePathOverridesHonored(t *testing.T) {
 	const cid = chunk.ID(5350)
 	assert.Equal(t, catalogOverride, layout.CatalogPath())
 	assert.Equal(t, hotOverride, layout.HotRoot())
-	assert.Equal(t, filepath.Join(hotOverride, cid.String()), layout.HotChunkPath(cid))
+	assert.Equal(t, hotWALOverride, layout.HotWALRoot())
+	assert.Equal(t, geometry.HotDirs{
+		DB: filepath.Join(hotOverride, cid.String()), WAL: filepath.Join(hotWALOverride, cid.String()),
+	}, layout.HotChunkDirs(cid))
+	assert.Equal(t, scratchOverride, layout.ScratchRoot())
 	assert.Equal(t, filepath.Join(ledgersOverride, cid.BucketID(), cid.String()+".pack"),
 		layout.LedgerPackPath(cid))
 	assert.Equal(t, ledgersOverride, layout.LedgersRoot())
@@ -329,7 +334,9 @@ func TestRunDaemon_StoragePathOverridesHonored(t *testing.T) {
 		assert.False(t, filepathHasPrefix(p, eventsOverride), "events index %q must not sit under the data root", p)
 	}
 	// Nothing resolves under {DataDir}/hot or {DataDir}/ledgers.
-	assert.NotEqual(t, filepath.Join(dataDir, "hot", cid.String()), layout.HotChunkPath(cid))
+	for _, dir := range layout.HotChunkDirs(cid).All() {
+		assert.False(t, filepathHasPrefix(dir, dataDir), "hot dir %q under the data dir", dir)
+	}
 }
 
 // filepathHasPrefix reports whether path lives under prefix, comparing cleaned

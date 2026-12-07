@@ -3,7 +3,6 @@ package catalog
 import (
 	"fmt"
 	"os"
-	"path/filepath"
 
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/chunk"
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/durable"
@@ -73,8 +72,15 @@ func (c *Catalog) DestroyChunkArtifacts(refs []ArtifactRef) error {
 		if st != geometry.StatePruning && st != geometry.StateFreezing {
 			continue // absent: already destroyed
 		}
-		for _, p := range c.layout.ArtifactPaths(ref.Chunk, ref.Kind) {
+		files, scratch := c.layout.ChunkPaths(ref.Chunk, ref.Kind)
+		for _, p := range files {
 			if err := durable.DeleteFileIfExists(p); err != nil {
+				return err
+			}
+			paths = append(paths, p)
+		}
+		for _, p := range scratch {
+			if err := os.RemoveAll(p); err != nil {
 				return err
 			}
 			paths = append(paths, p)
@@ -127,7 +133,7 @@ func (c *Catalog) DestroyTxHashIndexKey(cov geometry.TxHashIndexCoverage) error 
 	if err := durable.DeleteFileIfExists(path); err != nil {
 		return err
 	}
-	dir := c.layout.TxHashIndexDir(cov.Index)
+	dir := c.layout.TxHashIndexDir(cov)
 	if err := durable.FsyncDir(dir); err != nil { // unlink durable BEFORE key delete
 		return err
 	}
@@ -138,14 +144,14 @@ func (c *Catalog) DestroyTxHashIndexKey(cov geometry.TxHashIndexCoverage) error 
 	return nil
 }
 
-// DestroyHotChunk removes a hot chunk's dir and key — the destroy half of the
+// DestroyHotChunk removes a hot chunk's dirs and key — the destroy half of the
 // discard (deferred deletion marks the chunk "transient" during a stage, then
 // destroys at end of run), following the same crash order as the two sweeps
 // above: rmdir -> fsync(parent) -> delete key. It re-reads the hot key first: a chunk not marked
 // "transient" is skipped with a warning so an un-demoted key cannot delete a live
 // hot DB, and an absent key is a no-op (already destroyed). The caller MUST have
-// closed the chunk's hot handle. rmdir is made durable BEFORE the key delete, so
-// the key outlives the dir and a crash re-runs the destroy rather than leaving a
+// closed the chunk's hot handle. Both rmdirs are made durable BEFORE the key delete,
+// so the key outlives the dirs and a crash re-runs the destroy rather than leaving a
 // key-less dir. Idempotent.
 func (c *Catalog) DestroyHotChunk(chunkID chunk.ID) error {
 	st, err := c.HotState(chunkID)
@@ -159,12 +165,14 @@ func (c *Catalog) DestroyHotChunk(chunkID chunk.ID) error {
 		c.logger.Warnf("catalog: destroy skipped hot chunk %s in state %q — not marked transient (caller bug)", chunkID, st)
 		return nil
 	}
-	dir := c.layout.HotChunkPath(chunkID)
-	if err := os.RemoveAll(dir); err != nil {
-		return fmt.Errorf("rmdir hot dir %s: %w", dir, err)
+	dirs := c.layout.HotChunkDirs(chunkID).All()
+	for _, dir := range dirs {
+		if err := os.RemoveAll(dir); err != nil {
+			return fmt.Errorf("rmdir hot dir %s: %w", dir, err)
+		}
 	}
-	if err := durable.FsyncDir(filepath.Dir(dir)); err != nil {
-		return fmt.Errorf("fsync hot parent dir %s: %w", filepath.Dir(dir), err)
+	if err := durable.FsyncParentDirs(dirs); err != nil {
+		return fmt.Errorf("fsync hot parent dirs: %w", err)
 	}
 	if err := c.deleteHotKey(chunkID); err != nil {
 		return fmt.Errorf("delete hot key chunk %s: %w", chunkID, err)

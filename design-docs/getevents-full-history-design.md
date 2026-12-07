@@ -95,7 +95,7 @@ Since the query range is also capped at 10,000 ledgers, any single query touches
 
 Events are organized into two types of segments based on their mutability:
 
-* **Hot Segment:** This is the single, currently mutable segment that receives all new events. Its index lives in memory for fast mutation and querying.
+* **Hot Segment:** This is the single, currently mutable segment that receives all new events. Its index is built in memory one slab (65,536 event IDs) at a time; a full slab is sealed into the hot DB's index column family, and only the slab being filled (and one being sealed) stays in memory.
 * **Cold Segments:** These segments are immutable, with both the events and their corresponding index stored on disk.
 
 When the hot segment reaches capacity, it is frozen into a cold segment (see Section 10 for details).
@@ -130,7 +130,7 @@ For each unique value seen in an indexed field, the system stores a roaring bitm
 (topic0, 0x7b2c...)      → {0, 1, 5, 12, 13, 14, 98, 102, ...}
 ```
 
-Each term is identified by a 16-byte key: `hash(value bytes || field byte)`, where the field byte encodes the field type (contractId, topic0–3). Including the field byte in the hash input ensures uniqueness across fields. The resulting 16-byte key is used directly as a lookup key in the in-memory index and can be fed into the MPHF without re-hashing.
+Each term is its field byte, which encodes the field type (contractId, topic0–3), followed by the value bytes, so the same value in two fields is two terms. A chunk files a term under a 16-byte key: the whole term hashed with SipHash-2-4-128 under the chunk's secret (`stores.BlindKey`). The key is used directly as the lookup key in the in-memory index and is fed into the MPHF without re-hashing. Because the key covers the whole term and the secret stays on the node, nobody without the secret can make two terms share a key, so an attacker cannot add their events to another term's bitmap.
 
 Roaring bitmaps are used because term density varies widely across the data. Most terms match very few events while common terms like "transfer" can match millions. Roaring bitmaps handle this efficiently across the full range: array containers for sparse terms (where a full bitmap would be mostly empty) and compressed bitmap containers for dense terms (where a sorted array would be too large).
 
@@ -138,21 +138,26 @@ Roaring bitmaps are used because term density varies widely across the data. Mos
 
 ### 8.1 Hot Event Storage
 
-Events are stored uncompressed as raw bytes (XDR payload + metadata), with direct access by event ID. The hot segment also maintains a ledger offset array (cumulative event counts per ledger) and index deltas (per-ledger term-to-event-ID mappings used for crash recovery).
+Events are stored as raw bytes (XDR payload + metadata), with direct access by event ID. The hot segment also maintains a ledger offset array (cumulative event counts per ledger).
 
-The exact storage backend for hot event data is an implementation detail (TODO: decide on storage backend). Regardless of backend, events must be retrievable by event ID in O(1), and the ledger offset array must support O(1) lookup by ledger number.
+A ledger's commit does not carry its events. The ledger itself is stored in the same hot database, and its events can be derived from it again, so the commit holds only the ledger's event count.
+
+- **In memory.** After the commit, the ledger's events join the **data window**: one row per ledger with events, holding its events in events.pack's wire format.
+- **Sealing.** When the next ledger would take the window past 64 MiB, or is 256 ledgers past the window's first, the window is written as one sorted file of event ID → event and loaded into the events data column family. This runs in the background while the next window fills. Event IDs ascend, so the files never overlap and the column family never compacts. The files are zstd-compressed in 32 KiB blocks.
+- **Bound.** The writer waits for the previous seal before starting another, so at most two windows are in memory.
+- **Reads.** An event below the first ID in memory is read from the column family, the rest from the windows, without a lock.
+
+There are no per-ledger index deltas either: the index column family holds one (slab, term) → bitmap entry per sealed slab (Section 8.2).
 
 ### 8.2 Hot Index Storage
 
-Bitmaps live entirely in memory as a single concurrent map of `16-byte term key → roaring bitmap pointer`. The map is protected by a read-write lock so that concurrent readers do not block each other and only contend briefly with the single writer during ledger commits.
+Event IDs are cut into **slabs** of 65,536. The index handles one slab at a time.
 
-During ingestion, every ledger requires adding new event IDs to the relevant bitmaps (~4,000 adds per ledger assuming ~1,000 events with ~4 indexed fields each).
-
-If bitmaps lived on disk or in the embedded DB, each add would require deserializing the bitmap, updating it, and re-serializing it back. For dense terms like "transfer" that can grow to millions of entries, this serialize/deserialize cycle on every ledger would be far too slow.
-
-Keeping bitmaps in memory makes each add a simple `bitmap.Add` call with no I/O or serialization overhead. Queries also benefit since bitmap intersections can be done directly on the in-memory bitmaps.
-
-Changes are persisted as per-ledger deltas on disk, allowing the in-memory index to be reconstructed on startup (both crash recovery and graceful restarts).
+- **Filling.** The slab receiving events lives in memory as a list of **postings** (one term on one event), appended in arrival order. Adding an event's terms is one append each, with no I/O.
+- **Sealing.** When a slab is full, its postings are grouped by term, each term's event IDs are serialized as one bitmap, and the slab is written as one sorted file of (slab ‖ term) → bitmap and loaded into the index column family. This runs in the background while the next slab fills.
+- **Bound.** The writer waits for the previous seal before starting another, so at most two slabs are in memory.
+- **Lookups.** A sealed slab is read from the column family. A slab still in memory is read without a lock: postings that share the leading 16 bits of their key form a chain, and a lookup walks one chain.
+- **Keys.** Each term is filed under its key under the chunk secret, the key the cold index uses (Section 9.2).
 
 ### 8.3 Hot Write Path
 
@@ -161,16 +166,22 @@ For each incoming ledger:
 
 1. Assign event IDs: start_id = next_event_id; next_event_id += len(events).
 
-2. Persist events (XDR bytes + event metadata), keyed by event ID.
+2. Marshal the ledger's events (XDR bytes + event metadata) into one row and derive their terms.
 
-3. Persist (term_key, event_id) delta pairs for this ledger.
+3. Atomically commit the ledger and its event count. The events and the index are derived state, rebuilt from the ledgers on open (Section 8.4).
 
-4. Update in-memory bitmaps (bitmap.Add for each event's contract + topics).
+4. After the commit, add the row to the data window; when the window is full, wait for the previous seal to finish and seal it into the events data column family in the background.
 
-5. Persist cumulative event count for this ledger in the ledger offset array.
-
-6. Atomically commit: last_committed_ledger and all data written in steps 2–5 must become durable together. The exact mechanism depends on the storage backend (TODO); if all writes go through the embedded DB, a single DB transaction suffices.
+5. Append each event's terms to the live slab; when an event starts a new slab, wait for the previous seal to finish and seal the full slab into the index column family in the background. A seal that fails keeps its slab readable from memory and fails the next ledger's apply, which ends the ingestion run; the next open seals the slab again.
 ```
+
+### 8.4 Restart
+
+The events data column family's last key says how many events are sealed, and the ledger offsets say which ledger the next one belongs to. Opening the hot database replays the ledgers from that one on: each is decompressed and walked once, eight at a time, and its events are applied in order exactly as after a commit. The same pass rebuilds the tx-hash rows that were not sealed. At most two data windows are replayed, so at most 512 ledgers.
+
+Each replayed ledger must yield the event count its commit recorded, or the open fails.
+
+The index covers the events after its last sealed slab the same way. Those already in sealed data files are indexed again from the files, the rest as their ledgers are replayed.
 
 ## 9. Cold Segment
 
@@ -191,7 +202,9 @@ The pack and the index are **separate storage roots**. They are read
 completely differently — the pack is streamed sequentially and holds
 almost all of the bytes, while `index.pack` is probed at random — so a
 deployment can put the index on storage with the IOPS to serve those
-probes without moving the pack's terabytes with it. The two roots
+probes without moving the pack's terabytes with it. The runs an index
+build spills (`{chunk}-index.runs/`) are written under the scratch root
+and merged once at finalize. The two roots
 default to siblings:
 
 ```
@@ -239,7 +252,7 @@ Since an MPHF maps any input to a valid slot, even keys not in the build set, a 
 
 A 4-byte fingerprint can still collide, so query results are post-filtered after event fetch to verify all terms match (see Section 11.2, step 5).
 
-**Records.** `index.pack` closes a record before an entry would take it past two of the largest slab entries, 16,416 bytes, so a dense split term's slabs pair up; there is no entry limit. A record adds 3.3 to 3.5 bytes of index (measured), so Open's first read, max(64 KiB, 4 × file size / 16,416 bytes) rounded up to 4 KiB, covers the tail in one read when records are mostly full, as in real chunks. Two dense slab entries never share a record, so a pack made mostly of them can take a second read.
+**Records.** `index.pack` closes a record before an entry would take it past two of the largest slab entries, 16,480 bytes, so a dense split term's slabs pair up; there is no entry limit. A record adds 3.3 to 3.5 bytes of index (measured), so Open's first read, max(64 KiB, 4 × file size / 16,480 bytes) rounded up to 4 KiB, covers the tail in one read when records are mostly full, as in real chunks. Two dense slab entries never share a record, so a pack made mostly of them can take a second read.
 
 **Split terms.** Popular terms are large: on pubnet chunk 6410 the fifteen most popular are 250 KiB to 1.08 MiB each, so reading them whole costs about 9 MB of index for a page that needs one to four slabs of them. A term whose serialized bitmap is over 64 KiB is therefore stored as C entries, one per slab of the chunk, where a slab is 65,536 event IDs (one roaring container) and C is the number of slabs the chunk's IDs span. Slab entry x holds the term's IDs in slab x, with no fingerprint, and is zero-length where the term has none. Whether a term splits depends on its bitmap alone, so the freeze and the backfill write identical bytes. Splitting costs about 6 bytes per slab entry, 56 KB on pubnet chunk 6465.
 
@@ -250,17 +263,18 @@ offset  size  field
 0       1     stamp version (0x01)
 1       2     term schema version
 3       8     indexed-field bitmask
-11      4     slab count C
-15      8×D   one row per split term, ascending by slot: slot u32 ‖ fingerprint[4]
+11      16    secret the terms are keyed with
+27      4     slab count C
+31      8×D   one row per split term, ascending by slot: slot u32 ‖ fingerprint[4]
 ```
 
-At open, the entry count must equal the MPHF's key count plus D × (C − 1), and the rows must be strictly ascending, each slot below the key count, since the lookup binary-searches them.
+At open, the secret must be the one `index.hash` stores. The entry count must equal the MPHF's key count plus D × (C − 1), and the rows must be strictly ascending, each slot below the key count, since the lookup binary-searches them.
 
 **Term Lookup:**
 
-1. Blind the term key under the chunk secret to get its routed key, and query the MPHF in `index.hash` with it to obtain the slot s.
+1. Key the term with the chunk secret `index.hash` stores, and query the MPHF with the key to obtain the slot s. A reader refuses an `index.hash` that records another chunk.
 2. Binary-search the rows for r, the number of split slots below s. The term's entry, or its slab-0 entry, is at position s + r × (C − 1).
-3. If s is not split, read that entry. If its fingerprint matches streamhash's fingerprint of the routed key (`streamhash.Fingerprint`), deserialize the bitmap; otherwise the term is not present.
+3. If s is not split, read that entry. If its fingerprint matches streamhash's fingerprint of the key (`streamhash.Fingerprint`), deserialize the bitmap; otherwise the term is not present.
 4. If s is split, compare the fingerprint with the row's; on a mismatch the term is not present and nothing is read. Otherwise read each slab x the query window reaches, at the position plus x. A zero-length slab entry is not decoded, and a non-empty one must hold only IDs of slab x, which catches a wrong slab.
 5. One read pass serves every term. A split term's slabs are adjacent entries, so a window of them is one contiguous read, and they are OR-ed back together in slab order.
 
@@ -271,18 +285,16 @@ The resulting bitmap contains the event IDs matching the term, over the range th
 ```
 1. Start new hot segment immediately.
 
-2. Read uncompressed events sequentially from the hot segment storage.
+2. Copy the hot segment's events, which the hot store holds in events.pack's wire format, into cold events.pack with offset index and ledger offset array embedded. The sealed data windows are copied from the column family. The events after them are derived from their ledgers again, as a restart derives them.
 
-3. Compress into zstd blocks and write cold events.pack with offset index and ledger offset array embedded.
+3. Build the index from the hot index: each sealed slab is already in a spilled run's form, so it becomes a run as it is; the events after the last sealed slab are indexed again from their data; then the runs merge into index.hash and index.pack as in backfill (§13). The files are the bytes backfill writes for the segment.
 
-4. Build MPHF from term keys, serialize bitmaps with fingerprint prefixes into index.pack, and write index.hash.
+4. Mark segment as frozen in DB; queries now served from cold files.
 
-5. Mark segment as frozen in DB; queries now served from cold files.
-
-6. Discard in-memory index and hot files.
+5. Discard in-memory index and hot files.
 ```
 
-The old hot segment continues serving reads throughout. During freeze, two hot segments coexist briefly: the old segment being frozen (still serving reads) and the new segment accepting writes. Since the new segment has just started, its index is near-empty during freeze. Peak memory overhead is one full hot index plus a negligible new one.
+The old hot segment continues serving reads throughout. During freeze, two hot segments coexist briefly: the old segment being frozen (still serving reads) and the new segment accepting writes. A hot index holds at most two slabs in memory (about 11 MiB each) whatever its segment holds, so the overlap costs at most that twice.
 
 ## 11. Query Path
 
@@ -314,7 +326,7 @@ flowchart TD
 ### 11.2 Hot Segment Read Path
 
 ```
-1. Look up bitmaps for all query terms from the in-memory concurrent map.
+1. Look up each term's bitmap in the slabs the query window touches: the live slab (and a slab being sealed) from memory, sealed slabs from the index column family; the answer covers those slabs.
 
 2. Combine bitmaps with AND/OR according to the query filters.
 
@@ -330,9 +342,10 @@ flowchart TD
 The cold segment read path follows the same workflow as the hot segment (steps 2, 3, and 5 are identical). The two differences are:
 
 ```
-1. Load bitmaps from the immutable index files instead of the in-memory concurrent map:
-   * Hash the term key, query the MPHF in index.hash to get a slot, and
-     find the slot's position in index.pack from the app data's rows (§9.2).
+1. Load bitmaps from the immutable index files instead of the hot index:
+   * Key the term with the chunk secret, query the MPHF in index.hash to
+     get a slot, and find the slot's position in index.pack from the app
+     data's rows (§9.2).
    * Read the entry at that position, or for a split term the slab entries
      the query window reaches.
    * Check the 4-byte fingerprint, the entry's own or the split term's row.
@@ -350,13 +363,13 @@ The cold segment read path follows the same workflow as the hot segment (steps 2
 
 ### 11.4 Windowed Lookup
 
-`LookupKeys(ctx, keys, window)` returns one bitmap per key, the ID range the answer covers, and which terms are whole.
+`LookupTerms(ctx, terms, window)` returns one bitmap per term, the ID range the answer covers, and which terms are whole.
 
 * `nil` means the term is absent from the chunk. A present term with nothing in the window is a non-nil empty bitmap, since a `nil` would read as absent and drop that filter's plan for the rest of the query.
 * Every returned bitmap agrees with the index on every ID in the covered range, and the covered range always contains the window. A whole term's bitmap agrees on every ID. Elsewhere IDs may be present or absent, and callers must not depend on them, neither as matches nor as the answer to a `NextValue` or `PreviousValue` that leaves it.
-* The cold reader reads a split term's slab entries whole and reports their span, up to the top of the ID space when they reach the chunk's last slab, past which the index holds no ID. Every split term shares the chunk's slabs, so one range serves the whole lookup. A lookup that reached no split term reports the whole ID space, and so does the hot store, whose images are whole-chunk and already in memory.
+* The cold reader reads a split term's slab entries whole and reports their span, up to the top of the ID space when they reach the chunk's last slab, past which the index holds no ID. Every split term shares the chunk's slabs, so one range serves the whole lookup. A cold lookup that reached no split term reports the whole ID space. The hot store reads only the slabs the window touches and reports their span, with no term whole; it never returns `nil` for a term, since it has not looked at the other slabs.
 
-**Stages.** A query materializes its window in stages, each one `LookupKeys` walked as far as that lookup says it covered. Stage 1 is the leading 4 slabs in the walk's direction (the trailing 4 when descending), and every later stage the next 16, each run only if the consumer is still pulling when the previous one runs out and no earlier lookup already covered it, and each starting where the walk stopped, so no slab is read twice. So a first page reads 4 slab entries of a split term, the common page makes one lookup, and a query never holds more than 16 slabs of a split term at once: at most one container per slab, so 128 KiB per split term whatever the chunk's density, under 2 MiB for queryEvents' 15-term budget (getEvents v1 has no term budget). Bitmaps, and bounds proved from them, do not carry across a stage; the cursor and the emitted count do. A whole term's bounds are the exception: its bitmap is exact on every ID. When every plan that can still match has a whole term, each later stage runs from the first to the last ID in its 16 slabs where some plan's sparsest whole term has an event, and the walk ends when none has one left. So a wallet's query, a popular contract and the account's address, reads only the slabs near the account's events.
+**Stages.** A query materializes its window in stages, each one `LookupTerms` walked as far as that lookup says it covered. Stage 1 is the leading 4 slabs in the walk's direction (the trailing 4 when descending), and every later stage the next 16, each run only if the consumer is still pulling when the previous one runs out and no earlier lookup already covered it, and each starting where the walk stopped, so no slab is read twice. So a first page reads 4 slab entries of a split term, the common page makes one lookup, and a query never holds more than 16 slabs of a split term at once: at most one container per slab, so 128 KiB per split term whatever the chunk's density, under 2 MiB for queryEvents' 15-term budget (getEvents v1 has no term budget). Bitmaps, and bounds proved from them, do not carry across a stage; the cursor and the emitted count do. A whole term's bounds are the exception: its bitmap is exact on every ID. When every plan that can still match has a whole term, each later stage runs from the first to the last ID in its 16 slabs where some plan's sparsest whole term has an event, and the walk ends when none has one left. So a wallet's query, a popular contract and the account's address, reads only the slabs near the account's events.
 
 ## 12. Startup Procedure
 
@@ -375,9 +388,13 @@ On startup:
 
 3. Ensure no hot segment data exists beyond last_committed_ledger.
 
-4. Replay persisted index deltas to rebuild in-memory bitmaps.
+4. Load ledger offset array.
 
-5. Load ledger offset array.
+5. Rebuild the events and the index (Section 8.4):
+   a. Read the number of sealed events and sealed slabs from the last keys of the events data and index column families.
+   b. Fail if either is more than the committed events fill, or if the sealed events end inside a ledger.
+   c. Index the sealed events after the last sealed slab again from the events data column family.
+   d. Replay the ledgers whose events were not sealed, sealing each data window and slab as it fills.
 
 6. Resume accepting writes.
 ```
@@ -392,16 +409,16 @@ When populating cold segments from historical ledger data, the system writes col
 For each segment (10,000 ledgers):
 1. For each ledger:
    a. Append events to events.pack (record compression is handled internally by the packfile library).
-   b. Update in-memory bitmaps.
+   b. Add the event's terms to the in-memory slab; when the next slab starts, write the slab's terms as one sorted run under `{chunk}-index.runs/` in the scratch root, in the background while the next slab fills.
    c. Update in-memory ledger offset array.
 
 2. At segment completion (10,000 ledgers):
    a. Finalize events.pack (flush remaining data, embed offset index and ledger offset array).
-   b. Build MPHF and serialize bitmaps into index.pack, write index.hash.
+   b. Merge the runs once, into a terms file beside them holding each term's index.pack entries; the merge counts the distinct terms. Build the MPHF over the file's terms in key order (index.hash), then write each term's entries at its slot into index.pack, a term over 64 KiB as one entry per slab; then remove the runs directory.
    c. Mark segment as available in DB.
 ```
 
-The in-memory bitmaps and ledger offset array must be retained for the entire segment since they are needed to generate `index.hash`, `index.pack`, and the packfile metadata in step 2.
+Only the ledger offset array is retained for the whole segment (the packfile metadata needs it). The index build holds at most two slabs of postings in memory, the one filling and the one being written; everything else waits on disk in the runs until step 2 merges them. The merge keeps about 12 KB of read buffers per run: about 50 MB for a sac-9000 chunk's 4,120 runs, about 350 MB at 29,600.
 
 If a backfill worker fails mid-segment, the incomplete segment is discarded and restarted. Segments are independent so backfill can be parallelized across multiple workers. The cold segments produced are identical in format to those produced by freeze.
 
@@ -457,27 +474,23 @@ The average uncompressed event size (~250 bytes) includes the raw event XDR and 
 
 ## 15. Memory Profile
 
-This section covers memory usage of the in-memory bitmap index for the hot segment. It does not account for memory used during query execution against cold segments (e.g., decompressing packfile records, loading MPHF and bitmaps from disk) which occurs concurrently with ingestion.
+This section covers memory usage of the hot segment's index. It does not account for memory used during query execution against cold segments (e.g., decompressing packfile records, loading MPHF and bitmaps from disk) which occurs concurrently with ingestion.
 
-The following measurements are from 9 recent segments, computed by rebuilding bitmaps from persisted index deltas and measuring the resulting allocations.
+The hot index holds at most two slabs in memory: the one being filled and the one being sealed.
 
-**Per-segment memory:**
+| Item | Size |
+|---|---|
+| Postings: 65,536 events × 7 terms × 24 bytes | 10.5 MiB |
+| Chain heads: 65,536 × 4 bytes | 0.25 MiB |
+| One slab | about 11 MiB |
+| Hot index: 2 slabs | about 22 MiB |
 
-| Metric | Average | Range |
-| :---- | :---- | :---- |
-| Unique terms | ~1.8M | 554K – 2.6M |
-| Bitmap data | ~57 MB | 38 – 69 MB |
-| Go overhead (maps, pointers, bitmap objects) | ~312 MB | 94 – 448 MB |
-| **Total bitmap index** | **~369 MB** | **132 – 517 MB** |
-
-- Go overhead is ~170 bytes per term and dominates total memory.
-- Bitmap data is compact due to roaring bitmap compression.
-- topic2 accounts for ~85% of all unique terms and drives memory variance.
-- High topic2 cardinality (2.2M terms): ~510 MB; low (253K terms): ~132 MB.
+It does not grow with the number of unique terms: a segment with 1.8M unique terms used to cost about 370 MB. Sealed slabs live in the index column family and are read through the RocksDB block cache, which also holds their index and filter blocks, so a segment's many sealed files cost bounded memory.
 
 **Other in-memory structures:**
 
 - **Ledger offset array**: 10,000 entries × 8 bytes = ~80 KB (negligible).
+- **Data windows**: at most two, of up to 64 MiB each (Section 8.1), so up to 128 MiB.
 
 ## 16. Ingestion Performance
 
@@ -578,16 +591,7 @@ Beyond 2x, tiered storage becomes important to manage cost. See Section 19.
 
 ### 18.2 Memory
 
-Bitmap index memory scales roughly linearly with event volume at ~170 bytes per unique term (see Section 15).
-
-| Scenario | Bitmap index |
-| :---- | :---- |
-| 1x (baseline, measured) | ~369 MB |
-| 2x | ~600–800 MB |
-| 5x | ~1.5–2.0 GB |
-| 10x | ~3.0–4.0 GB |
-
-At higher scaling factors, reducing per-term overhead through in-memory index optimization becomes relevant. Work on this is in progress but does not affect the overall design.
+The hot index's memory is fixed at two slabs regardless of event volume (see Section 15). Volume changes how often a slab seals and how many files the index column family holds, whose index blocks are bounded by the block cache.
 
 ### 18.3 Query Performance
 
@@ -604,7 +608,7 @@ The existing RPC instance retains only 7 days of history and SDF does not run a 
 The hot segment always resides on NVMe. When a segment is frozen, the resulting cold segment can be written directly to EBS.
 
 ```
-NVMe:  hot segment (events, deltas)
+NVMe:  hot segment (events, index)
 EBS:   all cold segments (events.pack, index.hash, index.pack)
 ```
 

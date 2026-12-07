@@ -41,16 +41,23 @@
 data_path = "/var/stellar/rpc-v2"
 # Per-store paths, for putting stores on different disks. Relative paths
 # resolve against the working directory, and two stores cannot share a path.
-# events and events_index move independently. The indexes are small and read
-# randomly, so putting events_index on fast local disk speeds up filtered
-# event queries over wide ranges.
+# Every ledger commit waits on an fsync in hot_wal, so put hot_wal and the
+# catalog on a volume that nothing else writes to in bulk. scratch and
+# txhashes take the builds' bulk reads and writes, so keep them off the
+# volumes that serve queries: hot, ledgers, events, events_index and
+# txhash_index. A first start holds every window's .bin files at once, so size
+# txhashes for the full history. While the daemon serves queries, freezes
+# copy ledgers out of hot at up to 64 MiB/s, so give hot that much throughput
+# beyond what its queries read.
 #catalog = ""        # {data_path}/catalog/rocksdb  (catalog RocksDB)
 #ledgers = ""        # {data_path}/ledgers          (ledger packs)
 #events = ""         # {data_path}/events/data      (event packs)
 #events_index = ""   # {data_path}/events/index     (event indexes)
 #txhashes = ""       # {data_path}/txhash/raw       (unindexed tx hashes)
 #txhash_index = ""   # {data_path}/txhash/index     (txhash indexes)
-#hot = ""            # {data_path}/hot              (recent chunks)
+#hot = ""            # {data_path}/hot              (recent chunks' hot DBs)
+#hot_wal = ""        # {data_path}/hot-wal          (the hot DBs' WAL)
+#scratch = ""        # {data_path}/scratch          (build scratch)
 
 # -----------------------------------------------------------------------------
 # [history]: how much ledger history this daemon keeps
@@ -205,6 +212,8 @@ enable_debug = false
 [backfill]
 # Chunks backfilled in parallel. Default: GOMAXPROCS.
 #worker_count = 8
+# Workers each txhash index build uses. Default: half of GOMAXPROCS.
+#txhash_index_worker_count = 4
 # Retries for a failed chunk before the daemon stops; 0 means none.
 retry_limit = 3
 

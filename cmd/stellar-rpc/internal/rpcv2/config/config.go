@@ -2,6 +2,7 @@ package config
 
 import (
 	"bytes"
+	"cmp"
 	"fmt"
 	"math"
 	"os"
@@ -22,6 +23,7 @@ import (
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/backfill"
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/chunk"
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/geometry"
+	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/stores/txhash"
 )
 
 // Config is the on-disk --config-path TOML schema for the full-history daemon (design
@@ -304,8 +306,10 @@ type StorageConfig struct {
 	Events      string `toml:"events"`       // immutable events packs root (the pack only; see events_index)
 	EventsIndex string `toml:"events_index"` // immutable events index root
 	Txhashes    string `toml:"txhashes"`     // transient txhash .bin root
-	TxhashIndex string `toml:"txhash_index"` // frozen txhash .idx root
-	Hot         string `toml:"hot"`          // per-chunk hot RocksDB root
+	TxhashIndex string `toml:"txhash_index"` // txhash .idx root
+	Hot         string `toml:"hot"`          // hot DBs' root
+	HotWAL      string `toml:"hot_wal"`      // hot DBs' WAL root
+	Scratch     string `toml:"scratch"`      // build scratch root
 }
 
 // BackfillConfig is [backfill] plus the nested [backfill.datastore], which
@@ -316,6 +320,10 @@ type BackfillConfig struct {
 	// Concurrent task-slot count for bulk backfill; >= 1. Default GOMAXPROCS.
 	// Named like [service.methods.simulateTransaction].worker_count.
 	WorkerCount *int `toml:"worker_count"`
+
+	// Worker count of each tx-hash index build; >= 1. Default half of
+	// GOMAXPROCS, at least 1.
+	TxhashIndexWorkerCount *int `toml:"txhash_index_worker_count"`
 
 	// Per-task retries before the daemon aborts; >= 0 (0 = run once). Default
 	// DefaultRetryLimit. Named like v1's buffered_storage_backend_config.retry_limit.
@@ -685,6 +693,10 @@ func (cfg Config) WithDefaults() Config {
 		v := backfill.DefaultWorkers()
 		cfg.Backfill.WorkerCount = &v
 	}
+	if cfg.Backfill.TxhashIndexWorkerCount == nil {
+		v := txhash.DefaultBuildWorkers()
+		cfg.Backfill.TxhashIndexWorkerCount = &v
+	}
 	if cfg.Backfill.RetryLimit == nil {
 		v := DefaultRetryLimit
 		cfg.Backfill.RetryLimit = &v
@@ -845,14 +857,7 @@ func fillDuration(p **time.Duration, v time.Duration) {
 // the {data_path}/... layout lives, so locking and store-opening agree
 // on every root.
 type Paths struct {
-	DataDir     string // the data root
-	Catalog     string // catalog RocksDB dir
-	Ledgers     string // immutable ledger packs root
-	Events      string // immutable events packs root
-	EventsIndex string // immutable events index root
-	TxhashRaw   string // transient txhash .bin root
-	TxhashIndex string // frozen txhash .idx root
-	HotStorage  string // per-chunk hot RocksDB root
+	geometry.Roots
 }
 
 // ResolvePaths fills every storage path, defaulting under data_path.
@@ -863,39 +868,18 @@ type Paths struct {
 // disagreeing.
 func (cfg Config) ResolvePaths() Paths {
 	dataDir := cfg.Storage.DataPath
-	def := geometry.NewLayout(dataDir)
-	pick := func(override, defPath string) string {
-		if override != "" {
-			return override
-		}
-		return defPath
-	}
-	return Paths{
-		DataDir:     dataDir,
-		Catalog:     pick(cfg.Storage.Catalog, def.CatalogPath()),
-		Ledgers:     pick(cfg.Storage.Ledgers, def.LedgersRoot()),
-		Events:      pick(cfg.Storage.Events, def.EventsRoot()),
-		EventsIndex: pick(cfg.Storage.EventsIndex, def.EventsIndexRoot()),
-		TxhashRaw:   pick(cfg.Storage.Txhashes, def.TxHashRawRoot()),
-		TxhashIndex: pick(cfg.Storage.TxhashIndex, def.TxHashIndexRoot()),
-		HotStorage:  pick(cfg.Storage.Hot, def.HotRoot()),
-	}
-}
-
-// Roots returns the distinct storage roots: the catalog, every immutable
-// storage tree, and the hot-storage tree. The data dir itself is NOT a root —
-// only the leaf trees a second daemon could independently point at. Feed the
-// result to ValidateRoots + PrepareRoots (config_roots.go).
-func (p Paths) Roots() []string {
-	return []string{
-		p.Catalog,
-		p.Ledgers,
-		p.Events,
-		p.EventsIndex,
-		p.TxhashRaw,
-		p.TxhashIndex,
-		p.HotStorage,
-	}
+	def := geometry.NewLayout(dataDir).Roots()
+	return Paths{Roots: geometry.Roots{
+		Catalog:     cmp.Or(cfg.Storage.Catalog, def.Catalog),
+		Hot:         cmp.Or(cfg.Storage.Hot, def.Hot),
+		HotWAL:      cmp.Or(cfg.Storage.HotWAL, def.HotWAL),
+		Scratch:     cmp.Or(cfg.Storage.Scratch, def.Scratch),
+		Ledgers:     cmp.Or(cfg.Storage.Ledgers, def.Ledgers),
+		Events:      cmp.Or(cfg.Storage.Events, def.Events),
+		EventsIndex: cmp.Or(cfg.Storage.EventsIndex, def.EventsIndex),
+		TxHashRaw:   cmp.Or(cfg.Storage.Txhashes, def.TxHashRaw),
+		TxHashIndex: cmp.Or(cfg.Storage.TxhashIndex, def.TxHashIndex),
+	}}
 }
 
 // ValidateRoots rejects two storage roots resolving to the same path — the
@@ -903,8 +887,8 @@ func (p Paths) Roots() []string {
 // allowed: no operation ever removes a whole root (prune and discard delete
 // per-chunk paths only), so a root inside another root loses nothing.
 func (p Paths) ValidateRoots() error {
-	seen := make(map[string]struct{}, len(p.Roots()))
-	for _, r := range p.Roots() {
+	seen := make(map[string]struct{}, len(p.All()))
+	for _, r := range p.All() {
 		a, err := filepath.Abs(r)
 		if err != nil {
 			return fmt.Errorf("resolve storage root %q: %w", r, err)
@@ -917,11 +901,8 @@ func (p Paths) ValidateRoots() error {
 	return nil
 }
 
-// NewLayoutFromPaths adapts a resolved Paths into a geometry.Layout, so the
-// prepared roots (Roots) and the Layout's data roots can never disagree. It
-// is the config package's bridge over geometry.NewLayoutFromRoots, which takes
-// plain strings to keep geometry free of any config dependency.
+// NewLayoutFromPaths is the Layout of a resolved Paths, so the prepared roots
+// and the Layout's data roots can never disagree.
 func NewLayoutFromPaths(p Paths) geometry.Layout {
-	return geometry.NewLayoutFromRoots(
-		p.Catalog, p.HotStorage, p.Ledgers, p.Events, p.EventsIndex, p.TxhashRaw, p.TxhashIndex)
+	return geometry.NewLayoutFromRoots(p.Roots)
 }

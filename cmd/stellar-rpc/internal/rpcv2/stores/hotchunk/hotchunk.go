@@ -1,25 +1,25 @@
 // Package hotchunk implements decision (a): the per-chunk hot tier is ONE
-// RocksDB holding the union of every hot data type's CFs (ledger + 3 events + 1
-// txhash), and each ledger commits as ONE atomic synced WriteBatch
-// across ALL of them — so a ledger is fully present or fully absent, with a
-// SINGLE per-chunk last-committed ledger (max committed seq, from the ledgers CF's last key)
-// and no per-store frontiers / min-of-three. The three typed facades
-// (ledger/txhash/the event store HotStore) are composed over the shared store via
-// NewWithStore; their write paths queue Puts into the one shared batch. A
-// read-only open composes a ledgers-only view without the events facade (see
-// OpenReadOnly).
+// RocksDB holding every hot data type's CFs (ledger + 3 events + txhash).
+// Each ledger commits as ONE synced WriteBatch holding the ledger and its
+// event count, so there is a SINGLE per-chunk last-committed ledger (the
+// ledgers CF's last key). Everything else is derived from the ledger: the
+// txhash and events facades keep it in memory after the commit, seal it into
+// bulk-loaded files in the background, and rebuild what was not sealed from
+// the ledgers at open. A read-only open composes a ledgers-only view without
+// the events and txhash facades (see OpenReadOnly).
 package hotchunk
 
 import (
 	"context"
 	"fmt"
-	"iter"
 	"maps"
 	"slices"
 	"time"
 
+	"golang.org/x/sync/errgroup"
+	"golang.org/x/time/rate"
+
 	sdkingest "github.com/stellar/go-stellar-sdk/ingest"
-	"github.com/stellar/go-stellar-sdk/ingest/ledgerbackend"
 	supportlog "github.com/stellar/go-stellar-sdk/support/log"
 	"github.com/stellar/go-stellar-sdk/xdr"
 
@@ -34,7 +34,7 @@ import (
 
 // DB is one chunk's hot tier: a single multi-CF rocksdb.Store plus the typed
 // facades composed over it — all three on a read-write open; a read-only open
-// leaves events nil (see OpenReadOnly). It owns the store (Close closes it
+// leaves events and txhash nil (see OpenReadOnly). It owns the store (Close closes it
 // once); the facades wrap it without owning it.
 //
 // Concurrency: ingestion is single-writer; IngestLedger is not safe to call
@@ -50,7 +50,7 @@ type DB struct {
 }
 
 // ColumnFamilies is the full CF list for the shared per-chunk DB (ledger + 3
-// events + 1 txhash), assembled from each facade's CFNames() — one idiom, so
+// events + txhash), assembled from each facade's CFNames() — one idiom, so
 // callers (including tests) never hand-stitch the union. Names are non-colliding
 // across the facades.
 func ColumnFamilies() []string {
@@ -63,14 +63,14 @@ func ColumnFamilies() []string {
 // — the only pre-unification instance that set them.
 func dbTuning() rocksdb.Tuning {
 	return rocksdb.Tuning{
-		// Background-job budget for memtable flushes and the
-		// ledger/events compactions.
+		// Background-job budget for the flushes and compactions of the
+		// ledgers and events offsets CFs. The other CFs are bulk-loaded
+		// and have neither.
 		MaxBackgroundJobs: 8,
 		MaxOpenFiles:      10_000,
 
-		// 512 MB block cache — txhash bloom-filter blocks are the hot
-		// working set; the cache needs to hold recently-touched bloom
-		// blocks at scale.
+		// One cache per hot DB, sized so the indexes' filter and index blocks fit its high-priority half
+		// at sac-9000, the densest profile it is sized for, where they measured 227 of its 256 MiB.
 		BlockCacheMB: 512,
 
 		// 1 GB WAL cap. Graceful Close auto-Flushes (see
@@ -78,31 +78,48 @@ func dbTuning() rocksdb.Tuning {
 		// ungraceful-shutdown recovery (kernel panic, power loss, OOM
 		// kill).
 		MaxTotalWalSizeMB: 1024,
+
+		// Each ledger commit fsyncs the WAL; without writeback as they
+		// go, a memtable flush's dirty pages land in front of that
+		// fsync, and the commit waits for them.
+		BytesPerSyncMB:    1,
+		WALBytesPerSyncMB: 1,
 	}
 }
 
 // config builds the shared store's rocksdb.Config: the DB-wide dbTuning plus
-// the per-CF options merged from every facade — each CF keeps its
-// pre-unification standalone tuning; the ledgers CF rides on RocksDB defaults.
-func config(path string, logger *supportlog.Entry, readOnly, mustExist bool) rocksdb.Config {
-	perCF := event.CFOptions()
+// the per-CF options merged from every facade.
+func config(dirs geometry.HotDirs, logger *supportlog.Entry, readOnly, mustExist bool) rocksdb.Config {
+	perCF := ledger.CFOptions()
+	maps.Copy(perCF, event.CFOptions())
 	maps.Copy(perCF, txhash.CFOptions())
 	return rocksdb.Config{
-		Path:           path,
+		Path:           dirs.DB,
+		WalDir:         dirs.WAL,
 		ColumnFamilies: ColumnFamilies(),
 		Logger:         logger,
 		Tuning:         dbTuning(),
 		PerCFOptions:   perCF,
 		ReadOnly:       readOnly,
 		MustExist:      mustExist,
+
+		MultiGetConcurrency: 16,
 	}
+}
+
+// SecretSource is what the events and tx-hash indexes derive the chunk's
+// cold index secrets from; *catalog.Catalog is the served one.
+type SecretSource interface {
+	Secret() [32]byte
+	TxHashIndexLayout() geometry.TxHashIndexLayout
 }
 
 // Open opens (or creates) the chunk's shared multi-CF hot DB read-WRITE
 // (ingestion's handle for a NEW chunk) and composes the three facades over it. On
 // any facade-construction failure the shared store is closed before returning.
-func Open(path string, chunkID chunk.ID, logger *supportlog.Entry) (*DB, error) {
-	return open(path, chunkID, logger, false, false)
+// Every opener takes the chunk's SecretSource.
+func Open(dirs geometry.HotDirs, chunkID chunk.ID, secrets SecretSource, logger *supportlog.Entry) (*DB, error) {
+	return open(dirs, chunkID, secrets, logger, false, false)
 }
 
 // OpenExisting opens an EXISTING hot DB read-WRITE with create-if-missing OFF —
@@ -110,8 +127,10 @@ func Open(path string, chunkID chunk.ID, logger *supportlog.Entry) (*DB, error) 
 // A missing or gutted DB fails the open instead of silently fabricating a fresh
 // empty one (the "never auto-heal" rule); the caller treats that failure as an
 // ordinary run-failing error.
-func OpenExisting(path string, chunkID chunk.ID, logger *supportlog.Entry) (*DB, error) {
-	return open(path, chunkID, logger, false, true)
+func OpenExisting(
+	dirs geometry.HotDirs, chunkID chunk.ID, secrets SecretSource, logger *supportlog.Entry,
+) (*DB, error) {
+	return open(dirs, chunkID, secrets, logger, false, true)
 }
 
 // OpenReadOnly opens an EXISTING hot DB read-only — the freeze source's view AND
@@ -121,30 +140,36 @@ func OpenExisting(path string, chunkID chunk.ID, logger *supportlog.Entry) (*DB,
 // refinement DEPENDS on that replay to read a correct MaxCommittedSeq. (An
 // unsynced tail is exactly what a crash loses, and is not recovered.)
 //
-// A read-only open is a LEDGERS-ONLY view: it composes the ledger + txhash facades
-// but SKIPS the events facade, because both read-only callers (freeze re-derives the
-// cold artifacts from raw LCMs via Source(); the startup refiner reads only
-// MaxCommittedSeq()) touch the ledgers CF alone and never the events mirror/offsets.
-// Composing the events facade would run the event store's unconditional warmup — a full
-// index-CF scan plus bitmap/offsets rebuild — discarded unread at Close (#834). The
-// skip is enforced structurally: a read-only DB has no events facade, so Events()
-// panics and IngestLedger errors rather than serving a cold, unwarmed surface.
-func OpenReadOnly(path string, chunkID chunk.ID, logger *supportlog.Entry) (*DB, error) {
-	return open(path, chunkID, logger, true, false)
+// A read-only open composes the ledger facade but SKIPS the events and txhash
+// facades, because neither read-only caller uses them: the freeze reads the
+// chunk's column families straight from the store, and the startup refiner
+// reads only MaxCommittedSeq(). Composing those facades would replay the
+// unsealed ledgers into them, discarded unread at Close (#834). The skip is
+// enforced structurally: a read-only DB has neither facade, so Events() and
+// Txhash() panic and IngestLedger errors rather than serving a cold, unwarmed
+// surface.
+func OpenReadOnly(
+	dirs geometry.HotDirs, chunkID chunk.ID, secrets SecretSource, logger *supportlog.Entry,
+) (*DB, error) {
+	return open(dirs, chunkID, secrets, logger, true, false)
 }
 
 // OpenReadyWrite opens a "ready" chunk's hot DB read-WRITE — ingestion's handle
 // for a resumed chunk (OpenExisting underneath). openReady enforces the ready-open
 // rule.
-func OpenReadyWrite(state geometry.HotState, path string, chunkID chunk.ID, logger *supportlog.Entry) (*DB, error) {
-	return openReady(state, path, chunkID, logger, false)
+func OpenReadyWrite(
+	state geometry.HotState, dirs geometry.HotDirs, chunkID chunk.ID, secrets SecretSource, logger *supportlog.Entry,
+) (*DB, error) {
+	return openReady(state, dirs, chunkID, secrets, logger, false)
 }
 
 // OpenReadyView opens a "ready" chunk's hot DB read-only — the freeze source's
 // and the last-committed refiner's view (OpenReadOnly underneath). openReady
 // enforces the ready-open rule.
-func OpenReadyView(state geometry.HotState, path string, chunkID chunk.ID, logger *supportlog.Entry) (*DB, error) {
-	return openReady(state, path, chunkID, logger, true)
+func OpenReadyView(
+	state geometry.HotState, dirs geometry.HotDirs, chunkID chunk.ID, secrets SecretSource, logger *supportlog.Entry,
+) (*DB, error) {
+	return openReady(state, dirs, chunkID, secrets, logger, true)
 }
 
 // openReady is the single enforcement site for the "ready key ⇒ must-exist,
@@ -155,7 +180,8 @@ func OpenReadyView(state geometry.HotState, path string, chunkID chunk.ID, logge
 // the open — never auto-healed into a fresh empty one — wrapped in the uniform
 // won't-open error so every ready-open site reports it identically.
 func openReady(
-	state geometry.HotState, path string, chunkID chunk.ID, logger *supportlog.Entry, readOnly bool,
+	state geometry.HotState, dirs geometry.HotDirs, chunkID chunk.ID, secrets SecretSource, logger *supportlog.Entry,
+	readOnly bool,
 ) (*DB, error) {
 	if state != geometry.HotReady {
 		return nil, fmt.Errorf(
@@ -165,21 +191,23 @@ func openReady(
 	if readOnly {
 		openFn = OpenReadOnly
 	}
-	db, err := openFn(path, chunkID, logger)
+	db, err := openFn(dirs, chunkID, secrets, logger)
 	if err != nil {
 		return nil, fmt.Errorf("chunk %s is %q but its hot DB won't open: %w", chunkID, geometry.HotReady, err)
 	}
 	return db, nil
 }
 
-func open(path string, chunkID chunk.ID, logger *supportlog.Entry, readOnly, mustExist bool) (*DB, error) {
-	if path == "" {
+func open(
+	dirs geometry.HotDirs, chunkID chunk.ID, secrets SecretSource, logger *supportlog.Entry, readOnly, mustExist bool,
+) (*DB, error) {
+	if dirs.DB == "" || dirs.WAL == "" {
 		return nil, stores.ErrInvalidConfig
 	}
 	if logger == nil {
 		return nil, stores.ErrInvalidConfig
 	}
-	store, err := rocksdb.New(config(path, logger, readOnly, mustExist))
+	store, err := rocksdb.New(config(dirs, logger, readOnly, mustExist))
 	if err != nil {
 		return nil, fmt.Errorf("open chunk %s: %w", chunkID, err)
 	}
@@ -188,22 +216,88 @@ func open(path string, chunkID chunk.ID, logger *supportlog.Entry, readOnly, mus
 		store:   store,
 		chunkID: chunkID,
 		ledger:  ledger.NewWithStore(store),
-		txhash:  txhash.NewWithStore(store),
 	}
-	// A read-only open is a ledgers-only freeze/probe view (see OpenReadOnly): it
-	// never reads events, so skip composing the events facade and its unconditional
-	// warmup scan. Read-WRITE opens (ingestion) MUST warm — the write path assigns
-	// event IDs off the warmed offsets — so they always compose it.
+	// A read-only open serves the freeze and the startup probe (see
+	// OpenReadOnly), which use neither the events nor the txhash facade, so
+	// skip composing them and the replay. Read-WRITE opens (ingestion) MUST
+	// warm: the write path assigns event IDs off the warmed offsets and
+	// extends the txhash window, so they always compose both.
 	if readOnly {
 		return db, nil
 	}
-	es, err := event.NewWithStore(store, chunkID)
+	catalogSecret := secrets.Secret()
+	indexID := uint32(secrets.TxHashIndexLayout().TxHashIndexID(chunkID))
+	tx, err := txhash.Open(store, chunkID, txhash.ColdIndexSecret(catalogSecret[:], indexID))
+	if err != nil {
+		_ = store.Close()
+		return nil, fmt.Errorf("compose txhash facade for chunk %s: %w", chunkID, err)
+	}
+	db.txhash = tx
+	es, err := event.NewWithStore(store, chunkID, catalogSecret)
 	if err != nil {
 		_ = store.Close()
 		return nil, fmt.Errorf("compose events facade for chunk %s: %w", chunkID, err)
 	}
 	db.events = es
+	if err := db.replayUnsealed(); err != nil {
+		_ = store.Close()
+		return nil, fmt.Errorf("replay the unsealed ledgers of chunk %s: %w", chunkID, err)
+	}
 	return db, nil
+}
+
+// derived is what the txhash and events facades keep of one ledger. Either
+// part is absent when the ledger was derived without it.
+type derived struct {
+	closeTime int64
+	txRow     []byte
+	txKeys    int
+	events    event.LedgerEvents
+	numEvents int
+}
+
+// replayWorkers is how many ledgers an open derives at a time.
+const replayWorkers = 8
+
+// ledgersFrom returns fn's result for each hot ledger starting at from, in ledger
+// order. It walks workers ledgers at a time. fn must not keep lcmView or
+// txParts.
+func ledgersFrom[T any](
+	ctx context.Context, ledgers *ledger.HotStore, from uint32, workers int,
+	fn func(seq uint32, lcmView xdr.LedgerCloseMetaView, txParts []sdkingest.LedgerTxParts) (T, error),
+) ([]T, error) {
+	last, ok, err := ledgers.LastSeq()
+	if err != nil {
+		return nil, err
+	}
+	if !ok || last < from {
+		return nil, nil
+	}
+	out := make([]T, last+1-from)
+	g, ctx := errgroup.WithContext(ctx)
+	g.SetLimit(workers)
+	for i := range out {
+		g.Go(func() error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			seq := from + uint32(i) //nolint:gosec // at most a chunk's ledgers
+			err := ledgers.WithLedger(seq, func(raw []byte) error {
+				lcmView := xdr.LedgerCloseMetaView(raw)
+				txParts, err := sdkingest.ExtractLedgerTxParts(lcmView)
+				if err != nil {
+					return err
+				}
+				out[i], err = fn(seq, lcmView, txParts)
+				return err
+			})
+			if err != nil {
+				return fmt.Errorf("ledger %d: %w", seq, err)
+			}
+			return nil
+		})
+	}
+	return out, g.Wait()
 }
 
 // ChunkID returns the chunk this DB is bound to.
@@ -215,16 +309,21 @@ func (d *DB) Ledgers() *ledger.HotStore { return d.ledger }
 
 // Txhash returns the txhash read/write facade over the shared store. The write
 // side feeds the ingestion loop; the read side probes it via
-// query.ReadView.HotTxHashIndexes.
-func (d *DB) Txhash() *txhash.HotStore { return d.txhash }
+// query.ReadView.HotTxHashIndexes. Panics on a read-only DB, as Events does.
+func (d *DB) Txhash() *txhash.HotStore {
+	if d.txhash == nil {
+		panic(fmt.Sprintf("hotchunk: Txhash() on read-only chunk %s: no txhash facade (ledgers-only view)", d.chunkID))
+	}
+	return d.txhash
+}
 
 // Events returns the events read/write facade over the shared store. Writes feed
 // ingestion; the read side serves hot events through it (query.ReadView.Events).
 //
 // Panics on a read-only DB: OpenReadOnly composes a ledgers-only view with no
-// events facade (#834), so reaching for events there is a programming error — a
-// caller that needs a warmed events surface must open read-WRITE (or #772 must
-// add a warmed read-only variant), never silently read a cold, unwarmed store.
+// events facade (#834), so reaching for events there is a programming error.
+// A caller that needs events must open read-write, because warmup can seal a
+// slab. A read-only events view is #772's to design.
 func (d *DB) Events() *event.HotStore {
 	if d.events == nil {
 		panic(fmt.Sprintf("hotchunk: Events() on read-only chunk %s: no events facade (ledgers-only view)", d.chunkID))
@@ -232,13 +331,58 @@ func (d *DB) Events() *event.HotStore {
 	return d.events
 }
 
-// Source streams the chunk's LCMs from the ledgers CF as a ledgerbackend.LedgerStream
-// the cold writer (backfill's WriteColdChunk) drains, so a just-closed chunk freezes
-// straight from its hot DB without a refetch. The freeze reads through the
-// registry's shared handle when one is published; the read-only reopen is the
-// fallback for the startup catch-up, where no writer is open.
-func (d *DB) Source() ledgerbackend.LedgerStream {
-	return &hotLedgerStream{store: d.ledger}
+// FreezeEventsCold builds the chunk's cold events artifacts in dirs from the
+// shared store: see event.FreezeColdFromStore. It returns how many events it
+// wrote. The chunk must be complete, and the DB may be open read-only.
+func (d *DB) FreezeEventsCold(
+	ctx context.Context, dirs event.ColdDirs, secret [stores.SecretLen]byte, opts event.ColdWriterOptions,
+) (uint32, error) {
+	unsealed := func(from uint32) ([]event.LedgerEvents, error) {
+		return ledgersFrom(ctx, d.ledger, from, freezeWorkers,
+			func(seq uint32, lcmView xdr.LedgerCloseMetaView, txParts []sdkingest.LedgerTxParts) (event.LedgerEvents, error) {
+				closeTime, err := lcmView.LedgerCloseTime()
+				if err != nil {
+					return event.LedgerEvents{}, err
+				}
+				payloads, err := event.PayloadsFromLedgerEvents(txParts, seq, closeTime)
+				if err != nil {
+					return event.LedgerEvents{}, err
+				}
+				return event.MarshalLedgerEvents(seq, payloads)
+			})
+	}
+	return event.FreezeColdFromStore(ctx, d.chunkID, d.store, unsealed, dirs, secret, opts)
+}
+
+// freezeWorkers is one: a freeze runs beside live ingestion.
+const freezeWorkers = 1
+
+// FreezeLedgersCold builds the chunk's cold ledger pack at packPath from the
+// shared store, its reads waiting on copyLimit if it is set: see
+// ledger.FreezeColdFromStore. The chunk must be complete, and the DB may be
+// open read-only.
+func (d *DB) FreezeLedgersCold(
+	ctx context.Context, packPath string, opts ledger.ColdWriterOptions, copyLimit *rate.Limiter,
+) (int, error) {
+	return ledger.FreezeColdFromStore(ctx, d.chunkID, d.store, packPath, opts, copyLimit)
+}
+
+// FreezeTxhashCold writes the chunk's cold .bin at path from the shared
+// store, its keys blinded with secret and its payloads counted from base: see
+// txhash.FreezeColdFromStore. The chunk must be complete, and the DB may be
+// open read-only.
+func (d *DB) FreezeTxhashCold(
+	ctx context.Context, path string, secret [stores.SecretLen]byte, base uint32, bytesPerSync int,
+) (uint64, error) {
+	bin := txhash.ColdBin{Secret: secret, Base: base, Chunk: d.chunkID}
+	unsealed := func(from uint32) ([][]byte, error) {
+		return ledgersFrom(ctx, d.ledger, from, freezeWorkers,
+			func(_ uint32, _ xdr.LedgerCloseMetaView, txParts []sdkingest.LedgerTxParts) ([]byte, error) {
+				row, _, err := txhash.EncodeRow(secret, txParts)
+				return row, err
+			})
+	}
+	return txhash.FreezeColdFromStore(ctx, d.store, unsealed, path, bin, bytesPerSync)
 }
 
 // Close releases the shared store exactly once. Idempotent, and safe against
@@ -264,16 +408,20 @@ func (d *DB) MaxCommittedSeq() (uint32, bool, error) {
 // sink. The phases partition the IngestLedger call (the fee append that
 // HotService.Ingest runs after it is in no phase):
 //   - PhaseExtract: the product reads over the caller's shared
-//     ExtractLedgerTxParts walk (txhash-entry build, events extraction, event
-//     shaping — all pre-batch, so every decode failure lands here by
-//     construction); HotService.Ingest folds the walk's own duration into this
-//     phase, keeping it "the walk + product reads";
-//   - PhaseLedgers/PhaseTxhash/PhaseEvents: each facade's queue-into-batch step;
+//     ExtractLedgerTxParts walk (events extraction, event shaping, all
+//     pre-batch, so every decode failure lands here by construction);
+//     HotService.Ingest folds the walk's own duration into this phase,
+//     keeping it "the walk + product reads";
+//   - PhaseLedgers: the wait for the ledger's compression plus its Put;
+//   - PhaseEvents: deriving the ledger's terms and marshaling its events;
+//   - PhaseTxhash: building the ledger's txhash row, before the batch;
 //   - PhaseCommit: the RocksDB batch write (WAL append + fsync + memtable) = the
-//     whole Batch call minus the three queue steps — the fsync wait pprof can't see.
-//   - PhaseApply: the post-commit in-memory mirror/offsets apply (the events
-//     copy-on-write bitmap clones). It runs only after the batch is durable, so it
-//     is emitted on the success path only and Failed is never PhaseApply.
+//     whole Batch call minus the ledgers step: the fsync wait pprof can't see.
+//   - PhaseApply: the post-commit apply (appending the ledger's txhash row,
+//     events and postings in memory, and at a window or slab boundary
+//     waiting for the previous seal). It runs only after the batch is
+//     durable. It fails only when a seal failed; the ledger is committed,
+//     and the next open replays it.
 type Phase uint8
 
 const (
@@ -328,10 +476,15 @@ type LedgerReport struct {
 	CloseTime int64
 }
 
-// IngestLedger commits ONE ledger as a SINGLE atomic synced WriteBatch across all
-// hot CFs (decision (a)): queue ledgers, txhash, and events rows into one
-// BatchWriter, commit once, and only then apply the events in-memory mirror/offsets
-// update.
+// StartCompress starts compressing the ledger IngestLedger will write. The
+// returned pending must be passed to IngestLedger, or discarded.
+func (d *DB) StartCompress(seq uint32, lcmView xdr.LedgerCloseMetaView) *ledger.PendingCompression {
+	return d.ledger.StartCompress(ledger.Entry{Seq: seq, Bytes: []byte(lcmView)})
+}
+
+// IngestLedger commits ONE ledger as a SINGLE synced WriteBatch (decision
+// (a)): the ledger and its event count. Only then does it apply the txhash
+// row and the ledger's events in memory.
 //
 // txParts is the caller's ExtractLedgerTxParts output for lcmView. The walk
 // lives one level up (HotService.Ingest) because its output feeds BOTH this
@@ -339,13 +492,18 @@ type LedgerReport struct {
 // serving state. lcmView is still needed for the raw-ledgers write and the
 // close time.
 //
+// pending is lcmView's compression, which the caller starts with StartCompress
+// before its walk so the two overlap. IngestLedger joins it on every path.
+//
 // lcmView is a borrowed zero-copy view and txParts aliases it; every extractor
 // copies what it retains, so neither need outlive this call. Store.Batch's
 // lifecycle RLock + checkOpen is the authoritative closed-store guard, so there
 // is no separate pre-check here.
 func (d *DB) IngestLedger(
 	seq uint32, lcmView xdr.LedgerCloseMetaView, txParts []sdkingest.LedgerTxParts,
+	pending *ledger.PendingCompression,
 ) (LedgerReport, error) {
+	defer pending.Discard()
 	var rep LedgerReport
 
 	// A read-only (ledgers-only) DB has no events facade to assign event IDs, and
@@ -356,163 +514,144 @@ func (d *DB) IngestLedger(
 		return rep, fmt.Errorf("chunk %s: IngestLedger on a read-only (ledgers-only) hot DB", d.chunkID)
 	}
 
-	// Pre-extract anything that can fail BEFORE opening the batch, so a decode
-	// error rejects the ledger without a half-built batch.
-	//
-	// The caller's ONE TxProcessing walk (txParts) feeds BOTH hot data types:
-	// every product is a plain read over that slice — txhash builds entries
-	// from each element's Hash/InnerHash, and PayloadsFromLedgerEvents pulls
-	// the contract events off the already-located meta views and shapes them.
-	// One walk instead of one per product halves per-ledger extraction, and
-	// shaping the already-extracted slice (not re-walking) keeps the event-ID
-	// assignment order identical to a per-view shaping. The
-	// atomic batch below serializes only the commit; the product reads are
-	// independent and could run concurrently into the same batch if catch-up
-	// profiling ever demands it — sequential is right at live cadence.
-	// Every failure below stamps the failed phase's PARTIAL duration before
-	// returning — a phase that blocked and then failed is signal (mirrors
-	// RunBackfill's "reported even on failure"), so the error is never emitted with
-	// a zero-duration sample.
-	extractStart := time.Now()
-	txEntries := make([]txhash.Entry, 0, len(txParts))
-	for i := range txParts {
-		txEntries = append(txEntries, txhash.Entry{Hash: txParts[i].Hash, LedgerSeq: seq})
-		if txParts[i].FeeBump {
-			txEntries = append(txEntries, txhash.Entry{Hash: txParts[i].InnerHash, LedgerSeq: seq})
-		}
-	}
-
-	closedAt, err := lcmView.LedgerCloseTime()
+	// Derive everything that can fail BEFORE opening the batch.
+	l, err := d.derive(seq, lcmView, txParts, true, true, &rep)
 	if err != nil {
-		rep.Phases[PhaseExtract].Dur = time.Since(extractStart)
-		rep.Failed = PhaseExtract
-		return rep, fmt.Errorf("ledger close time seq %d: %w", seq, err)
+		return rep, err
 	}
-	rep.CloseTime = closedAt
-	// A pre-Soroban ledger yields zero payloads, no error.
-	payloads, err := event.PayloadsFromLedgerEvents(txParts, seq, closedAt)
-	if err != nil {
-		rep.Phases[PhaseExtract].Dur = time.Since(extractStart)
-		rep.Failed = PhaseExtract
-		return rep, fmt.Errorf("shape events seq %d: %w", seq, err)
-	}
-	rep.Phases[PhaseExtract].Dur = time.Since(extractStart)
-	// Per-type write volume lives on the write phases (emitted on success).
-	rep.Phases[PhaseLedgers].Items = 1
-	rep.Phases[PhaseTxhash].Items = len(txEntries)
-	rep.Phases[PhaseEvents].Items = len(payloads)
+	rep.CloseTime = l.closeTime
 
-	// The events facade validates + marshals inside the batch callback (so a
-	// rejected ledger never leaves committed rows) and returns the post-commit
-	// apply hook. Under decision (a) resume is always MaxCommittedSeq+1, so seq is
-	// never a duplicate — the hook is always non-nil on success. Each facade's queue
-	// step is timed individually; Commit (below) is the whole Batch minus those —
-	// the RocksDB write (WAL append + fsync + memtable).
-	var applyEvents func()
-	// A batch error not attributed to a specific queue step below is the commit
-	// itself (the RocksDB write); a queue-step error narrows Failed to its phase.
+	// A batch error not attributed to a queue step below is the commit itself
+	// (the RocksDB write).
 	failed := PhaseCommit
 	batchStart := time.Now()
 	cerr := d.store.Batch(func(b *rocksdb.BatchWriter) error {
+		if err := d.events.AddToBatch(b, l.events); err != nil {
+			failed = PhaseEvents
+			return fmt.Errorf("queue events seq %d: %w", seq, err)
+		}
+
+		// The ledger's compression is joined last, so it has the longest to
+		// finish; PhaseLedgers is the wait for it plus the Put.
 		ls := time.Now()
-		if err := d.ledger.AddLedgerToBatch(b, ledger.Entry{Seq: seq, Bytes: []byte(lcmView)}); err != nil {
+		if err := d.ledger.AddPendingToBatch(b, pending); err != nil {
 			rep.Phases[PhaseLedgers].Dur = time.Since(ls)
 			failed = PhaseLedgers
 			return fmt.Errorf("queue ledger seq %d: %w", seq, err)
 		}
 		rep.Phases[PhaseLedgers].Dur = time.Since(ls)
-
-		ts := time.Now()
-		if len(txEntries) > 0 {
-			d.txhash.AddEntriesToBatch(b, txEntries)
-		}
-		rep.Phases[PhaseTxhash].Dur = time.Since(ts)
-
-		es := time.Now()
-		apply, err := d.events.IngestLedgerToBatch(b, seq, payloads)
-		if err != nil {
-			rep.Phases[PhaseEvents].Dur = time.Since(es)
-			failed = PhaseEvents
-			return fmt.Errorf("queue events seq %d: %w", seq, err)
-		}
-		rep.Phases[PhaseEvents].Dur = time.Since(es)
-		applyEvents = apply
 		return nil
 	})
-	// Commit is the whole Batch call minus the three queue steps: the RocksDB write
-	// (WAL append + fsync + memtable). Stamp it whether the batch succeeded or the
-	// commit itself failed (all queue steps ran) — a slow-then-failed commit is
-	// signal. A queue-step failure already stamped its own partial above.
+	// Commit is the whole Batch call minus the ledgers step: the RocksDB write
+	// (WAL append + fsync + memtable). Stamp it whether the batch succeeded or
+	// the commit itself failed: a slow-then-failed commit is signal.
 	if failed == PhaseCommit {
-		rep.Phases[PhaseCommit].Dur = time.Since(batchStart) -
-			rep.Phases[PhaseLedgers].Dur - rep.Phases[PhaseTxhash].Dur - rep.Phases[PhaseEvents].Dur
+		rep.Phases[PhaseCommit].Dur = time.Since(batchStart) - rep.Phases[PhaseLedgers].Dur
 	}
 	if cerr != nil {
 		rep.Failed = failed
 		return rep, fmt.Errorf("commit ledger %d to chunk %s: %w", seq, d.chunkID, cerr)
 	}
 
-	// Batch is durable — now and only now apply the events mirror/offsets update.
-	// PhaseApply times this post-commit in-memory work (the events mirror's
-	// copy-on-write bitmap clones), which otherwise lands in no phase.
+	// The batch is durable: the write phases now carry what landed.
+	rep.Phases[PhaseLedgers].Items = 1
+	rep.Phases[PhaseTxhash].Items = l.txKeys
+	rep.Phases[PhaseEvents].Items = l.numEvents
+
+	// Now and only now apply the txhash row and the events.
+	// PhaseApply times this post-commit work, which otherwise lands in no phase.
 	applyStart := time.Now()
-	applyEvents()
+	err = d.txhash.Apply(seq, l.txRow)
+	if err == nil {
+		err = d.events.Apply(l.events)
+	}
 	rep.Phases[PhaseApply].Dur = time.Since(applyStart)
+	if err != nil {
+		rep.Failed = PhaseApply
+		return rep, fmt.Errorf("apply ledger %d to chunk %s: %w", seq, d.chunkID, err)
+	}
 	return rep, nil
 }
 
-// hotLedgerStream is a ledgerbackend.LedgerStream over a ledger.HotStore, so the
-// source-blind cold pipeline freezes a just-closed chunk from its hot DB.
-type hotLedgerStream struct {
-	store *ledger.HotStore
-}
-
-var _ ledgerbackend.LedgerStream = (*hotLedgerStream)(nil)
-
-// RawLedgers yields the range's wire bytes from the hot store. IterateLedgers
-// yields BORROWED buffers (valid only to the next step); the drain loop consumes
-// each fully before the next yield, so the borrow is safe. ctx cancellation is
-// observed between ledgers (the LedgerStream contract drain relies on).
-//
-// It enforces the LedgerStream in-order contract at the source (so the shared
-// cursor could be deleted): the hot store is the SOLE writer of recent history, so
-// a gap in its keyspace is a real defect, caught here by a key-derived seq check
-// (no XDR parse). An unbounded range self-bounds at the store's committed frontier
-// (LastSeq), mirroring packStream, so callers can pass UnboundedRange(from).
-func (st *hotLedgerStream) RawLedgers(
-	ctx context.Context, r ledgerbackend.Range, _ ...ledgerbackend.StreamOption,
-) iter.Seq2[[]byte, error] {
-	return func(yield func([]byte, error) bool) {
-		to := r.To()
-		if !r.Bounded() {
-			maxSeq, ok, err := st.store.LastSeq()
-			if err != nil {
-				yield(nil, fmt.Errorf("hotLedgerStream: read committed frontier: %w", err))
-				return
-			}
-			if !ok {
-				return // empty store: nothing to yield
-			}
-			to = maxSeq
-		}
-		expected := r.From()
-		for e, ierr := range st.store.IterateLedgers(r.From(), to) {
-			if cerr := ctx.Err(); cerr != nil {
-				yield(nil, cerr)
-				return
-			}
-			if ierr != nil {
-				yield(nil, ierr)
-				return
-			}
-			if e.Seq != expected {
-				yield(nil, fmt.Errorf("hotLedgerStream: gap at seq %d, expected %d", e.Seq, expected))
-				return
-			}
-			if !yield(e.Bytes, nil) {
-				return
-			}
-			expected++
+// derive builds what the facades keep of ledger seq from the walk of its
+// transactions, and times its steps into rep. A replay asks only for the
+// parts that were not sealed.
+func (d *DB) derive(
+	seq uint32, lcmView xdr.LedgerCloseMetaView, txParts []sdkingest.LedgerTxParts, tx, events bool,
+	rep *LedgerReport,
+) (derived, error) {
+	var out derived
+	var err error
+	extractStart := time.Now()
+	if out.closeTime, err = lcmView.LedgerCloseTime(); err != nil {
+		rep.Phases[PhaseExtract].Dur = time.Since(extractStart)
+		rep.Failed = PhaseExtract
+		return out, fmt.Errorf("ledger close time seq %d: %w", seq, err)
+	}
+	var payloads []event.Payload
+	if events {
+		if payloads, err = event.PayloadsFromLedgerEvents(txParts, seq, out.closeTime); err != nil {
+			rep.Phases[PhaseExtract].Dur = time.Since(extractStart)
+			rep.Failed = PhaseExtract
+			return out, fmt.Errorf("shape events seq %d: %w", seq, err)
 		}
 	}
+	rep.Phases[PhaseExtract].Dur = time.Since(extractStart)
+
+	if tx {
+		ts := time.Now()
+		out.txRow, out.txKeys, err = d.txhash.EncodeRow(txParts)
+		rep.Phases[PhaseTxhash].Dur = time.Since(ts)
+		if err != nil {
+			rep.Failed = PhaseTxhash
+			return out, fmt.Errorf("txhash row seq %d: %w", seq, err)
+		}
+	}
+	if events {
+		es := time.Now()
+		out.events, err = d.events.Derive(seq, payloads)
+		rep.Phases[PhaseEvents].Dur = time.Since(es)
+		if err != nil {
+			rep.Failed = PhaseEvents
+			return out, fmt.Errorf("derive events seq %d: %w", seq, err)
+		}
+		out.numEvents = len(payloads)
+	}
+	return out, nil
+}
+
+// replayUnsealed applies the ledgers the facades had not sealed when the DB
+// closed: each is walked once, and each facade gets the ledgers from its own
+// first unsealed one on, through the apply that follows a commit.
+func (d *DB) replayUnsealed() error {
+	txFrom, eventsFrom := d.txhash.Unsealed(), d.events.Unsealed()
+	from := min(txFrom, eventsFrom)
+	ledgers, err := ledgersFrom(context.Background(), d.ledger, from, replayWorkers,
+		func(seq uint32, lcmView xdr.LedgerCloseMetaView, txParts []sdkingest.LedgerTxParts) (derived, error) {
+			var rep LedgerReport
+			return d.derive(seq, lcmView, txParts, seq >= txFrom, seq >= eventsFrom, &rep)
+		})
+	if err != nil {
+		return err
+	}
+	if end := from + uint32(len(ledgers)); end < txFrom { //nolint:gosec // at most a chunk's ledgers
+		return fmt.Errorf("corrupt chunk: tx hashes sealed through ledger %d, the ledgers end at %d", txFrom-1, end-1)
+	}
+	for i, l := range ledgers {
+		seq := from + uint32(i)
+		if seq >= txFrom {
+			if err := d.txhash.Apply(seq, l.txRow); err != nil {
+				return err
+			}
+		}
+		if seq >= eventsFrom {
+			if err := d.events.Replay(l.events); err != nil {
+				return err
+			}
+		}
+	}
+	if err := d.txhash.Settle(); err != nil {
+		return err
+	}
+	return d.events.Replayed()
 }

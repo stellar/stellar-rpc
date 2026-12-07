@@ -7,14 +7,14 @@
 //
 // Both tiers extract each ledger with a SINGLE ExtractLedgerTxParts walk
 // (the hot DB's IngestLedger, the cold coldChunk.ingest) — txhash reads
-// each element's Hash and events shapes its EventsFromTxParts product —
+// each element's Hash and events shapes its Events —
 // but they differ in everything else:
 //
 //   - Hot (HotService): one ledger at a time into the long-lived,
 //     caller-owned per-chunk hot DB, driven by the daemon's live
 //     ingestion loop. The DB is INJECTED and never opened or closed
 //     here. Each ledger is written as ONE atomic synced WriteBatch
-//     across all column families (decision (a) — no per-type fan-out),
+//     (decision (a) — no per-type fan-out),
 //     so a ledger is fully present or absent before the next is pulled.
 //   - Cold (WriteColdChunk): one chunk into per-chunk cold artifacts
 //     (ledger .pack, txhash .bin, events pack+index). It is
@@ -51,8 +51,8 @@
 // finalize fails, coldChunk stops at the first error; whatever the
 // earlier writers already wrote stays on disk as inert scratch.
 //
-// Data types are processed in canonical ledgers→txhash→events order;
-// openColdChunk is the order's single definition site. The on-disk
+// Data types are processed in canonical ledgers→txhash→events order, by
+// openColdChunk for the walk and FreezeColdChunk for the freeze. The on-disk
 // formats and per-chunk filenames are owned by the store packages
 // (ledger.PackName, txhash.ColdBinName + its .bin codec, the event store's
 // cold-format helpers), and every directory they go in arrives already

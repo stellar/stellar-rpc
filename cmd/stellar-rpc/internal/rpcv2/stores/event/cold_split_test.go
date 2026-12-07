@@ -31,8 +31,12 @@ type splitFixture struct {
 	oracle  map[string]*roaring.Bitmap
 }
 
+func (f *splitFixture) term(name string) Term {
+	return NewTerm(FieldContractID, []byte(name))
+}
+
 func (f *splitFixture) key(name string) TermKey {
-	return ComputeTermKey([]byte(name), FieldContractID)
+	return f.term(name).Key(testIndexSecret)
 }
 
 func (f *splitFixture) add(name string, ids ...uint32) {
@@ -82,7 +86,6 @@ func newSplitFixture() *splitFixture {
 
 	f.add("edge", append(everyOther(0, 9), everyOther(45, 54)...)...)
 	f.add("mid", everyOther(30, 33)...)
-	f.add("empty-term")
 	for i := range uint32(100) {
 		f.add(fmt.Sprintf("single-%d", i), i*7919)
 	}
@@ -93,7 +96,7 @@ func newSplitFixture() *splitFixture {
 func buildSplitFixture(t *testing.T, bitmaps Bitmaps) string {
 	t.Helper()
 	dir, _ := buildColdFixture(t, indexTestChunkID, 1, 1)
-	require.NoError(t, WriteColdIndex(context.Background(), indexTestChunkID, bitmaps, dir, testIndexSecret))
+	require.NoError(t, writeColdIndex(context.Background(), indexTestChunkID, bitmaps, dir, testIndexSecret))
 	return dir
 }
 
@@ -109,9 +112,9 @@ func openSplitFixture(t *testing.T, f *splitFixture) (*ColdReader, func(TermKey)
 	m, err := cr.waitMPHF()
 	require.NoError(t, err)
 	onSplitSlot := func(key TermKey) bool {
-		slot, _, lerr := m.Lookup(key)
-		_, _, split := layout.locate(slot)
-		return lerr == nil && split
+		hit := m.Lookup([]TermKey{key})[0]
+		_, _, split := layout.locate(hit.slot)
+		return hit.err == nil && split
 	}
 	for _, name := range splitTerms {
 		require.True(t, onSplitSlot(f.key(name)), "%s must be split", name)
@@ -125,15 +128,15 @@ func TestColdReader_WindowedLookupsMatchTheirTerms(t *testing.T) {
 
 	// Two names twice: equal keys share their entries' reads.
 	names := append(slices.Sorted(maps.Keys(f.oracle)), "never-added", "dense", "single-7")
-	keys := make([]TermKey, len(names))
+	terms := make([]Term, len(names))
 	for i, name := range names {
-		keys[i] = f.key(name)
+		terms[i] = f.term(name)
 	}
 	lookup := func(t *testing.T, window IDRange) IDRange {
 		t.Helper()
-		got, covered, err := cr.LookupKeys(context.Background(), keys, window)
+		got, covered, err := cr.LookupTerms(context.Background(), terms, window)
 		require.NoError(t, err)
-		require.Len(t, got, len(keys))
+		require.Len(t, got, len(terms))
 		require.LessOrEqual(t, covered.Start, window.Start, "the covered range must contain %v", window)
 		require.GreaterOrEqual(t, covered.End, window.End, "the covered range must contain %v", window)
 		clip := freshRange(uint64(covered.Start), uint64(covered.End))
@@ -176,28 +179,28 @@ func TestColdReader_WindowedLookupsMatchTheirTerms(t *testing.T) {
 		lookup(t, IDRange{start, start + uint32(rng.Intn(60*slab-int(start))+1)})
 	}
 
-	_, _, err := cr.LookupKeys(context.Background(), keys, IDRange{Start: 500, End: 5})
+	_, _, err := cr.LookupTerms(context.Background(), terms, IDRange{Start: 500, End: 5})
 	require.ErrorContains(t, err, "must be >=")
 }
 
 func TestColdReader_UnseenKeyOnASplitSlotMisses(t *testing.T) {
 	f := newSplitFixture()
 	cr, onSplitSlot := openSplitFixture(t, f)
-	var unseen []TermKey
+	var unseen []Term
 	for i := 0; len(unseen) < 3 && i < 100_000; i++ {
-		if key := ComputeTermKey(fmt.Appendf(nil, "unseen-%d", i), FieldTopic0); onSplitSlot(key) {
-			unseen = append(unseen, key)
+		if term := NewTerm(FieldTopic0, fmt.Appendf(nil, "unseen-%d", i)); onSplitSlot(term.Key(testIndexSecret)) {
+			unseen = append(unseen, term)
 		}
 	}
 	require.Len(t, unseen, 3)
-	got, covered, err := cr.LookupKeys(context.Background(), append(unseen, f.key("mid")), IDRange{Start: 5, End: 6})
+	got, covered, err := cr.LookupTerms(context.Background(), append(unseen, f.term("mid")), IDRange{Start: 5, End: 6})
 	require.NoError(t, err)
 	assert.Equal(t, []*roaring.Bitmap{nil, nil, nil}, got[:3])
 	// No split term was reached, so the lookup covers every id.
 	assert.Equal(t, everyID, covered.IDRange)
 }
 
-func TestWriteColdIndex_SplitsAtTheThreshold(t *testing.T) {
+func TestColdIndex_SplitsAtTheThreshold(t *testing.T) {
 	f := &splitFixture{bitmaps: NewBitmaps(), oracle: map[string]*roaring.Bitmap{}}
 	f.add("seven", everyOther(0, 7)...) // about 57 KB, one entry
 	f.add("eight", everyOther(0, 8)...) // about 65 KB, split
@@ -211,18 +214,18 @@ func TestWriteColdIndex_SplitsAtTheThreshold(t *testing.T) {
 	pack := loadIndexPack(t, filepath.Join(dir, IndexPackName(indexTestChunkID)))
 	_, _, layout, err := decodeIndexAppData(pack.appData)
 	require.NoError(t, err)
-	m, err := openMPHF(filepath.Join(dir, IndexHashName(indexTestChunkID)))
+	m, err := openMPHF(filepath.Join(dir, IndexHashName(indexTestChunkID)), indexTestChunkID)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = m.Close() })
 	slot := func(name string) uint32 {
-		s, _, lerr := m.Lookup(f.key(name))
-		require.NoError(t, lerr)
-		return s
+		hit := m.Lookup([]TermKey{f.key(name)})[0]
+		require.NoError(t, hit.err)
+		return hit.slot
 	}
 
 	split := slot("eight")
 	assert.Equal(t, uint32(slabs), layout.slabs)
-	assert.Equal(t, splitRows(append(binary.BigEndian.AppendUint32(nil, split), routedFP(f.key("eight"))...)), layout.rows)
+	assert.Equal(t, splitRows(append(binary.BigEndian.AppendUint32(nil, split), keyFP(f.key("eight"))...)), layout.rows)
 	entries := pack.entries
 	require.Len(t, entries, len(f.oracle)+slabs-1)
 
@@ -233,7 +236,7 @@ func TestWriteColdIndex_SplitsAtTheThreshold(t *testing.T) {
 		}
 		if name != "eight" {
 			entry := entries[pos]
-			require.Equal(t, routedFP(f.key(name)), entry[:IndexRecordFingerprintLen], "%s at %d", name, pos)
+			require.Equal(t, keyFP(f.key(name)), entry[:IndexRecordFingerprintLen], "%s at %d", name, pos)
 			got := roaring.New()
 			require.NoError(t, got.UnmarshalBinary(entry[IndexRecordFingerprintLen:]))
 			assert.True(t, want.Equals(got), "%s at %d", name, pos)
@@ -253,8 +256,8 @@ func TestWriteColdIndex_SplitsAtTheThreshold(t *testing.T) {
 	}
 }
 
-// TestWriteColdIndex_RebuildIsByteIdentical guards freeze-vs-walk identity over split terms.
-func TestWriteColdIndex_RebuildIsByteIdentical(t *testing.T) {
+// TestColdIndex_RebuildIsByteIdentical guards freeze-vs-walk identity over split terms.
+func TestColdIndex_RebuildIsByteIdentical(t *testing.T) {
 	read := func(dir string) []byte {
 		b, err := os.ReadFile(filepath.Join(dir, IndexPackName(indexTestChunkID)))
 		require.NoError(t, err)
@@ -284,12 +287,12 @@ func rewriteIndexPack(t *testing.T, dir string, mutate func(*indexArtifact)) {
 func TestColdReader_CorruptSplitIndexIsCorrupt(t *testing.T) {
 	f := newSplitFixture()
 	built := buildSplitFixture(t, f.bitmaps)
-	m, err := openMPHF(filepath.Join(built, IndexHashName(indexTestChunkID)))
+	m, err := openMPHF(filepath.Join(built, IndexHashName(indexTestChunkID)), indexTestChunkID)
 	require.NoError(t, err)
-	denseSlot, _, err := m.Lookup(f.key("dense"))
-	require.NoError(t, err)
-	midSlot, _, err := m.Lookup(f.key("mid"))
-	require.NoError(t, err)
+	hits := m.Lookup([]TermKey{f.key("dense"), f.key("mid")})
+	require.NoError(t, hits[0].err)
+	require.NoError(t, hits[1].err)
+	denseSlot, midSlot := hits[0].slot, hits[1].slot
 	keys := int(m.numKeys())
 	require.NoError(t, m.Close())
 
@@ -316,7 +319,7 @@ func TestColdReader_CorruptSplitIndexIsCorrupt(t *testing.T) {
 		return cr
 	}
 	lookup := func(cr *ColdReader, window IDRange) error {
-		_, _, err := cr.LookupKeys(context.Background(), []TermKey{f.key("dense"), f.key("mid")}, window)
+		_, _, err := cr.LookupTerms(context.Background(), []Term{f.term("dense"), f.term("mid")}, window)
 		return err
 	}
 
@@ -464,13 +467,13 @@ func writeSplitChunk(t *testing.T) splitChunk {
 			TxHash: xdr.Hash{0xab}, LedgerSequence: first, TxIdx: id, LedgerClosedAt: 1_700_000_000,
 			ContractEventBytes: payloads[[2]string{string(cid[:]), topic}],
 		}))
-		idx.AddTo(ComputeTermKey(cid[:], FieldContractID), id)
-		idx.AddTo(ComputeTermKey(c.topics[topic], FieldTopic0), id)
+		idx.AddTo(NewTerm(FieldContractID, cid[:]).Key(testIndexSecret), id)
+		idx.AddTo(NewTerm(FieldTopic0, c.topics[topic]).Key(testIndexSecret), id)
 	}
 	offsets := NewLedgerOffsets(first)
 	require.NoError(t, offsets.Append(first, splitChunkEvents))
 	require.NoError(t, cw.Finish(offsets))
-	require.NoError(t, WriteColdIndex(context.Background(), indexTestChunkID, idx, c.dir, testIndexSecret))
+	require.NoError(t, writeColdIndex(context.Background(), indexTestChunkID, idx, c.dir, testIndexSecret))
 	return c
 }
 
@@ -531,5 +534,5 @@ func (c splitChunk) run(t *testing.T, q splitQuery, w IDRange, desc bool, limit 
 			break
 		}
 	}
-	return got, counter.lookupKeysCalls
+	return got, counter.lookupTermsCalls
 }

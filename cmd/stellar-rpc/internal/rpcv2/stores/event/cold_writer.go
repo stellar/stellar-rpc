@@ -44,7 +44,7 @@ import (
 //     processes LCMs. Hand it to Finish.
 //
 // ColdWriter doesn't produce the index files (index.pack +
-// index.hash). Those come from WriteColdIndex below.
+// index.hash). Those come from ColdIndexBuilder (cold_index.go).
 //
 // Concurrency: ColdWriter is not safe for concurrent use. Append,
 // Finish, and Close must be called from a single goroutine (or with
@@ -121,6 +121,13 @@ func (w *ColdWriter) Append(p Payload) error {
 		return fmt.Errorf("events: marshal payload: %w", err)
 	}
 	w.scratch = b
+	return w.pw.AppendItem(b)
+}
+
+// AppendMarshaled writes a payload already in the wire format Append
+// produces, as a hot store holds it, unchanged. The eventID-order contract
+// is Append's.
+func (w *ColdWriter) AppendMarshaled(b []byte) error {
 	return w.pw.AppendItem(b)
 }
 

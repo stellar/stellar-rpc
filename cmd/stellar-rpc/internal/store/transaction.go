@@ -13,17 +13,17 @@ var ErrNoTransaction = errors.New("no transaction with this hash exists")
 
 type Transaction struct {
 	TransactionHash  string
-	Result           []byte   // XDR encoded xdr.TransactionResult
-	Meta             []byte   // XDR encoded xdr.TransactionMeta
-	Envelope         []byte   // XDR encoded xdr.TransactionEnvelope
-	Events           [][]byte // XDR encoded xdr.DiagnosticEvent
+	Result           []byte // XDR encoded xdr.TransactionResult
+	Meta             []byte // XDR encoded xdr.TransactionMeta
+	Envelope         []byte // XDR encoded xdr.TransactionEnvelope
+	Events           []xdr.DiagnosticEventView
 	FeeBump          bool
 	ApplicationOrder int32
 	Successful       bool
 	Ledger           LedgerInfo
 
-	TransactionEvents [][]byte   // XDR encoded xdr.TransactionEvent
-	ContractEvents    [][][]byte // XDR encoded xdr.ContractEvent
+	TransactionEvents []xdr.TransactionEventView
+	ContractEvents    [][]xdr.ContractEventView
 }
 
 // TransactionReader provides all the public ways to read transactions from the backend.

@@ -131,16 +131,17 @@ func TestProcessChunk_ProducesAllArtifactsAndFreezes(t *testing.T) {
 
 	// The .bin is readable as a sorted run (rule 5) — exercises the merged
 	// txhash cold writer's output via its reader.
-	entries := rpcv2test.ReadColdBin(t, layout.TxHashBinPath(chunkID))
+	entries := rpcv2test.ReadColdBin(t, layout.TxHashBinPath(chunkID), chunkBin(cat, chunkID))
 	require.Empty(t, entries, "zero-tx chunk yields an empty sorted .bin")
 
 	// The pack is a valid cold ledger pack covering the whole chunk.
-	cr, err := ledger.OpenColdReader(layout.LedgerPackPath(chunkID))
+	cr, err := ledger.OpenColdReader(layout.LedgerPackPath(chunkID), nil)
 	require.NoError(t, err)
 	defer func() { _ = cr.Close() }()
 	last, err := cr.LastSeq()
 	require.NoError(t, err)
 	require.Equal(t, chunkID.LastLedger(), last)
+	rpcv2test.RequireDiskMatchesCatalog(t, cat)
 }
 
 func TestProcessChunk_SubsetOfKinds(t *testing.T) {
@@ -199,11 +200,19 @@ func TestProcessChunk_RematerializesAfterFreezingCrash(t *testing.T) {
 	chunkID := chunk.ID(0)
 	layout := cat.Layout()
 
-	// Simulate a crash mid-freeze: the keys are "freezing" and a stale/partial
-	// pack file exists at the canonical path.
+	// Simulate a crash mid-freeze: the keys are "freezing", a stale/partial
+	// pack file exists at the canonical path, and the builds' scratch is left.
 	require.NoError(t, cat.MarkChunkFreezing(chunkID, geometry.AllKinds()...))
 	require.NoError(t, os.MkdirAll(filepath.Dir(layout.LedgerPackPath(chunkID)), 0o755))
 	require.NoError(t, os.WriteFile(layout.LedgerPackPath(chunkID), []byte("PARTIAL-GARBAGE"), 0o644))
+	for _, kind := range geometry.AllKinds() {
+		_, scratch := layout.ChunkPaths(chunkID, kind)
+		for _, dir := range scratch {
+			require.NoError(t, os.MkdirAll(dir, 0o755))
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "runs"), []byte("PARTIAL-RUNS"), 0o644))
+		}
+	}
+	rpcv2test.RequireDiskMatchesCatalog(t, cat)
 
 	// Re-run: a "freezing" key triggers re-materialization (rule 1), overwriting
 	// the partial at the canonical path.
@@ -215,12 +224,13 @@ func TestProcessChunk_RematerializesAfterFreezingCrash(t *testing.T) {
 		require.Equal(t, geometry.StateFrozen, state)
 	}
 	// The partial garbage was overwritten with a real pack.
-	cr, err := ledger.OpenColdReader(layout.LedgerPackPath(chunkID))
+	cr, err := ledger.OpenColdReader(layout.LedgerPackPath(chunkID), nil)
 	require.NoError(t, err)
 	defer func() { _ = cr.Close() }()
 	last, err := cr.LastSeq()
 	require.NoError(t, err)
 	require.Equal(t, chunkID.LastLedger(), last)
+	rpcv2test.RequireDiskMatchesCatalog(t, cat)
 }
 
 // ---------------------------------------------------------------------------
@@ -302,12 +312,13 @@ func TestBackfillSource_PrefersFrozenPackWhenLFSNotRequested(t *testing.T) {
 	cfg.Backend = bulk
 
 	set := catalog.NewArtifactSet(geometry.KindEvents, geometry.KindTxHash) // ledgers NOT requested
-	src, closeSrc, err := backfillSource(context.Background(), chunkID, set, cfg)
+	src, hot, closeSrc, err := backfillSource(context.Background(), chunkID, set, cfg)
 	require.NoError(t, err)
+	require.Nil(t, hot)
 	defer func() { require.NoError(t, closeSrc()) }()
 	// It is a pack stream (re-derivation without download); the bulk backend was
 	// not consulted.
-	require.IsType(t, ledger.NewPackStream(""), src)
+	require.IsType(t, ledger.NewPackStream("", nil), src)
 	require.Equal(t, int32(0), bulk.rawCalls.Load())
 }
 
@@ -327,7 +338,7 @@ func TestBackfillSource_DoesNotUsePackWhenLFSRequested(t *testing.T) {
 
 	// ledgers IS requested — the pack branch is skipped (circular), so it goes to
 	// the bulk backend (whose tip covers the chunk, so the wait passes).
-	src, closeSrc, err := backfillSource(context.Background(), chunkID, catalog.AllArtifacts(), cfg)
+	src, _, closeSrc, err := backfillSource(context.Background(), chunkID, catalog.AllArtifacts(), cfg)
 	require.NoError(t, err)
 	defer func() { require.NoError(t, closeSrc()) }()
 	require.Same(t, bulk, src)
@@ -343,7 +354,7 @@ func TestBackfillSource_BulkCoverageErrorAborts(t *testing.T) {
 	chunkID := chunk.ID(0)
 	cfg.Backend = &fakeBackend{t: t, gen: rpcv2test.ZeroTxLCMBytes, tipErr: errors.New("boom")}
 
-	_, _, err := backfillSource(context.Background(), chunkID, catalog.AllArtifacts(), cfg)
+	_, _, _, err := backfillSource(context.Background(), chunkID, catalog.AllArtifacts(), cfg)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "backend tip query")
 }
@@ -353,7 +364,7 @@ func TestBackfillSource_NoBackendConfigured(t *testing.T) {
 	cfg := testProcessConfig(t, cat)
 	cfg.Backend = nil
 
-	_, _, err := backfillSource(context.Background(), chunk.ID(0), catalog.AllArtifacts(), cfg)
+	_, _, _, err := backfillSource(context.Background(), chunk.ID(0), catalog.AllArtifacts(), cfg)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "no bulk backend")
 }

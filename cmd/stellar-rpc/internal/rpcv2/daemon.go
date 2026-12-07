@@ -168,7 +168,7 @@ func runDaemonWith(ctx context.Context, configPath string, opts daemonOptions) e
 	if err := paths.ValidateRoots(); err != nil {
 		return err
 	}
-	if err := config.PrepareRoots(paths.Roots()...); err != nil {
+	if err := config.PrepareRoots(paths.All()...); err != nil {
 		return err
 	}
 
@@ -364,7 +364,7 @@ func openCatalog(paths config.Paths, opts daemonOptions, logger *supportlog.Entr
 	if err != nil {
 		return nil, err
 	}
-	cat, err := catalog.Open(paths.Catalog, config.NewLayoutFromPaths(paths), txLayout, logger)
+	cat, err := catalog.Open(paths.Catalog, config.NewLayoutFromPaths(paths).WithTxHashIndex(txLayout), logger)
 	if err != nil {
 		return nil, fmt.Errorf("open catalog %q: %w", paths.Catalog, err)
 	}
@@ -425,6 +425,7 @@ func startConfig(
 			Backend: backend,
 			Sink:    sink,
 		},
+		Build: backfill.BuildConfig{Workers: deref(cfg.Backfill.TxhashIndexWorkerCount)},
 	}
 	return StartConfig{
 		Exec:       exec,

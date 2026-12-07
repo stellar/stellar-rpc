@@ -175,6 +175,24 @@ func TestDstBufferReuse(t *testing.T) {
 	require.Equal(t, ptrBefore, ptrAfter, "Decode allocated new buffer instead of reusing dst")
 }
 
+// A payload big enough for libzstd to split across two workers decodes back,
+// and so does a smaller one encoded into the same destination.
+func TestWorkersRoundTrip(t *testing.T) {
+	compressor := NewCompressor(WithWorkers(2))
+	t.Cleanup(func() { _ = compressor.Close() })
+	var compressed []byte
+	for _, size := range []int{24 << 20, 3 << 20} {
+		data := make([]byte, size)
+		rand.Read(data)
+		var err error
+		compressed, err = compressor.Encode(compressed, data)
+		require.NoError(t, err)
+		got, err := Decode(nil, compressed)
+		require.NoError(t, err)
+		require.True(t, bytes.Equal(data, got))
+	}
+}
+
 // TestCloseIdempotent verifies that calling Close twice on a Compressor
 // does not panic or double-free the C context. Decompressor has no Close
 // — it's concurrent-safe and releases its pooled DCtxs via GC finalizers.
@@ -312,4 +330,17 @@ func TestDecodeNonZstdData(t *testing.T) {
 
 	_, err := Decode(nil, garbage)
 	require.Error(t, err)
+}
+
+func TestFrameHeaderValid(t *testing.T) {
+	src := bytes.Repeat([]byte("ledger "), 1000)
+	frame, err := NewCompressor(WithWorkers(2)).Encode(nil, src)
+	require.NoError(t, err)
+	require.NoError(t, FrameHeaderValid(frame))
+
+	unchecked, err := NewCompressor(WithoutChecksum()).Encode(nil, src)
+	require.NoError(t, err)
+	require.ErrorContains(t, FrameHeaderValid(unchecked), "checksum")
+	require.ErrorContains(t, FrameHeaderValid(src), "not a zstd frame")
+	require.ErrorContains(t, FrameHeaderValid(frame[:4]), "not a zstd frame")
 }
