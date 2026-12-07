@@ -83,6 +83,9 @@ func buildColdFixture(t *testing.T, chunkID chunk.ID, eventsPerLedger, ledgersPe
 	return dir, payloads
 }
 
+// anyTerm is a term for a lookup whose result the test does not use.
+const anyTerm = Term("any")
+
 func contractTerm(p Payload) Term {
 	return NewTerm(FieldContractID, eventOf(p).ContractId[:])
 }
@@ -338,7 +341,7 @@ func TestColdReader_EmptyIndexOverNonEmptyPackErrors(t *testing.T) {
 
 	// The mismatch must surface as an error, not a clean miss (nil, no error).
 	_, _, lerr := cr.LookupTerms(context.Background(), []Term{contractTerm(payloads[0])}, everyID)
-	require.Error(t, lerr, "a mispaired empty index must error, not miss silently (nil bitmap)")
+	require.ErrorIs(t, lerr, stores.ErrCorrupt, "a mispaired empty index must error, not miss silently (nil bitmap)")
 	assert.Contains(t, lerr.Error(), "holds zero terms")
 }
 
@@ -359,6 +362,60 @@ func TestColdReader_OpenMissingEventsPack(t *testing.T) {
 	// First metadata access drives events.pack open → missing-file error.
 	_, err = cr.EventCount()
 	assert.Error(t, err, "missing events.pack must surface from the first metadata access")
+}
+
+// Routing only opens the files of a chunk the snapshot holds as frozen, so a
+// missing one must count — once per file, however often the reader is asked.
+func TestMissingFileOpens_CountsEachAbsentFileOnce(t *testing.T) {
+	const chunkID = chunk.ID(0)
+	for _, tc := range []struct {
+		name   string
+		remove func(chunk.ID) string
+		read   func(*ColdReader) error
+	}{
+		{"events.pack", EventsPackName, func(cr *ColdReader) error {
+			_, err := cr.EventCount()
+			return err
+		}},
+		{"index.pack", IndexPackName, func(cr *ColdReader) error {
+			_, _, err := cr.LookupTerms(context.Background(), []Term{anyTerm}, everyID)
+			return err
+		}},
+		{"index.hash", IndexHashName, func(cr *ColdReader) error {
+			_, _, err := cr.LookupTerms(context.Background(), []Term{anyTerm}, everyID)
+			return err
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir, _ := buildColdFixture(t, chunkID, 2, 1)
+			require.NoError(t, os.Remove(filepath.Join(dir, tc.remove(chunkID))))
+
+			before := MissingFileOpens()
+			cr, err := OpenColdReader(chunkID, ColdDirs{Data: dir, Index: dir}, ColdReaderOptions{})
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = cr.Close() })
+
+			require.Error(t, tc.read(cr))
+			require.Error(t, tc.read(cr), "the failed open is cached")
+			assert.Equal(t, before+1, MissingFileOpens())
+		})
+	}
+}
+
+// A complete chunk counts nothing.
+func TestMissingFileOpens_IgnoresPresentFiles(t *testing.T) {
+	const chunkID = chunk.ID(0)
+	dir, _ := buildColdFixture(t, chunkID, 2, 1)
+
+	before := MissingFileOpens()
+	cr, err := OpenColdReader(chunkID, ColdDirs{Data: dir, Index: dir}, ColdReaderOptions{})
+	require.NoError(t, err)
+	_, err = cr.EventCount()
+	require.NoError(t, err)
+	_, _, err = cr.LookupTerms(context.Background(), []Term{anyTerm}, everyID)
+	require.NoError(t, err)
+	require.NoError(t, cr.Close())
+	assert.Equal(t, before, MissingFileOpens())
 }
 
 func TestColdReader_OpenMissingIndexHash(t *testing.T) {
@@ -784,6 +841,7 @@ func TestColdReader_RejectsWrongFormatEventsPack(t *testing.T) {
 	t.Cleanup(func() { _ = cr.Close() })
 
 	_, err = cr.EventCount()
+	require.ErrorIs(t, err, stores.ErrCorrupt)
 	require.ErrorContains(t, err, "expected format")
 }
 
@@ -799,6 +857,7 @@ func TestColdReader_RejectsWrongFormatIndexPack(t *testing.T) {
 	t.Cleanup(func() { _ = cr.Close() })
 
 	_, _, err = cr.LookupTerms(context.Background(), []Term{contractTerm(payloads[0])}, everyID)
+	require.ErrorIs(t, err, stores.ErrCorrupt)
 	require.ErrorContains(t, err, "expected format")
 }
 
@@ -828,6 +887,7 @@ func TestColdReader_RejectsMispairedOffsets(t *testing.T) {
 	t.Cleanup(func() { _ = cr.Close() })
 
 	_, err = cr.EventCount()
+	require.ErrorIs(t, err, stores.ErrCorrupt)
 	require.ErrorContains(t, err, "mispaired offsets")
 }
 
@@ -968,8 +1028,11 @@ func TestColdReader_UncheckedIndexPackIsCorrupt(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = cr.Close() })
 
+	before := stores.CorruptFileReads()
 	_, _, err = cr.LookupTerms(context.Background(), []Term{contractTerm(payloads[0])}, everyID)
 	require.ErrorIs(t, err, stores.ErrCorrupt)
+	// The events reader's own check counts. Other tests may move the tally.
+	require.Greater(t, stores.CorruptFileReads(), before)
 	// Pin the guard itself: reading a widened record as a narrow one also fails,
 	// so a bare ErrCorrupt assertion would survive the guard's removal.
 	require.Contains(t, err.Error(), "built without a record checksum")
@@ -1017,4 +1080,43 @@ func TestColdReader_RejectsMismatchedBuildStamp(t *testing.T) {
 			})
 		}
 	}
+}
+
+// A truncated index.hash is damage: the lookup returns stores.ErrCorrupt and
+// counts, and it is not a missing file.
+func TestColdReader_TruncatedIndexHashIsCorrupt(t *testing.T) {
+	const chunkID = chunk.ID(0)
+	dir, payloads := buildColdFixture(t, chunkID, 4, 1)
+	hashPath := filepath.Join(dir, IndexHashName(chunkID))
+	b, err := os.ReadFile(hashPath)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(hashPath, b[:len(b)/2], 0o600))
+
+	missing, corrupt := MissingFileOpens(), stores.CorruptFileReads()
+	cr, err := OpenColdReader(chunkID, ColdDirs{Data: dir, Index: dir}, ColdReaderOptions{})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = cr.Close() })
+
+	_, _, err = cr.LookupTerms(context.Background(), []Term{contractTerm(payloads[0])}, everyID)
+	require.ErrorIs(t, err, stores.ErrCorrupt)
+	assert.Equal(t, missing, MissingFileOpens())
+	assert.Greater(t, stores.CorruptFileReads(), corrupt)
+}
+
+// A payload that passed its record checksum but does not decode is bad
+// content, so it counts. An unknown version is an upgrade problem.
+func TestColdPayloadErr(t *testing.T) {
+	require.NoError(t, coldPayloadErr(nil))
+
+	before := stores.CorruptFileReads()
+	version := fmt.Errorf("%w: 0x09", ErrUnknownPayloadVersion)
+	require.NotErrorIs(t, coldPayloadErr(version), stores.ErrCorrupt)
+	require.Equal(t, before, stores.CorruptFileReads())
+
+	for _, cause := range []error{ErrShortPayloadBuffer, ErrPayloadLengthMismatch} {
+		err := coldPayloadErr(cause)
+		require.ErrorIs(t, err, stores.ErrCorrupt)
+		require.ErrorIs(t, err, cause)
+	}
+	require.Equal(t, before+2, stores.CorruptFileReads())
 }

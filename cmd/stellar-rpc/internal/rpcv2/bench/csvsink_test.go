@@ -146,12 +146,10 @@ func TestCSVSinkLastCommitted(t *testing.T) {
 	assert.EqualValues(t, 42, sink.lastCommittedSeq())
 
 	// No schedule attached, so LastCommitted records no pace_lag row.
-	sink.RetentionFloor(7)
-	sink.ChunkBoundary()
 	sink.LiveHotChunks(3)
-	sink.BackfillPass(10)
-	sink.Discard(1, 10)
-	sink.Prune(2, 10)
+	sink.ChunksRemaining(2)
+	sink.TxHashIndexesRemaining(1)
+	sink.FailedDeletions(1)
 	written, err := sink.writeCSVs(t.TempDir())
 	require.NoError(t, err)
 	assert.Empty(t, written)

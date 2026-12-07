@@ -27,6 +27,16 @@ func TestConfigPins(t *testing.T) {
 	require.Equal(t, uint32(2), el)
 }
 
+func TestPublishHotChunkCount_CountsEveryHotKey(t *testing.T) {
+	cat, _ := testCatalog(t)
+	require.NoError(t, cat.PutHotTransient(3))
+	require.NoError(t, cat.FlipHotReady(5))
+
+	got := -1
+	require.NoError(t, cat.PublishHotChunkCount(func(count int) { got = count }))
+	require.Equal(t, 2, got, "value-blind: a transient key is still a DB on disk")
+}
+
 // ---------------------------------------------------------------------------
 // Scans: HotChunkKeys (value-blind) vs ReadyHotChunkKeys (ready-only).
 // ---------------------------------------------------------------------------

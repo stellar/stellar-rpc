@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 
@@ -11,16 +12,17 @@ import (
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/observability"
 )
 
-type failedDestroyCounter struct {
+// failedDeletionsGauge records every value the failed-deletions gauge was set to.
+type failedDeletionsGauge struct {
 	observability.NopMetrics
 
-	failed int
+	set []int
 }
 
-func (c *failedDestroyCounter) FailedDestroy() { c.failed++ }
+func (g *failedDeletionsGauge) FailedDeletions(n int) { g.set = append(g.set, n) }
 
-func TestDestroyAll_CountsFailedDestroys(t *testing.T) {
-	metrics := &failedDestroyCounter{}
+func TestDestroyAll_PublishesFailedDeletions(t *testing.T) {
+	metrics := &failedDeletionsGauge{}
 	cfg := Config{ExecConfig: backfill.ExecConfig{Logger: silentLogger(), Metrics: metrics}}
 
 	p := &pendingDeletions{}
@@ -29,5 +31,29 @@ func TestDestroyAll_CountsFailedDestroys(t *testing.T) {
 	p.add("also stuck", func() error { return errors.New("unlink failed") })
 	p.destroyAll(context.Background(), cfg)
 
-	assert.Equal(t, 2, metrics.failed)
+	// A later run with nothing to delete must clear the gauge, or one bad run
+	// would read as failing forever.
+	(&pendingDeletions{}).destroyAll(context.Background(), cfg)
+
+	assert.Equal(t, []int{2, 0}, metrics.set)
+}
+
+// A shutdown during the grace wait runs no destroy, so it must not publish a
+// count: zero would read as "every deletion succeeded".
+func TestDestroyAll_ShutdownMidGraceLeavesGauge(t *testing.T) {
+	metrics := &failedDeletionsGauge{}
+	cfg := Config{
+		ExecConfig: backfill.ExecConfig{Logger: silentLogger(), Metrics: metrics},
+		Grace:      time.Hour,
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	ran := false
+	p := &pendingDeletions{}
+	p.add("never runs", func() error { ran = true; return nil })
+	p.destroyAll(ctx, cfg)
+
+	assert.False(t, ran, "a canceled grace wait skips the destroys")
+	assert.Empty(t, metrics.set)
 }

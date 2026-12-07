@@ -200,6 +200,7 @@ func runIngestionLoop(ctx context.Context, cfg ingestionLoopConfig) error {
 		// committed ledger (mid-chunk included), one atomic gauge set per ledger.
 		// The tick must not touch it — its chunk-aligned value would regress it.
 		metrics.LastCommitted(seq)
+		metrics.LastCommittedCloseTime(res.CloseTime)
 
 		// Advance the served latest ledger last, once the ledger is fully
 		// queryable: IngestLedger completes the in-memory events apply before
@@ -240,8 +241,12 @@ func runIngestionLoop(ctx context.Context, cfg ingestionLoopConfig) error {
 			cfg.Registry.PublishHandle(next, nextDB)
 			cfg.Boundary.Publish()
 
-			// Boundary observability (the woken tick reports the freeze/discard/prune).
-			metrics.ChunkBoundary()
+			// Count the hot DBs here, not only at the end of the lifecycle run:
+			// the completed chunk's DB stays until that run deletes it, so a run
+			// that hangs must show as a count that does not come back down.
+			if herr := cfg.Catalog.PublishHotChunkCount(metrics.LiveHotChunks); herr != nil {
+				cfg.Logger.WithError(herr).Warn("read hot chunk keys at chunk boundary; hot-chunk gauge not updated")
+			}
 			cfg.Logger.WithField("closed_chunk", closed.String()).
 				WithField("next_chunk", next.String()).
 				WithField("last_ledger", seq).

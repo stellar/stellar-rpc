@@ -118,22 +118,20 @@ func (s *e2eStream) RawLedgers(
 	}
 }
 
-// e2eMetrics is a concurrency-safe observability.Metrics that records the
-// lifecycle signals this test waits on.
+// e2eMetrics is a concurrency-safe observability.Metrics that counts the freeze
+// stages the daemon ran and how often it set the close-time gauge.
 type e2eMetrics struct {
 	observability.NopMetrics
 
-	mu         sync.Mutex
-	boundaries int
-	freezes    int
-	discarded  int
-	pruned     int
+	mu            sync.Mutex
+	freezes       int
+	closeTimeSets int
 }
 
-func (m *e2eMetrics) ChunkBoundary() {
+func (m *e2eMetrics) LastCommittedCloseTime(int64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.boundaries++
+	m.closeTimeSets++
 }
 
 func (m *e2eMetrics) Freeze(time.Duration) {
@@ -142,40 +140,16 @@ func (m *e2eMetrics) Freeze(time.Duration) {
 	m.freezes++
 }
 
-func (m *e2eMetrics) Discard(count int, _ time.Duration) {
+func (m *e2eMetrics) closeTimeSetCount() int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.discarded += count
-}
-
-func (m *e2eMetrics) Prune(count int, _ time.Duration) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.pruned += count
-}
-
-func (m *e2eMetrics) boundaryCount() int {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.boundaries
+	return m.closeTimeSets
 }
 
 func (m *e2eMetrics) snapshotFreezeCount() int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.freezes
-}
-
-func (m *e2eMetrics) discardedCount() int {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.discarded
-}
-
-func (m *e2eMetrics) prunedCount() int {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.pruned
 }
 
 // e2eConfigPath writes a daemon TOML for an in-process E2E: genesis floor (no
@@ -344,16 +318,12 @@ func TestE2E_DaemonLifecycle_FirstStartIngestFreezeLookupRestartPrune(t *testing
 		return core.delivered.Load() >= c2First
 	}, 600*time.Second, 200*time.Millisecond, "ingestion must cross both boundaries into chunk 2")
 
-	require.Eventually(t, func() bool {
-		return metrics.discardedCount() >= 2
-	}, 60*time.Second, 50*time.Millisecond, "the boundary ticks must freeze+fold+discard chunks 0 and 1")
-
-	// discardedCount rises when the stage DEMOTES a chunk; the destroy that removes
-	// its hot DB and key is deferred to end-of-run (after the grace wait), and a
-	// shutdown mid-grace skips it (the demoted keys would then persist for the
-	// next run). Wait for both hot DB directories to be gone — proof the destroys
-	// ran — BEFORE shutting the daemon down, as the prune step does with the
-	// index file.
+	// The boundary ticks must freeze+fold+discard chunks 0 and 1. The discard
+	// stage only DEMOTES a chunk; the destroy that removes its hot DB and key is
+	// deferred to end-of-run (after the grace wait), and a shutdown mid-grace
+	// skips it (the demoted keys would then persist for the next run). Wait for
+	// both hot DB directories to be gone — proof the destroys ran — BEFORE
+	// shutting the daemon down, as the prune step does with the index file.
 	hotLayout := config.NewLayoutFromPaths(
 		config.Config{Storage: config.StorageConfig{DataPath: dataDir}}.WithDefaults().ResolvePaths())
 	require.Eventually(t, func() bool {
@@ -365,7 +335,7 @@ func TestE2E_DaemonLifecycle_FirstStartIngestFreezeLookupRestartPrune(t *testing
 			}
 		}
 		return true
-	}, 60*time.Second, 50*time.Millisecond, "chunks 0 and 1 hot DBs are destroyed while the daemon runs")
+	}, 120*time.Second, 50*time.Millisecond, "chunks 0 and 1 hot DBs are destroyed while the daemon runs")
 
 	require.GreaterOrEqual(t, served.Load(), int32(1), "reads were served")
 	require.Equal(t, c0First, core.fromSeen.Load(),
@@ -415,8 +385,7 @@ func TestE2E_DaemonLifecycle_FirstStartIngestFreezeLookupRestartPrune(t *testing
 	require.ErrorIs(t, missErr, stores.ErrNotFound, "an uncommitted hash misses the cold index")
 	require.NoError(t, coldReader.Close())
 
-	// Observability: the daemon emitted the boundary + freeze phase signals.
-	assert.GreaterOrEqual(t, metrics.boundaryCount(), 1, "at least one chunk boundary was signaled")
+	// Observability: the daemon reported the freeze stage.
 	assert.GreaterOrEqual(t, metrics.snapshotFreezeCount(), 1, "at least one freeze stage ran")
 
 	// =====================================================================
@@ -459,7 +428,8 @@ func TestE2E_DaemonLifecycle_FirstStartIngestFreezeLookupRestartPrune(t *testing
 	closePost() // release the inspection catalog handle before the daemon reopens it
 	core.opens.Store(0)
 	core.fromSeen.Store(0)
-	cancel2, done2 := runDaemonInBackground(t, cfgPath, core, &served, &e2eMetrics{})
+	restartMetrics := &e2eMetrics{}
+	cancel2, done2 := runDaemonInBackground(t, cfgPath, core, &served, restartMetrics)
 
 	require.Eventually(t, func() bool { return core.opens.Load() >= 1 }, 30*time.Second, 20*time.Millisecond,
 		"the restarted daemon re-opened captive core")
@@ -469,6 +439,9 @@ func TestE2E_DaemonLifecycle_FirstStartIngestFreezeLookupRestartPrune(t *testing
 	wantResume := lastCommittedBeforeRestart + 1
 	assert.Equal(t, wantResume, core.fromSeen.Load(),
 		"restart streams from the re-derived last-committed+1 — the durable frontier, re-derived not stored, no gap")
+	// The close-time gauge is seeded from the stored tip when serving opens, so
+	// lag shows before the first live ledger arrives.
+	assert.Positive(t, restartMetrics.closeTimeSetCount(), "the restarted daemon seeded the close-time gauge")
 
 	waitClean(t, cancel2, done2)
 
@@ -481,21 +454,17 @@ func TestE2E_DaemonLifecycle_FirstStartIngestFreezeLookupRestartPrune(t *testing
 	prunedCfg := e2eConfigPath(t, dataDir, 1) // retain ~1 chunk
 	require.FileExists(t, prunedIdxPath, "chunk 0's cold index exists before the prune")
 
-	pruneMetrics := &e2eMetrics{}
-	cancel3, done3 := runDaemonInBackground(t, prunedCfg, core, &served, pruneMetrics)
+	cancel3, done3 := runDaemonInBackground(t, prunedCfg, core, &served, &e2eMetrics{})
 
-	// The prune scan runs on the first lifecycle tick. prunedCount rises when the
-	// stage DEMOTES chunk 0; the destroy is deferred to end-of-run (after the grace
-	// wait). Wait for the on-disk index file to be unlinked — proof the destroy ran
-	// — BEFORE shutting the daemon down: a shutdown mid-grace would skip the destroy
+	// The prune scan runs on the first lifecycle tick. It only DEMOTES chunk 0;
+	// the destroy is deferred to end-of-run (after the grace wait). Wait for the
+	// on-disk index file to be unlinked — proof the scan and the destroy ran —
+	// BEFORE shutting the daemon down: a shutdown mid-grace would skip the destroy
 	// (the demoted keys would then persist for the next run's startup sweep).
-	require.Eventually(t, func() bool {
-		return pruneMetrics.prunedCount() > 0
-	}, 60*time.Second, 50*time.Millisecond, "retention prune scan must sweep chunk 0")
 	require.Eventually(t, func() bool {
 		_, statErr := os.Stat(prunedIdxPath)
 		return os.IsNotExist(statErr)
-	}, 10*time.Second, 50*time.Millisecond, "the pruned cold index file is unlinked while the daemon runs")
+	}, 70*time.Second, 50*time.Millisecond, "the pruned cold index file is unlinked while the daemon runs")
 
 	waitClean(t, cancel3, done3)
 	pruneCat, closePrune := e2eReadCatalog(t, dataDir)

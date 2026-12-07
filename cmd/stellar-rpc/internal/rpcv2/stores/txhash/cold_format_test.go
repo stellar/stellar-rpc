@@ -93,6 +93,13 @@ func TestOpenColdReader_BadMetadataErrors(t *testing.T) {
 			_, err = OpenColdReader(path, fixtureMeta())
 			require.ErrorIs(t, err, ErrInvalidMetadata)
 			require.ErrorContains(t, err, tc.want)
+			// Only a missing version byte is a bad file; a newer version is
+			// an upgrade problem.
+			if tc.opts == nil {
+				require.ErrorIs(t, err, stores.ErrCorrupt)
+			} else {
+				require.NotErrorIs(t, err, stores.ErrCorrupt)
+			}
 		})
 	}
 }
@@ -106,9 +113,11 @@ func TestOpenColdReader_RefusesAnotherIndex(t *testing.T) {
 		"another coverage": otherCoverage, "another first covered ledger": otherFirst,
 	} {
 		t.Run(name, func(t *testing.T) {
+			before := stores.CorruptFileReads()
 			_, err := OpenColdReader(idxPath, want)
 			require.ErrorIs(t, err, stores.ErrCorrupt)
 			require.ErrorContains(t, err, idxPath)
+			require.Greater(t, stores.CorruptFileReads(), before)
 		})
 	}
 }
@@ -129,6 +138,6 @@ func TestOpenColdReader_WrongPayloadSizeErrors(t *testing.T) {
 	require.NoError(t, sb.Close())
 
 	_, err = OpenColdReader(path, ColdMetadata{MinLedger: 2, MaxLedger: 2, Secret: testSecret()})
-	require.Error(t, err)
+	require.ErrorIs(t, err, stores.ErrCorrupt)
 	assert.Contains(t, err.Error(), "payload size")
 }

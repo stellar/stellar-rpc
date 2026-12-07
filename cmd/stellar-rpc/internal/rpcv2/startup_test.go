@@ -404,6 +404,8 @@ func TestRun_FirstStartServeIngestCleanShutdown(t *testing.T) {
 	tip := &fakeTipBackend{tips: []uint32{chunk.FirstLedgerSeq + 10}} // young: no backfill
 	cfg := startTestConfig(t, cat, tip, core, nil)
 	cfg.ServeReads = countingServeReads(&served)
+	rec := newRecordingMetrics()
+	cfg.Exec.Metrics = rec
 
 	ctx, cancel := context.WithCancel(context.Background())
 	errCh := make(chan error, 1)
@@ -425,6 +427,7 @@ func TestRun_FirstStartServeIngestCleanShutdown(t *testing.T) {
 	require.Equal(t, int32(1), core.openedCount.Load(), "captive core started once")
 	require.Equal(t, uint32(chunk.FirstLedgerSeq), core.resumeSeen(),
 		"resume ledger is genesis on a fresh start (last committed ledger + 1)")
+	assert.Empty(t, rec.closeTimeSeq(), "an empty store has no tip: the close-time gauge stays unset")
 
 	// The resume chunk's hot key is "ready" (opened, boundary never crossed).
 	state, err := cat.HotState(chunk.IDFromLedger(chunk.FirstLedgerSeq))
@@ -640,23 +643,12 @@ func TestWithinOneChunkOfTip(t *testing.T) {
 	}
 }
 
-// retentionFloorLedger emits the floor chunk's first ledger, or the earliest
-// chunk's on a young store (no complete chunk yet).
-func TestRetentionFloorLedger(t *testing.T) {
-	ret := geometry.NewRetention(5, chunk.ID(3)) // retain 5 chunks, earliest chunk 3
-	// A complete chunk 100 ⇒ sliding floor 96 (above the earliest).
-	assert.Equal(t, chunk.ID(96).FirstLedger(), retentionFloorLedger(ret, chunk.ID(100).LastLedger()))
-	// Young store, nothing complete ⇒ the earliest chunk, not a sliding floor.
-	assert.Equal(t, chunk.ID(3).FirstLedger(), retentionFloorLedger(ret, preGenesisLedger))
-}
-
 // ---------------------------------------------------------------------------
 // backfill observability.
 // ---------------------------------------------------------------------------
 
-// A multi-chunk backfill reports a BackfillPass and refreshes the last-committed
-// (+ retention-floor) gauge.
-func TestBackfill_ReportsPassAndProgress(t *testing.T) {
+// A multi-chunk backfill refreshes the last-committed gauge at the end of its pass.
+func TestBackfill_ReportsProgress(t *testing.T) {
 	cat, _ := testCatalog(t)
 	pinGenesis(t, cat)
 
@@ -670,7 +662,7 @@ func TestBackfill_ReportsPassAndProgress(t *testing.T) {
 	got, err := backfillToTip(context.Background(), start, preGenesisLedger)
 	require.NoError(t, err)
 
-	assert.Positive(t, metrics.backfillPasses, "at least one backfill pass reported")
-	assert.Positive(t, metrics.gaugesSet["last_committed"], "last-committed gauge refreshed during backfill")
+	assert.Equal(t, []uint32{chunk.ID(3).LastLedger()}, metrics.lastCommittedSeq(),
+		"last-committed gauge refreshed at the end of the pass")
 	assert.Equal(t, chunk.ID(3).LastLedger(), got, "lastCommitted advanced to the backfilled range end")
 }

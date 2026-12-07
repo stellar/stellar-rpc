@@ -7,7 +7,11 @@
 // call.
 package stores
 
-import "errors"
+import (
+	"errors"
+
+	"github.com/stellar/streamhash"
+)
 
 // ErrNotFound — read-side miss sentinel. Returned by Get methods
 // when a key is absent. Per-domain stores wrap this verbatim;
@@ -40,3 +44,13 @@ var ErrCorrupt = errors.New("stores: data corrupt")
 // miss within the store's coverage; ErrOutOfRange signals "you
 // asked for something outside what this store holds."
 var ErrOutOfRange = errors.New("stores: out of range")
+
+// IsDamagedIndex reports whether err is streamhash's signal for a damaged
+// index file. An unsupported version is not damage: it is an upgrade problem,
+// the same rule as ErrUnsupportedVersion.
+func IsDamagedIndex(err error) bool {
+	return errors.Is(err, streamhash.ErrInvalidMagic) ||
+		errors.Is(err, streamhash.ErrChecksumFailed) ||
+		errors.Is(err, streamhash.ErrTruncatedFile) ||
+		errors.Is(err, streamhash.ErrCorruptedIndex)
+}

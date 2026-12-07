@@ -30,8 +30,7 @@ type IndexBuild struct {
 type BuildConfig struct {
 	Catalog *catalog.Catalog
 	Logger  *supportlog.Entry
-
-	// Metrics meters the eager post-build sweep (Prune); nil ⇒ Nop via MetricsOrNop.
+	// Metrics gets the time of each index build that commits; nil ⇒ no-op.
 	Metrics observability.Metrics
 
 	// Workers is each index build's worker count; 0 takes BuildColdIndex's
@@ -66,6 +65,7 @@ func buildTxhashIndex(ctx context.Context, w geometry.TxHashIndexID, lo, hi chun
 	}
 	cat := cfg.Catalog
 	layout := cat.Layout()
+	start := time.Now()
 
 	// Skip first, before the precondition: a finalized window's .bin inputs are
 	// already swept, so demanding them frozen would wrongly fail a re-schedule.
@@ -122,6 +122,9 @@ func buildTxhashIndex(ctx context.Context, w geometry.TxHashIndexID, lo, hi chun
 	if cerr := cat.CommitTxHashIndex(cov); cerr != nil {
 		return fmt.Errorf("buildTxhashIndex commit window %s coverage [%s,%s]: %w", w, lo, hi, cerr)
 	}
+	// Only a build that commits reports a time: a retry that skips the build
+	// and repeats the sweep must not replace it.
+	observability.MetricsOrNop(cfg.Metrics).Rebuild(time.Since(start))
 	return nil
 }
 
@@ -147,7 +150,6 @@ func buildThenSweep(ctx context.Context, b IndexBuild, cfg BuildConfig) error {
 
 	// Eager sweep: reclaim the demoted .bin inputs the fresh terminal .idx
 	// supersedes.
-	sweepStart := time.Now()
 	demoted, err := demotedTxhashRefs(cat, b.Index)
 	if err != nil {
 		return err
@@ -155,9 +157,6 @@ func buildThenSweep(ctx context.Context, b IndexBuild, cfg BuildConfig) error {
 	if serr := cat.SweepChunkArtifacts(demoted); serr != nil {
 		return fmt.Errorf("buildThenSweep sweep demoted inputs window %s: %w", b.Index, serr)
 	}
-
-	// Meter the sweep on the success path only — a mid-sweep failure aborts the plan.
-	observability.MetricsOrNop(cfg.Metrics).Prune(len(demoted), time.Since(sweepStart))
 	return nil
 }
 
