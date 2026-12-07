@@ -346,7 +346,7 @@ func TestColdReader_EmptyIndexOverNonEmptyPackErrors(t *testing.T) {
 
 	// The mismatch must surface as an error, not a clean miss (nil, no error).
 	_, _, lerr := cr.LookupKeys(context.Background(), []TermKey{contractTermKey(payloads[0])}, everyID)
-	require.Error(t, lerr, "a mispaired empty index must error, not miss silently (nil bitmap)")
+	require.ErrorIs(t, lerr, stores.ErrCorrupt, "a mispaired empty index must error, not miss silently (nil bitmap)")
 	assert.Contains(t, lerr.Error(), "holds zero terms")
 }
 
@@ -846,6 +846,7 @@ func TestColdReader_RejectsWrongFormatEventsPack(t *testing.T) {
 	t.Cleanup(func() { _ = cr.Close() })
 
 	_, err = cr.EventCount()
+	require.ErrorIs(t, err, stores.ErrCorrupt)
 	require.ErrorContains(t, err, "expected format")
 }
 
@@ -861,6 +862,7 @@ func TestColdReader_RejectsWrongFormatIndexPack(t *testing.T) {
 	t.Cleanup(func() { _ = cr.Close() })
 
 	_, _, err = cr.LookupKeys(context.Background(), []TermKey{contractTermKey(payloads[0])}, everyID)
+	require.ErrorIs(t, err, stores.ErrCorrupt)
 	require.ErrorContains(t, err, "expected format")
 }
 
@@ -890,6 +892,7 @@ func TestColdReader_RejectsMispairedOffsets(t *testing.T) {
 	t.Cleanup(func() { _ = cr.Close() })
 
 	_, err = cr.EventCount()
+	require.ErrorIs(t, err, stores.ErrCorrupt)
 	require.ErrorContains(t, err, "mispaired offsets")
 }
 
@@ -1014,8 +1017,11 @@ func TestColdReader_UncheckedIndexPackIsCorrupt(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = cr.Close() })
 
+	before := stores.CorruptFileReads()
 	_, _, err = cr.LookupKeys(context.Background(), []TermKey{contractTermKey(payloads[0])}, everyID)
 	require.ErrorIs(t, err, stores.ErrCorrupt)
+	// The events reader's own check counts. Other tests may move the tally.
+	require.Greater(t, stores.CorruptFileReads(), before)
 	// Pin the guard itself: reading a widened record as a narrow one also fails,
 	// so a bare ErrCorrupt assertion would survive the guard's removal.
 	require.Contains(t, err.Error(), "built without a record checksum")

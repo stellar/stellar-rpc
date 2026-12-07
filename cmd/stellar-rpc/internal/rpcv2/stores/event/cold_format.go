@@ -226,20 +226,20 @@ func (l indexLayout) slabsIn(window IDRange) (int, int, IDRange) {
 func (l indexLayout) check(path string, keys uint64, count uint32) error {
 	rows := uint64(len(l.rows) / indexRowLen)
 	if rows > 0 && (l.slabs == 0 || l.slabs > 1<<(32-indexSlabShift)) {
-		return fmt.Errorf("%w: events: %s splits %d terms over %d slabs", stores.ErrCorrupt, path, rows, l.slabs)
+		return stores.Corruptf("events: %s splits %d terms over %d slabs", path, rows, l.slabs)
 	}
 	if want := keys + rows*(uint64(l.slabs)-1); uint64(count) != want {
-		return fmt.Errorf(
-			"%w: events: index pair mismatch at %s: index.pack holds %d entries, but index.hash holds %d keys "+
+		return stores.Corruptf(
+			"events: index pair mismatch at %s: index.pack holds %d entries, but index.hash holds %d keys "+
 				"and the app data splits %d terms over %d slabs (mispaired artifacts)",
-			stores.ErrCorrupt, path, count, keys, rows, l.slabs)
+			path, count, keys, rows, l.slabs)
 	}
 	next := uint64(0)
 	for i := range l.rows.count() {
 		slot := uint64(l.rows.slot(i))
 		if slot < next || slot >= keys {
-			return fmt.Errorf("%w: events: %s split row %d names slot %d, want one in [%d, %d)",
-				stores.ErrCorrupt, path, i, slot, next, keys)
+			return stores.Corruptf("events: %s split row %d names slot %d, want one in [%d, %d)",
+				path, i, slot, next, keys)
 		}
 		next = slot + 1
 	}
@@ -262,8 +262,9 @@ func decodeIndexAppData(data []byte) (uint16, uint64, indexLayout, error) {
 		return 0, 0, indexLayout{}, fmt.Errorf("events: index.pack build stamp: %w", err)
 	}
 	if len(data) < indexAppDataLen || (len(data)-indexAppDataLen)%indexRowLen != 0 {
-		return 0, 0, indexLayout{}, fmt.Errorf("%w: events: index.pack app data is %d bytes, want %d and %d per split term",
-			stores.ErrCorrupt, len(data), indexAppDataLen, indexRowLen)
+		return 0, 0, indexLayout{}, stores.Corruptf(
+			"events: index.pack app data is %d bytes, want %d and %d per split term",
+			len(data), indexAppDataLen, indexRowLen)
 	}
 	layout := indexLayout{slabs: binary.BigEndian.Uint32(data[11:15]), rows: data[indexAppDataLen:]}
 	return binary.BigEndian.Uint16(data[1:3]), binary.BigEndian.Uint64(data[3:11]), layout, nil

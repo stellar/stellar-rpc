@@ -209,7 +209,7 @@ func OpenColdReader(chunkID chunk.ID, dirs ColdDirs, opts ColdReaderOptions) (*C
 			return indexLayout{}, fmt.Errorf("events: open %s: %w", indexPackPath, terr)
 		}
 		if tr.Format != indexPackFormat {
-			return indexLayout{}, fmt.Errorf("events: %s: expected format %#x, got %#x (mis-pointed or foreign pack)",
+			return indexLayout{}, stores.Corruptf("events: %s: expected format %#x, got %#x (mis-pointed or foreign pack)",
 				indexPackPath, indexPackFormat, tr.Format)
 		}
 		// Serving an index whose bitmaps are unchecked is the silent-wrong-answer
@@ -217,8 +217,7 @@ func OpenColdReader(chunkID chunk.ID, dirs ColdDirs, opts ColdReaderOptions) (*C
 		// stores.ErrCorrupt for the same reason a failed checksum is: the artifact
 		// cannot answer queries and has to be rebuilt.
 		if !tr.HasRecordChecksum {
-			return indexLayout{}, fmt.Errorf("%w: %s: built without a record checksum (stale build)",
-				stores.ErrCorrupt, indexPackPath)
+			return indexLayout{}, stores.Corruptf("%s: built without a record checksum (stale build)", indexPackPath)
 		}
 		layout, err := loadIndexLayout(indexPackPath, c.index)
 		if err != nil {
@@ -233,7 +232,7 @@ func OpenColdReader(chunkID chunk.ID, dirs ColdDirs, opts ColdReaderOptions) (*C
 				return indexLayout{}, fmt.Errorf("events: validate empty index for chunk %s: %w", c.chunkID, merr)
 			}
 			if m.count != 0 {
-				return indexLayout{}, fmt.Errorf(
+				return indexLayout{}, stores.Corruptf(
 					"events: %s holds zero terms but events.pack holds %d events for chunk %s (torn or mispaired index)",
 					indexHashPath, m.count, c.chunkID)
 			}
@@ -255,7 +254,7 @@ func OpenColdReader(chunkID chunk.ID, dirs ColdDirs, opts ColdReaderOptions) (*C
 			return indexLayout{}, fmt.Errorf("events: validate index for chunk %s: %w", c.chunkID, merr)
 		}
 		if m.count == 0 {
-			return indexLayout{}, fmt.Errorf(
+			return indexLayout{}, stores.Corruptf(
 				"events: %s holds %d terms but events.pack is eventless for chunk %s (mispaired index)",
 				indexHashPath, idx.numKeys(), c.chunkID)
 		}
@@ -357,15 +356,14 @@ type entryRead struct {
 // outlives the ReadItems callback.
 func decodeWholeEntry(entry []byte, rd entryRead) (*roaring.Bitmap, error) {
 	if len(entry) < IndexRecordFingerprintLen {
-		return nil, fmt.Errorf("%w: events: index.pack entry %d truncated (%d bytes)",
-			stores.ErrCorrupt, rd.pos, len(entry))
+		return nil, stores.Corruptf("events: index.pack entry %d truncated (%d bytes)", rd.pos, len(entry))
 	}
 	if !bytes.Equal(entry[:IndexRecordFingerprintLen], rd.fp[:]) {
 		return nil, nil //nolint:nilnil // not-found signaled by nil bitmap, no error
 	}
 	bm := roaring.New()
 	if err := bm.UnmarshalBinary(entry[IndexRecordFingerprintLen:]); err != nil {
-		return nil, fmt.Errorf("%w: events: unmarshal index.pack entry %d: %w", stores.ErrCorrupt, rd.pos, err)
+		return nil, stores.Corruptf("events: unmarshal index.pack entry %d: %w", rd.pos, err)
 	}
 	return bm, nil
 }
@@ -379,13 +377,13 @@ func decodeSlabEntry(entry []byte, rd entryRead) (*roaring.Bitmap, error) {
 	}
 	bm := roaring.New()
 	if err := bm.UnmarshalBinary(entry); err != nil {
-		return nil, fmt.Errorf("%w: events: unmarshal index.pack entry %d: %w", stores.ErrCorrupt, rd.pos, err)
+		return nil, stores.Corruptf("events: unmarshal index.pack entry %d: %w", rd.pos, err)
 	}
 	// Stats before Minimum: UnmarshalBinary accepts a run container with no
 	// runs, which Minimum would index.
 	if st := bm.Stats(); st.Containers != 1 || st.Cardinality == 0 || int(bm.Minimum()>>indexSlabShift) != rd.slab {
-		return nil, fmt.Errorf("%w: events: index.pack entry %d is not one container of slab %d's ids",
-			stores.ErrCorrupt, rd.pos, rd.slab)
+		return nil, stores.Corruptf("events: index.pack entry %d is not one container of slab %d's ids",
+			rd.pos, rd.slab)
 	}
 	return bm, nil
 }
@@ -668,7 +666,7 @@ func (c *ColdReader) loadMeta(eventsPath string) (coldMeta, error) {
 	// mis-pointed pack fails at open, not mid-query with an opaque
 	// zstd error (the ledger store does the same).
 	if tr.Format != eventsPackFormat {
-		return coldMeta{}, fmt.Errorf("events: %s: expected format %#x, got %#x (mis-pointed or foreign pack)",
+		return coldMeta{}, stores.Corruptf("events: %s: expected format %#x, got %#x (mis-pointed or foreign pack)",
 			eventsPath, eventsPackFormat, tr.Format)
 	}
 	total := tr.TotalItems
@@ -678,7 +676,12 @@ func (c *ColdReader) loadMeta(eventsPath string) (coldMeta, error) {
 	}
 	offsets, err := decodeLedgerOffsets(appData)
 	if err != nil {
-		return coldMeta{}, fmt.Errorf("events: decode offsets from %s: %w", eventsPath, err)
+		// An unknown version is an upgrade problem, not damage (see
+		// stores.CheckBlobVersion), so it is not a corruption error.
+		if stores.CheckBlobVersion(appData, ledgerOffsetsFormatVersion) != nil {
+			return coldMeta{}, fmt.Errorf("events: decode offsets from %s: %w", eventsPath, err)
+		}
+		return coldMeta{}, stores.Corruptf("events: decode offsets from %s: %w", eventsPath, err)
 	}
 	// Cross-check that the file's contents agree with the chunkID
 	// composed into its path. A mismatch means the orchestrator
@@ -686,14 +689,15 @@ func (c *ColdReader) loadMeta(eventsPath string) (coldMeta, error) {
 	// bucket-rename gone wrong) — without this guard we'd silently
 	// serve another chunk's data under this chunk's identity.
 	if got := chunk.IDFromLedger(offsets.StartLedger()); got != c.chunkID {
-		return coldMeta{}, fmt.Errorf("events: chunk-ID mismatch in %s: path says %s, contents start at ledger %d (chunk %s)",
+		return coldMeta{}, stores.Corruptf(
+			"events: chunk-ID mismatch in %s: path says %s, contents start at ledger %d (chunk %s)",
 			eventsPath, c.chunkID, offsets.StartLedger(), got)
 	}
 	// The offsets blob's cumulative total must equal the pack's item
 	// count — a mispaired blob (right chunk ID, wrong build) silently
 	// clips tail events off every per-ledger range.
 	if offsets.TotalEvents() != total {
-		return coldMeta{}, fmt.Errorf(
+		return coldMeta{}, stores.Corruptf(
 			"events: %s: offsets blob sums to %d events but the pack holds %d (mispaired offsets)",
 			eventsPath, offsets.TotalEvents(), total)
 	}

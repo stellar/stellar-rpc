@@ -80,12 +80,12 @@ func TestPrometheusMetrics_RegistersAndRecords(t *testing.T) {
 	m.Freeze(100 * time.Millisecond) // not exported
 
 	values := gather(t, reg)
-	// Five integrity reasons read process-wide tallies, which other tests in
+	// Six integrity reasons read process-wide tallies, which other tests in
 	// this binary may move: pin that they are exported, not their values.
 	const integrity = "test_ns_storage_integrity_errors_total"
 	for _, reason := range []string{
 		reasonChunkUnavailable, reasonLedgerFileMissing, reasonEventsFileMissing,
-		reasonTxHashIndexFileMissing, reasonHotStoreClosed,
+		reasonTxHashIndexFileMissing, reasonFileCorrupt, reasonHotStoreClosed,
 	} {
 		series := integrity + "{" + reason + "}"
 		require.Contains(t, values, series, "every reason is exported, zero included")

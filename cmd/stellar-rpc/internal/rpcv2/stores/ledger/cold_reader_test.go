@@ -199,9 +199,12 @@ func TestColdReader_RejectsWrongAppDataSize(t *testing.T) {
 			c, err := OpenColdReader(path)
 			require.NoError(t, err)
 			t.Cleanup(func() { _ = c.Close() })
+			before := stores.CorruptFileReads()
 			_, err = c.LastSeq()
-			require.Error(t, err)
+			require.ErrorIs(t, err, stores.ErrCorrupt)
 			assert.Contains(t, err.Error(), "AppData")
+			// The pack itself is valid: the count comes from the header check.
+			assert.Greater(t, stores.CorruptFileReads(), before)
 		})
 	}
 }
@@ -224,6 +227,7 @@ func TestColdReader_RejectsNewerAppDataVersion(t *testing.T) {
 	_, err = c.LastSeq()
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "written by a newer stellar-rpc")
+	require.NotErrorIs(t, err, stores.ErrCorrupt, "an unknown version is an upgrade problem, not damage")
 }
 
 func TestColdReader_RejectsWrongFormat(t *testing.T) {
@@ -240,7 +244,7 @@ func TestColdReader_RejectsWrongFormat(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = c.Close() })
 	_, err = c.LastSeq()
-	require.Error(t, err)
+	require.ErrorIs(t, err, stores.ErrCorrupt)
 	assert.Contains(t, err.Error(), "format")
 }
 
@@ -276,7 +280,7 @@ func TestColdReader_LastSeqOverflowRejected(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = c.Close() })
 	_, err = c.LastSeq()
-	require.Error(t, err)
+	require.ErrorIs(t, err, stores.ErrCorrupt)
 	assert.Contains(t, err.Error(), "overflows")
 }
 

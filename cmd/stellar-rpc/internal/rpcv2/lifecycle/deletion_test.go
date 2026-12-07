@@ -38,22 +38,6 @@ func TestDestroyAll_PublishesFailedDeletions(t *testing.T) {
 	assert.Equal(t, []int{2, 0}, metrics.set)
 }
 
-// A run whose scan or demote failed may lack the deletion that failed last
-// run, so with no failure of its own it must not clear the gauge. A failure it
-// did see is still published.
-func TestDestroyAll_IncompleteRunDoesNotClearGauge(t *testing.T) {
-	metrics := &failedDeletionsGauge{}
-	cfg := Config{ExecConfig: backfill.ExecConfig{Logger: silentLogger(), Metrics: metrics}}
-
-	(&pendingDeletions{incomplete: true}).destroyAll(context.Background(), cfg)
-	assert.Empty(t, metrics.set, "nothing queued and nothing proved")
-
-	p := &pendingDeletions{incomplete: true}
-	p.add("stuck handle", func() error { return errReaderInFlight })
-	p.destroyAll(context.Background(), cfg)
-	assert.Equal(t, []int{1}, metrics.set)
-}
-
 // A shutdown during the grace wait runs no destroy, so it must not publish a
 // count: zero would read as "every deletion succeeded".
 func TestDestroyAll_ShutdownMidGraceLeavesGauge(t *testing.T) {

@@ -173,20 +173,6 @@ func TestRunLifecycleTick_LiveHotChunksKeepsBusyHandle(t *testing.T) {
 	assert.Equal(t, []int{1}, rec.failedDeletions, "the busy destroy is the run's one failed deletion")
 }
 
-// A run whose scans fail queues no deletion, so its "0 failed" proves nothing:
-// it must leave the failed-deletions gauge alone.
-func TestRunLifecycleTick_FailedScanDoesNotSetFailedDeletions(t *testing.T) {
-	cat, _ := smallTxHashIndexCatalog(t, 1)
-	cfg := lifecycleTestConfig(t, cat, 0)
-	rec := &tickMetricsRecorder{}
-	cfg.Metrics = rec
-
-	require.NoError(t, cat.Close()) // every catalog read of the scans now fails
-	require.Error(t, runLifecycle(context.Background(), cfg, cat, chunk.ID(0)))
-
-	assert.Empty(t, rec.failedDeletions, "an incomplete run does not publish its failure count")
-}
-
 // ---------------------------------------------------------------------------
 // End-to-end tick harness: real catalog + real hotchunk DBs.
 // ---------------------------------------------------------------------------

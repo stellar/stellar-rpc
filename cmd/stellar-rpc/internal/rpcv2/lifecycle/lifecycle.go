@@ -166,7 +166,6 @@ func runLifecycle(ctx context.Context, cfg Config, cat *catalog.Catalog, lastChu
 	// Stage 2 — discard scan. Demote each eligible hot chunk (unpublish its handle,
 	// mark it transient) and collect it in pending for destruction at end of run.
 	var pending pendingDeletions
-	errsBeforeScans := len(errs)
 	discardChunks, err := eligibleDiscardChunks(cat, floor, lastChunk)
 	if err != nil {
 		errs = append(errs, fmt.Errorf("eligible discard chunks: %w", err))
@@ -212,7 +211,6 @@ func runLifecycle(ctx context.Context, cfg Config, cat *catalog.Catalog, lastChu
 	// End of run: destroy everything demoted this run — discarded hot handles and
 	// pruned cold files — after one grace wait (design: wait once, then delete).
 	// Reached even when stages errored, so a failing freeze cannot wedge reclaim.
-	pending.incomplete = len(errs) > errsBeforeScans
 	pending.destroyAll(ctx, cfg)
 
 	// Count hot keys after the destroys. A chunk whose destroy was skipped

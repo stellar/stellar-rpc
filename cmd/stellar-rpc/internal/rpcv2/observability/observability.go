@@ -9,6 +9,7 @@ import (
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/chunk"
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/query"
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/rocksdb"
+	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/stores"
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/stores/event"
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/stores/ledger"
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/stores/txhash"
@@ -107,6 +108,7 @@ const (
 	reasonLedgerFileMissing      = "ledgers_file_missing"
 	reasonEventsFileMissing      = "events_file_missing"
 	reasonTxHashIndexFileMissing = "txhash_index_file_missing"
+	reasonFileCorrupt            = "file_corrupt"
 	reasonHotTxIndexMismatch     = "db_txhash_mismatch"
 	reasonHotStoreClosed         = "db_closed"
 )
@@ -167,6 +169,8 @@ func NewPrometheusMetrics(registry *prometheus.Registry, namespace string) *Prom
 				"chunk_unavailable (no store serves a chunk inside the served range), " +
 				"ledgers_file_missing, events_file_missing, txhash_index_file_missing " +
 				"(an immutable file the catalog holds is not on disk), " +
+				"file_corrupt (a ledgers or events file is damaged, truncated, or does not match its chunk or its index; " +
+				"counts each read that finds the damage, so one file can count more than once), " +
 				"db_txhash_mismatch (a hot transaction index names a ledger without the transaction), " +
 				"db_closed (an operation on a hot database that deferred deletion had closed); " +
 				"the three file_missing reasons count each failed open, when a reader opens the file: " +
@@ -174,7 +178,7 @@ func NewPrometheusMetrics(registry *prometheus.Registry, namespace string) *Prom
 			ConstLabels: prometheus.Labels{"reason": reason},
 		}
 	}
-	// Five reasons are tallied as package-level atomics in the store and
+	// Six reasons are tallied as package-level atomics in the store and
 	// routing packages, below any metrics plumbing. CounterFuncs export them.
 	integrityErrorsFunc := func(reason string, read func() uint64) prometheus.CounterFunc {
 		return prometheus.NewCounterFunc(integrityErrors(reason), func() float64 { return float64(read()) })
@@ -198,6 +202,7 @@ func NewPrometheusMetrics(registry *prometheus.Registry, namespace string) *Prom
 		txHashIndexesRemaining: &unsetGauge{gauge: gauge(subsystemIngest, "txhash_indexes_remaining",
 			"transaction hash index builds the current plan has still to finish "+
 				"(one index is a file that finds the ledger of a transaction hash, for a range of chunks); "+
+				"1 for some minutes at each chunk boundary is normal, because each new chunk rebuilds the current index; "+
 				"no value until the first plan of this process, "+
 				"or until startup backfill ends with nothing to build")},
 		txHashIndexLastBuild: &unsetGauge{gauge: gauge(subsystemIngest, "txhash_index_last_build_duration_seconds",
@@ -234,6 +239,7 @@ func NewPrometheusMetrics(registry *prometheus.Registry, namespace string) *Prom
 		integrityErrorsFunc(reasonLedgerFileMissing, ledger.MissingPackOpens),
 		integrityErrorsFunc(reasonEventsFileMissing, event.MissingFileOpens),
 		integrityErrorsFunc(reasonTxHashIndexFileMissing, txhash.MissingIndexOpens),
+		integrityErrorsFunc(reasonFileCorrupt, stores.CorruptFileReads),
 		integrityErrorsFunc(reasonHotStoreClosed, rocksdb.DeferredCloseOps),
 	)
 	return m
