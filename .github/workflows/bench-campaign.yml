@@ -43,11 +43,11 @@ on:
         type: string
         default: ''
       machine:
-        description: 'Box size: 2x = m6id.2xlarge, 8x = c6id.8xlarge'
+        description: 'Box size: 2x = m6id.2xlarge, 8x = c6id.8xlarge; -ebs puts the stores on production gp3 volumes'
         required: false
         type: choice
         default: 2x
-        options: [2x, 8x]
+        options: [2x, 8x, 2x-ebs, 8x-ebs]
       ref:
         description: 'stellar-rpc ref to benchmark (resolved on the box, not here)'
         required: false
@@ -106,6 +106,7 @@ jobs:
       deadline_epoch: ${{ steps.render.outputs.deadline_epoch }}
       render_epoch: ${{ steps.render.outputs.render_epoch }}
       instance_type: ${{ steps.render.outputs.instance_type }}
+      data_volumes: ${{ steps.render.outputs.data_volumes }}
       workers: ${{ steps.render.outputs.workers }}
       self_terminate_minutes: ${{ steps.render.outputs.self_terminate_minutes }}
       campaign_name: ${{ steps.render.outputs.campaign_name }}
@@ -142,6 +143,7 @@ jobs:
           BUDGET_MINUTES: ${{ steps.render.outputs.budget_minutes }}
           DEADLINE_EPOCH: ${{ steps.render.outputs.deadline_epoch }}
           INSTANCE_TYPE: ${{ steps.render.outputs.instance_type }}
+          MACHINE: ${{ inputs.machine }}
           RESOLVED_WORKERS: ${{ steps.render.outputs.workers }}
           PHASE: ${{ inputs.phase }}
           INGEST: ${{ inputs.ingest }}
@@ -161,7 +163,7 @@ jobs:
               "$RUNS" "$RESOLVED_WORKERS" "$HOT_NUM_LEDGERS"
             printf '| stellar-rpc ref | `%s` |\n' "$TARGET_REF"
             printf '| benchmarks ref | `%s` |\n' "$BENCHMARKS_REF"
-            printf '| instance type | %s |\n' "$INSTANCE_TYPE"
+            printf '| machine | %s (%s) |\n' "$MACHINE" "$INSTANCE_TYPE"
             printf '| estimated budget | %dh%02dm |\n' \
               "$((BUDGET_MINUTES / 60))" "$((BUDGET_MINUTES % 60))"
             printf '| deadline (UTC) | %s |\n' "$(date -u -d "@$DEADLINE_EPOCH" +%FT%TZ)"
@@ -176,6 +178,7 @@ jobs:
       instance_id: ${{ steps.launch.outputs.instance_id }}
     env:
       INSTANCE_TYPE: ${{ needs.validate.outputs.instance_type }}
+      DATA_VOLUMES: ${{ needs.validate.outputs.data_volumes }}
       SELF_TERMINATE_MINUTES: ${{ needs.validate.outputs.self_terminate_minutes }}
       BUDGET_MINUTES: ${{ needs.validate.outputs.budget_minutes }}
       CAMPAIGN_NAME: ${{ needs.validate.outputs.campaign_name }}
@@ -233,6 +236,7 @@ jobs:
             echo "export SELF_TERMINATE_MINUTES=$SELF_TERMINATE_MINUTES BUDGET_MINUTES=$BUDGET_MINUTES"
             echo "export BENCH_TOML_B64=\"$BENCH_TOML_B64\""
             echo "export BENCH_REPO_REF=\"$BENCH_REPO_REF\""
+            echo "export DATA_VOLUMES=\"$DATA_VOLUMES\""
             cat "$PERF_EVAL_DIR/bootstrap-common.sh"
             cat "$PERF_EVAL_DIR/bench-campaign/run-campaign.sh"
           } > /tmp/user-data.sh
@@ -264,7 +268,17 @@ jobs:
           # ec2-leg.yml's 22.04 AMI is deliberately not reused here.
           # Root gp3 stays small (toolchain + build clone only) because the
           # datasets, RocksDB and packfiles all live on the NVMe instance store
-          # both machine types carry.
+          # both machine types carry; an -ebs box puts the stores on DATA_VOLUMES.
+          DATA_VOLUME_MAPPINGS=""
+          DEVICE_LETTERS=fghij
+          for VOLUME in $DATA_VOLUMES; do
+            IFS=: read -r _ SIZE_GIB IOPS THROUGHPUT <<< "$VOLUME"
+            DATA_VOLUME_MAPPINGS+=$(printf ',{
+              "DeviceName":"/dev/sd%s",
+              "Ebs":{"VolumeSize":%s,"VolumeType":"gp3","Iops":%s,"Throughput":%s,"DeleteOnTermination":true}
+            }' "${DEVICE_LETTERS:0:1}" "$SIZE_GIB" "$IOPS" "$THROUGHPUT")
+            DEVICE_LETTERS=${DEVICE_LETTERS:1}
+          done
           RUN_INSTANCES_JSON=$(aws ec2 run-instances \
             --image-id ami-052355af2a014bd2c \
             --instance-type "$INSTANCE_TYPE" \
@@ -274,7 +288,7 @@ jobs:
             --block-device-mappings '[{
               "DeviceName":"/dev/sda1",
               "Ebs":{"VolumeSize":50,"VolumeType":"gp3","Iops":3000,"Throughput":125,"DeleteOnTermination":true}
-            }]' \
+            }'"$DATA_VOLUME_MAPPINGS]" \
             --tag-specifications \
               "ResourceType=instance,Tags=[
                 {Key=Name,Value=bench-campaign-$CAMPAIGN_NAME},
@@ -887,7 +901,7 @@ jobs:
           HOT_NUM_LEDGERS: ${{ inputs.hot_num_ledgers }}
           TARGET_REF: ${{ inputs.ref }}
           WORKERS: ${{ needs.validate.outputs.workers }}
-          INSTANCE_TYPE: ${{ needs.validate.outputs.instance_type }}
+          INSTANCE_TYPE: ${{ needs.validate.outputs.instance_type }} (${{ inputs.machine }})
           BUDGET_MINUTES: ${{ needs.validate.outputs.budget_minutes }}
           DEADLINE_EPOCH: ${{ needs.validate.outputs.deadline_epoch }}
           RENDER_EPOCH: ${{ needs.validate.outputs.render_epoch }}

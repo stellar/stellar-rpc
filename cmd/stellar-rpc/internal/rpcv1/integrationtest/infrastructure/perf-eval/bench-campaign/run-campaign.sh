@@ -41,6 +41,22 @@ rm -rf /root/stellar-rpc-benchmarks
 git clone https://github.com/stellar-experimental/stellar-rpc-benchmarks.git /root/stellar-rpc-benchmarks
 git -C /root/stellar-rpc-benchmarks checkout "$BENCH_REPO_REF"
 
+# A 2x-ebs or 8x-ebs box also has the gp3 volumes in DATA_VOLUMES, which the
+# campaign TOML's [storage] table puts the stores on. This Ubuntu image has no
+# udev rule for the requested /dev/sdX names, so each volume is found by its
+# size, which is unique among the box's disks. A new volume reads as zeros, so
+# mkfs skips the zeroing ext4 would otherwise do in the background after mount.
+for volume in ${DATA_VOLUMES:-}; do
+  IFS=: read -r name size_gib _ <<< "$volume"
+  device=$(lsblk -dbnp -o NAME,SIZE,TYPE | awk -v bytes="$((size_gib << 30))" \
+    '$2 == bytes && $3 == "disk" { count++; found = $1 } END { if (count == 1) print found }')
+  [ -n "$device" ] || bail "expected exactly one ${size_gib} GiB disk for /mnt/$name; disks: $(lsblk -dno NAME,SIZE | xargs)"
+  log "mounting $device (${size_gib} GiB) at /mnt/$name"
+  mkfs.ext4 -q -m0 -E assume_storage_prezeroed=1 "$device"
+  mkdir -p "/mnt/$name"
+  mount -o noatime "$device" "/mnt/$name"
+done
+
 # The benchmarks bootstrap is authoritative for this machine: NVMe discovery and
 # mount, the fsync-honesty probe (it exits non-zero on absorbed fsync rather than
 # letting the box produce fiction), the AWS CLI, the pinned Go/Rust, and the

@@ -125,9 +125,20 @@ case "$QUERY" in
   *) die "query must be yes|no, got '$QUERY'" ;;
 esac
 case "$MACHINE" in
-  2x) instance_type=m6id.2xlarge; default_workers=8 ;;
-  8x) instance_type=c6id.8xlarge; default_workers=32 ;;
-  *) die "machine must be 2x|8x, got '$MACHINE'" ;;
+  2x | 2x-ebs) instance_type=m6id.2xlarge; default_workers=8 ;;
+  8x | 8x-ebs) instance_type=c6id.8xlarge; default_workers=32 ;;
+  *) die "machine must be 2x|8x|2x-ebs|8x-ebs, got '$MACHINE'" ;;
+esac
+# 2x-ebs and 8x-ebs are the 2x and 8x boxes with the stores on gp3 volumes laid
+# out like a production node: one volume per data_volumes entry
+# (name:GiB:IOPS:MiB/s), mounted at /mnt/<name>, which the [storage] table
+# below points the stores at. The source packs and results stay on the NVMe
+# instance store, so only the stores' own I/O lands on the volumes. The box
+# tells the volumes apart by size, so the sizes must stay distinct.
+data_volumes=""
+case "$MACHINE" in
+  2x-ebs) data_volumes="small:20:3000:125 hot:300:3000:175 query:400:3000:175 bin:100:3000:125" ;;
+  8x-ebs) data_volumes="small:20:3000:125 hot:300:5000:420 query:400:5500:450 bin:100:8000:390" ;;
 esac
 
 # Phase = the pacing campaign each dataset was generated for. The profile names
@@ -145,6 +156,10 @@ if [ "$PHASE" = 3b ] && [ "$MACHINE" = 2x ]; then
   die "phase 3b does not fit machine=2x (m6id.2xlarge): it needs ~470 GiB of disk" \
     "(214 GiB golden + ~106 GB cold stores + ~150 GB hot DBs at 10k ledgers) against ~441 GiB of NVMe," \
     "and the sac-9000 cold ingest peaks at 41.5 GB RSS against 32 GiB of RAM; dispatch with machine=8x"
+fi
+if [ "$PHASE" = 3b ] && [ "$MACHINE" = 2x-ebs ]; then
+  die "phase 3b does not fit machine=2x-ebs (m6id.2xlarge): the sac-9000 cold ingest peaks at 41.5 GB RSS" \
+    "against 32 GiB of RAM; dispatch with machine=8x-ebs"
 fi
 
 require_uint runs "$RUNS" 1 20
@@ -262,6 +277,13 @@ toml_file="$(mktemp "${TMPDIR:-/tmp}/campaign-XXXXXX")"
   printf 'workers = %s\n' "$workers"
   printf 'hot_num_ledgers = %s\n' "$HOT_NUM_LEDGERS"
   printf 'publish_uri = "%s"\n' "$PUBLISH_URI"
+  if [ -n "$data_volumes" ]; then
+    printf '\n[storage]\n'
+    printf '%s = "/mnt/small"\n' catalog hot_wal
+    printf '%s = "/mnt/hot"\n' hot
+    printf '%s = "/mnt/query"\n' ledgers events events_index txhash_index
+    printf '%s = "/mnt/bin"\n' txhashes scratch
+  fi
   for profile in $profiles; do
     printf '\n[[dataset]]\n'
     printf 'name = "%s"\n' "$profile"
@@ -277,6 +299,7 @@ toml_file="$(mktemp "${TMPDIR:-/tmp}/campaign-XXXXXX")"
   echo "deadline_epoch=$deadline_epoch"
   echo "render_epoch=$NOW_EPOCH"
   echo "instance_type=$instance_type"
+  echo "data_volumes=$data_volumes"
   echo "workers=$workers"
   echo "self_terminate_minutes=$self_terminate_minutes"
   echo "campaign_name=$campaign_name"
