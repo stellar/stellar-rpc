@@ -52,7 +52,7 @@ on:
         description: 'stellar-rpc ref to benchmark (resolved on the box, not here)'
         required: false
         type: string
-        default: feature/full-history
+        default: main
       hot_num_ledgers:
         description: 'Cap the hot ingest at N ledgers (0 = the whole chunk); shortens a smoke run'
         required: false
