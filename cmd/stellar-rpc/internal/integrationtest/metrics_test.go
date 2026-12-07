@@ -18,13 +18,15 @@ import (
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/version"
 )
 
+// TestMetrics checks the stellar_rpc names, which both daemons serve. The
+// rpcv1 integrationtest package checks the soroban_rpc names of rpcv1.
 func TestMetrics(t *testing.T) {
 	test := infrastructure.NewTest(t, &infrastructure.TestConfig{ApplyLimits: infrastructure.SkipLimitsUpgrade()})
 	metricsURL, err := url.JoinPath(test.GetAdminURL(), "/metrics")
 	require.NoError(t, err)
 	metrics := getMetrics(t, metricsURL)
 	buildMetric := fmt.Sprintf(
-		"soroban_rpc_build_info{branch=\"%s\",build_timestamp=\"%s\",commit=\"%s\",goversion=\"%s\",version=\"%s\"} 1",
+		"stellar_rpc_build_info{branch=\"%s\",build_timestamp=\"%s\",commit=\"%s\",goversion=\"%s\",version=\"%s\"} 1",
 		version.Branch,
 		version.BuildTimestamp,
 		version.CommitHash,
@@ -32,13 +34,16 @@ func TestMetrics(t *testing.T) {
 		version.Version,
 	)
 	require.Contains(t, metrics, buildMetric)
+	// The harness called the daemon to wait for it, so the request summary has
+	// a series.
+	require.Contains(t, metrics, "stellar_rpc_json_rpc_request_duration_seconds_count{")
 
 	logger := test.Logger()
 	err = errors.Errorf("test-error")
 	logger.WithError(err).Error("test error 1")
 	logger.WithError(err).Error("test error 2")
 
-	val := metricValue(t, getMetrics(t, metricsURL), "soroban_rpc_log_error_total")
+	val := metricValue(t, getMetrics(t, metricsURL), "stellar_rpc_log_error_total")
 	assert.GreaterOrEqual(t, val, 2.0)
 }
 

@@ -213,7 +213,7 @@ curl -s localhost:8000 -H 'content-type: application/json' -d '{"jsonrpc":"2.0",
 
 ## 7. Monitoring & Operational Alerting
 
-Metrics are exposed via Prometheus on `service.admin_endpoint` at `/metrics` (namespace: `soroban_rpc`). Set alerts in your own monitoring system on the metrics below.
+Metrics are exposed via Prometheus on `service.admin_endpoint` at `/metrics` (namespace: `stellar_rpc`). Set alerts in your own monitoring system on the metrics below.
 
 ### Key Metrics to Monitor
 
@@ -222,7 +222,7 @@ Metrics are exposed via Prometheus on `service.admin_endpoint` at `/metrics` (na
 | `soroban_rpc_fullhistory_streaming_last_committed_ledger` | Newest ledger the node can serve. Alert if it stays flat for more than 2 minutes once the node is serving; it is expected to stay flat during backfill. |
 | `soroban_rpc_fullhistory_streaming_retention_floor_ledger` | Lowest ledger the retention policy allows. Expected: 2 for full history. It does not show whether the node holds that ledger or is ready to serve. |
 | `soroban_rpc_fullhistory_streaming_live_hot_chunks` | Hot-tier chunk databases on disk. Expected: 1 (briefly 2 while a completed chunk is moved to flat files). |
-| `soroban_rpc_json_rpc_request_duration_seconds` | Summary of request latency per method and status code. |
+| `stellar_rpc_json_rpc_request_duration_seconds` | Summary of request latency per method and status code. |
 
 Also alert on free disk space on every volume that holds a store. The node's data only grows.
 
