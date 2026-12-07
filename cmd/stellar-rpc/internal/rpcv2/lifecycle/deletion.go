@@ -82,25 +82,25 @@ func (p *pendingDeletions) demoteTxHashIndex(cat *catalog.Catalog, cov geometry.
 
 // destroyAll waits the grace period once, then runs every queued destroy. A destroy that
 // fails is logged and left for the next run's scan to re-discover via its still-
-// demoted key.
+// demoted key. It publishes how many failed, zero included; a shutdown mid-grace
+// runs no destroy and keeps the previous value.
 func (p *pendingDeletions) destroyAll(ctx context.Context, cfg Config) {
-	if len(p.items) == 0 {
-		return
-	}
-	if cfg.Grace > 0 {
+	if len(p.items) > 0 && cfg.Grace > 0 {
 		select {
 		case <-time.After(cfg.Grace):
 		case <-ctx.Done():
 			return // shutdown: the demoted keys persist for the next run
 		}
 	}
+	failed := 0
 	for _, it := range p.items {
 		if err := it.destroy(); err != nil {
-			observability.MetricsOrNop(cfg.Metrics).FailedDestroy()
+			failed++
 			cfg.Logger.WithError(err).WithField("target", it.label).
 				Warn("lifecycle: deferred destroy skipped; retry next run")
 		}
 	}
+	observability.MetricsOrNop(cfg.Metrics).FailedDeletions(failed)
 }
 
 // HandleRetirer is the slice of the registry the discard path uses: unpublish a hot

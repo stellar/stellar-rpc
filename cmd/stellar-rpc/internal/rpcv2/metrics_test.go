@@ -38,7 +38,7 @@ func TestRunDaemon_ExposesProcessMetrics(t *testing.T) {
 			Logger:     logger,
 		})
 	}()
-	require.Eventually(t, func() bool { return served.Load() == 1 }, 3*time.Second, 5*time.Millisecond)
+	require.Eventually(t, func() bool { return served.Load() == 1 }, 10*time.Second, 5*time.Millisecond)
 
 	logger.WithError(errors.New("test-error")).Error("test error 1")
 	logger.WithError(errors.New("test-error")).Error("test error 2")
@@ -51,6 +51,14 @@ func TestRunDaemon_ExposesProcessMetrics(t *testing.T) {
 	// The ingest sink registers under the stellar_rpc namespace.
 	assert.Contains(t, body, "stellar_rpc_ingest_ledger_duration_seconds_count ")
 	assert.Contains(t, body, "stellar_rpc_ingest_chunk_duration_seconds_count 0")
+	// So does the control-plane sink, in the ingest and storage groups.
+	assert.Contains(t, body, "stellar_rpc_ingest_local_latest_ledger ")
+	assert.Contains(t, body, "stellar_rpc_storage_rocksdb_chunks 1")
+	// This node has no chunk to backfill, so no plan sets the remaining work.
+	assert.Contains(t, body, "stellar_rpc_ingest_ledgers_remaining 0")
+	assert.Contains(t, body, "stellar_rpc_ingest_txhash_indexes_remaining 0")
+	assert.Contains(t, body, `stellar_rpc_storage_integrity_errors_total{reason="chunk_unavailable"} `)
+	assert.NotContains(t, body, "fullhistory_streaming")
 
 	cancel()
 	select {

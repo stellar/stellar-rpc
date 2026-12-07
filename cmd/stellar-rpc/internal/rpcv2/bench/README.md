@@ -77,6 +77,10 @@ bench sink uses to record the six phase samples. Older builds wrote the sum of
 the phases in this row. Do not compare an `ingest_total` from this build with
 one from an older build.
 
+`index_rebuild` is the time of one index build up to its commit. Older builds
+also included the retries and the cleanup of the input files. Do not compare an
+`index_rebuild` from this build with one from an older build.
+
 `bench ingest hot --close-interval D` gives ingestion one ledger each `D`.
 `pace_lag` is the time from the due time of a ledger to its commit. With the
 default `0`, ingest does not wait between ledgers and the run measures

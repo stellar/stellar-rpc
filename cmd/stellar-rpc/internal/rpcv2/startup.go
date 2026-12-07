@@ -66,7 +66,6 @@ func run(ctx context.Context, cfg StartConfig) error {
 
 	metrics := observability.MetricsOrNop(cfg.Exec.Metrics)
 	metrics.LastCommitted(lastCommitted)
-	metrics.RetentionFloor(retentionFloorLedger(cfg.Retention, lastCommitted))
 	logger.WithField("last_committed", lastCommitted).
 		WithField("earliest", earliest).
 		WithField("pinned", true).
@@ -108,12 +107,18 @@ func run(ctx context.Context, cfg StartConfig) error {
 	defer registry.Close()
 
 	// Seed the hot-chunk gauge after the resume open, which may have created
-	// the live chunk's key. The lifecycle tick keeps it current from here.
-	hotKeys, err := cat.HotChunkKeys()
-	if err != nil {
+	// the live chunk's key. Each chunk boundary and each lifecycle run keep it
+	// current from here.
+	if err := cat.PublishHotChunkCount(metrics.LiveHotChunks); err != nil {
 		return fmt.Errorf("startup read hot chunk keys: %w", err)
 	}
-	metrics.LiveHotChunks(len(hotKeys))
+
+	// Seed the close-time gauge from the stored tip, so the node's lag shows
+	// from the moment it serves rather than from the first live ledger. An
+	// empty store has no tip and leaves the gauge unset.
+	if closeTime, ok := registry.LatestCloseTime(); ok {
+		metrics.LastCommittedCloseTime(closeTime)
+	}
 
 	// The live ingestion stream. It owns the captive-core process (started on the
 	// loop's first pull, torn down when the loop exits), so there is no eager
@@ -306,8 +311,7 @@ func backfillToTip(ctx context.Context, cfg StartConfig, lastCommitted uint32) (
 			return 0, err
 		}
 
-		// Time the whole pass, tip sample included; passes that break early record
-		// nothing (the metrics calls are below the break).
+		// Time the whole pass, tip sample included.
 		passStart := time.Now()
 		// The backend owns its frontier (the lake for bsbSource, the archives for
 		// captiveSource). A tip still unavailable after the bounded retry errors the
@@ -348,15 +352,17 @@ func backfillToTip(ctx context.Context, cfg StartConfig, lastCommitted uint32) (
 		lastCommitted = max(lastCommitted, rangeEnd.LastLedger())
 		backfilledThrough = target
 
-		metrics.BackfillPass(passDuration)
 		metrics.LastCommitted(lastCommitted)
-		metrics.RetentionFloor(rangeStart.FirstLedger()) // the floor this pass built to
 		logger.WithField("range_lo", rangeStart.String()).
 			WithField("range_hi", rangeEnd.String()).
 			WithField("last_committed", lastCommitted).
 			WithField("duration", passDuration.String()).
 			Info("backfill pass complete")
 	}
+	// A start with nothing to build makes no plan, so nothing else sets these:
+	// zero remaining work is the true value when the backfill ends.
+	metrics.ChunksRemaining(0)
+	metrics.TxHashIndexesRemaining(0)
 	return lastCommitted, nil
 }
 
@@ -373,13 +379,6 @@ func passTarget(tip, lastCommitted uint32) int64 {
 		target = chunk.LastCompleteChunkAt(lastCommitted)
 	}
 	return target
-}
-
-// retentionFloorLedger is the retention_floor_ledger gauge value for the highest
-// committed ledger. FloorAt maps the -1 "nothing complete yet" frontier to the
-// earliest chunk, so no young-store branch is needed here.
-func retentionFloorLedger(ret geometry.Retention, committed uint32) uint32 {
-	return ret.FloorAt(chunk.LastCompleteChunkAt(committed)).FirstLedger()
 }
 
 // withinOneChunkOfTip reports whether the last-committed sits within one chunk of the

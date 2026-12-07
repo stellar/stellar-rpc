@@ -237,20 +237,20 @@ func (l indexLayout) slabsIn(window IDRange) (int, int, IDRange) {
 func (l indexLayout) check(path string, keys uint64, count uint32) error {
 	rows := uint64(len(l.rows) / indexRowLen)
 	if rows > 0 && (l.slabs == 0 || l.slabs > maxIndexSlabs) {
-		return fmt.Errorf("%w: events: %s splits %d terms over %d slabs", stores.ErrCorrupt, path, rows, l.slabs)
+		return stores.Corruptf("events: %s splits %d terms over %d slabs", path, rows, l.slabs)
 	}
 	if want := keys + rows*(uint64(l.slabs)-1); uint64(count) != want {
-		return fmt.Errorf(
-			"%w: events: index pair mismatch at %s: index.pack holds %d entries, but index.hash holds %d keys "+
+		return stores.Corruptf(
+			"events: index pair mismatch at %s: index.pack holds %d entries, but index.hash holds %d keys "+
 				"and the app data splits %d terms over %d slabs (mispaired artifacts)",
-			stores.ErrCorrupt, path, count, keys, rows, l.slabs)
+			path, count, keys, rows, l.slabs)
 	}
 	next := uint64(0)
 	for i := range l.rows.count() {
 		slot := uint64(l.rows.slot(i))
 		if slot < next || slot >= keys {
-			return fmt.Errorf("%w: events: %s split row %d names slot %d, want one in [%d, %d)",
-				stores.ErrCorrupt, path, i, slot, next, keys)
+			return stores.Corruptf("events: %s split row %d names slot %d, want one in [%d, %d)",
+				path, i, slot, next, keys)
 		}
 		next = slot + 1
 	}
@@ -271,11 +271,15 @@ func encodeIndexAppData(l indexLayout, secret [stores.SecretLen]byte) []byte {
 // The layout's rows alias data.
 func decodeIndexAppData(data []byte) (uint16, uint64, indexLayout, error) {
 	if err := stores.CheckBlobVersion(data, indexStampVersion); err != nil {
+		if !errors.Is(err, stores.ErrUnsupportedVersion) {
+			return 0, 0, indexLayout{}, stores.Corruptf("events: index.pack build stamp: %w", err)
+		}
 		return 0, 0, indexLayout{}, fmt.Errorf("events: index.pack build stamp: %w", err)
 	}
 	if len(data) < indexAppDataLen || (len(data)-indexAppDataLen)%indexRowLen != 0 {
-		return 0, 0, indexLayout{}, fmt.Errorf("%w: events: index.pack app data is %d bytes, want %d and %d per split term",
-			stores.ErrCorrupt, len(data), indexAppDataLen, indexRowLen)
+		return 0, 0, indexLayout{}, stores.Corruptf(
+			"events: index.pack app data is %d bytes, want %d and %d per split term",
+			len(data), indexAppDataLen, indexRowLen)
 	}
 	layout := indexLayout{slabs: binary.BigEndian.Uint32(data[27:31]), rows: data[indexAppDataLen:]}
 	return binary.BigEndian.Uint16(data[1:3]), binary.BigEndian.Uint64(data[3:11]), layout, nil
@@ -299,8 +303,8 @@ func loadIndexLayout(indexPackPath string, r *stores.PackReader, secret [stores.
 			indexPackPath, schema, mask, TermSchemaVersion, IndexedFieldMask())
 	}
 	if !bytes.Equal(ad[11:27], secret[:]) {
-		return indexLayout{}, fmt.Errorf("%w: events: %s and its index.hash are keyed under different secrets",
-			stores.ErrCorrupt, indexPackPath)
+		return indexLayout{}, stores.Corruptf("events: %s and its index.hash are keyed under different secrets",
+			indexPackPath)
 	}
 	return layout, nil
 }
@@ -527,18 +531,24 @@ func buildMPHF(
 func openMPHF(path string, chunkID chunk.ID) (*mphf, error) {
 	idx, err := streamhash.Open(path)
 	if err != nil {
+		if stores.IsDamagedIndex(err) {
+			return nil, stores.Corruptf("events: open %s: %w", path, err)
+		}
 		return nil, fmt.Errorf("events: open %s: %w", path, err)
 	}
 	meta := idx.UserMetadata()
 	if err := stores.CheckBlobVersion(meta, eventsMetaVersion); err != nil {
 		_ = idx.Close()
-		return nil, fmt.Errorf("events: parse %s: %w: %w", path, errBadIndexMetadata, err)
+		if errors.Is(err, stores.ErrUnsupportedVersion) {
+			return nil, fmt.Errorf("events: parse %s: %w: %w", path, errBadIndexMetadata, err)
+		}
+		return nil, stores.Corruptf("events: parse %s: %w: %w", path, errBadIndexMetadata, err)
 	}
 	enc := encodeEventsMeta(chunkID, [stores.SecretLen]byte{})
 	n := len(enc) - stores.SecretLen
 	if len(meta) != len(enc) || !bytes.Equal(meta[:n], enc[:n]) {
 		_ = idx.Close()
-		return nil, fmt.Errorf("%w: events: %s is not chunk %s's index.hash", stores.ErrCorrupt, path, chunkID)
+		return nil, stores.Corruptf("events: %s is not chunk %s's index.hash", path, chunkID)
 	}
 	return &mphf{idx: idx, secret: [stores.SecretLen]byte(meta[n:])}, nil
 }
@@ -609,6 +619,9 @@ func slotOf(rank uint64, err error) (uint32, error) {
 	if err != nil {
 		if errors.Is(err, streamhash.ErrNotFound) {
 			return 0, ErrKeyNotFound
+		}
+		if stores.IsDamagedIndex(err) {
+			return 0, stores.Corruptf("events: query: %w", err)
 		}
 		return 0, fmt.Errorf("events: query: %w", err)
 	}
