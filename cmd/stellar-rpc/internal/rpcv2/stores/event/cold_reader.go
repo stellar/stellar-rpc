@@ -75,10 +75,9 @@ var missingFileOpens atomic.Uint64
 func MissingFileOpens() uint64 { return missingFileOpens.Load() }
 
 // coldPayloadErr turns a payload decode failure into a counted corruption
-// error: the record passed its checksum, so the file holds bad content. An
-// unknown version is an upgrade problem and stays as it is.
+// error: the record passed its checksum, so the file holds bad content.
 func coldPayloadErr(err error) error {
-	if err == nil || errors.Is(err, ErrUnknownPayloadVersion) {
+	if err == nil {
 		return err
 	}
 	return stores.Corruptf("%w", err)

@@ -751,9 +751,10 @@ func ingestLedgerEvents(h *HotStore, ledgerSeq uint32, payloads []Payload) error
 	return h.Apply(e)
 }
 
-// TestHotStore_MixedPayloadVersions tests that 0x02 and 0x01 records in one
-// ledger read back through FetchEvents and All with their own inner hashes.
-func TestHotStore_MixedPayloadVersions(t *testing.T) {
+// TestHotStore_MixedPayloadFlags tests that records with and without an inner
+// hash in one ledger read back through FetchEvents and All with their own
+// inner hashes.
+func TestHotStore_MixedPayloadFlags(t *testing.T) {
 	h := openHotStoreForTest(t, chunk.ID(0))
 	p1, _ := makePayload("a")
 	p1.InnerTxHash = xdr.Hash{0x0a}

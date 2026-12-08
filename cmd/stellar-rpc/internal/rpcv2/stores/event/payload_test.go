@@ -108,7 +108,7 @@ func TestMarshalUnmarshalRoundTrip(t *testing.T) {
 			buf, err := tt.p.Marshal()
 			require.NoError(t, err)
 			require.GreaterOrEqual(t, len(buf), headerLen)
-			assert.Equal(t, PayloadVersion, buf[0], "first byte must be version")
+			assert.Equal(t, byte(0x00), buf[0], "flags must be 0x00 without an inner hash")
 
 			var got Payload
 			require.NoError(t, got.Unmarshal(buf))
@@ -131,34 +131,62 @@ func TestMarshalUnmarshalRoundTrip(t *testing.T) {
 	}
 }
 
-func TestUnmarshalRejectsUnknownVersion(t *testing.T) {
-	p := Payload{
-		TxHash:             makeTxHash(0x01),
-		ContractEventBytes: eventBytesFor(t, "X"),
-	}
-	buf, err := p.Marshal()
-	require.NoError(t, err)
+// TestUnmarshalRejectsUnknownFlags tests that a flags byte with an unknown bit
+// fails to decode for both layouts.
+func TestUnmarshalRejectsUnknownFlags(t *testing.T) {
+	for _, inner := range []xdr.Hash{{}, makeTxHash(0x02)} {
+		p := Payload{TxHash: makeTxHash(0x01), InnerTxHash: inner, ContractEventBytes: eventBytesFor(t, "X")}
+		buf, err := p.Marshal()
+		require.NoError(t, err)
+		known := buf[0]
 
-	// Flip the version byte to an unknown value.
-	buf[0] = 0xff
-
-	var got Payload
-	err = got.Unmarshal(buf)
-	require.ErrorIs(t, err, ErrUnknownPayloadVersion)
-
-	// Also reject a zero version byte and 0x03: only 0x01 and 0x02 are valid.
-	for _, v := range []byte{0x00, 0x03} {
-		buf[0] = v
-		err = got.Unmarshal(buf)
-		require.ErrorIs(t, err, ErrUnknownPayloadVersion)
+		for _, bit := range []byte{0x02, 0x04, 0x80} {
+			buf[0] = known | bit
+			var got Payload
+			err = got.Unmarshal(buf)
+			require.ErrorIs(t, err, ErrUnknownPayloadFlags, "flags 0x%02x", buf[0])
+		}
 	}
 }
 
-// TestMarshalV1BytesPinned tests that a payload with no inner hash encodes to
-// the 0x01 layout byte for byte and decodes with a zero inner hash.
-func TestMarshalV1BytesPinned(t *testing.T) {
+// TestMarshalPlainBytesPinned tests that a payload with no inner hash encodes
+// to the flags 0x00 layout byte for byte and decodes with a zero inner hash.
+func TestMarshalPlainBytesPinned(t *testing.T) {
 	p := Payload{
 		TxHash:             makeTxHash(0xab),
+		LedgerSequence:     50_002,
+		TxIdx:              7,
+		OpIdx:              2,
+		LedgerClosedAt:     1_700_000_000,
+		EventIdx:           3,
+		ContractEventBytes: eventBytesFor(t, "TRANSFER"),
+	}
+	want := []byte{0x00}
+	want = append(want, p.TxHash[:]...)
+	want = binary.BigEndian.AppendUint32(want, 50_002)
+	want = binary.BigEndian.AppendUint32(want, 7)
+	want = binary.BigEndian.AppendUint32(want, 2)
+	want = binary.BigEndian.AppendUint64(want, 1_700_000_000)
+	want = binary.BigEndian.AppendUint32(want, 3)
+	want = binary.BigEndian.AppendUint32(want, uint32(len(p.ContractEventBytes)))
+	want = append(want, p.ContractEventBytes...)
+
+	buf, err := p.Marshal()
+	require.NoError(t, err)
+	assert.Equal(t, want, buf)
+	assert.Len(t, buf, 61+len(p.ContractEventBytes))
+
+	var got Payload
+	require.NoError(t, got.Unmarshal(buf))
+	assert.Equal(t, p, got)
+}
+
+// TestMarshalInnerTxHashBytesPinned tests that a payload with an inner hash
+// encodes to the flags 0x01 layout byte for byte.
+func TestMarshalInnerTxHashBytesPinned(t *testing.T) {
+	p := Payload{
+		TxHash:             makeTxHash(0xab),
+		InnerTxHash:        makeTxHash(0xcd),
 		LedgerSequence:     50_002,
 		TxIdx:              7,
 		OpIdx:              2,
@@ -175,18 +203,21 @@ func TestMarshalV1BytesPinned(t *testing.T) {
 	want = binary.BigEndian.AppendUint32(want, 3)
 	want = binary.BigEndian.AppendUint32(want, uint32(len(p.ContractEventBytes)))
 	want = append(want, p.ContractEventBytes...)
+	want = append(want, p.InnerTxHash[:]...)
 
 	buf, err := p.Marshal()
 	require.NoError(t, err)
 	assert.Equal(t, want, buf)
+	assert.Len(t, buf, 93+len(p.ContractEventBytes))
 
 	var got Payload
 	require.NoError(t, got.Unmarshal(buf))
-	assert.Equal(t, xdr.Hash{}, got.InnerTxHash)
+	assert.Equal(t, p, got)
 }
 
-// TestMarshalUnmarshalInnerTxHash tests the 0x02 round trip: the inner hash
-// follows txHash and the remaining bytes equal the 0x01 encoding.
+// TestMarshalUnmarshalInnerTxHash tests the flags 0x01 round trip: the inner
+// hash follows contractEvent and the bytes between the flags byte and the
+// inner hash equal the flags 0x00 encoding.
 func TestMarshalUnmarshalInnerTxHash(t *testing.T) {
 	p := Payload{
 		TxHash:             makeTxHash(0xab),
@@ -200,16 +231,16 @@ func TestMarshalUnmarshalInnerTxHash(t *testing.T) {
 	}
 	buf, err := p.Marshal()
 	require.NoError(t, err)
-	require.Len(t, buf, innerHeaderLen+len(p.ContractEventBytes))
-	assert.Equal(t, PayloadVersionInnerTx, buf[0])
+	require.Len(t, buf, headerLen+len(p.ContractEventBytes)+txHashLen)
+	assert.Equal(t, flagInnerTxHash, buf[0])
 	assert.Equal(t, p.TxHash[:], buf[1:33])
-	assert.Equal(t, p.InnerTxHash[:], buf[33:65])
+	assert.Equal(t, p.InnerTxHash[:], buf[len(buf)-txHashLen:])
 
-	v1 := p
-	v1.InnerTxHash = xdr.Hash{}
-	v1Buf, err := v1.Marshal()
+	plain := p
+	plain.InnerTxHash = xdr.Hash{}
+	plainBuf, err := plain.Marshal()
 	require.NoError(t, err)
-	assert.Equal(t, v1Buf[versionLen+txHashLen:], buf[versionLen+2*txHashLen:])
+	assert.Equal(t, plainBuf[flagsLen:], buf[flagsLen:len(buf)-txHashLen])
 
 	var got Payload
 	require.NoError(t, got.Unmarshal(buf))
@@ -220,8 +251,8 @@ func TestMarshalUnmarshalInnerTxHash(t *testing.T) {
 	assert.Equal(t, buf, again)
 }
 
-// TestUnmarshalInnerTxHashResetOnReuse tests that decoding a 0x01 record into
-// a Payload that held a 0x02 record clears the inner hash.
+// TestUnmarshalInnerTxHashResetOnReuse tests that decoding a flags 0x00 record
+// into a Payload that held a flags 0x01 record clears the inner hash.
 func TestUnmarshalInnerTxHashResetOnReuse(t *testing.T) {
 	withInner, err := (&Payload{
 		TxHash: makeTxHash(0x01), InnerTxHash: makeTxHash(0x02), ContractEventBytes: eventBytesFor(t, "A"),
@@ -238,37 +269,36 @@ func TestUnmarshalInnerTxHashResetOnReuse(t *testing.T) {
 	assert.Equal(t, makeTxHash(0x03), p.TxHash)
 }
 
-// TestUnmarshalRejectsWrongLengthInnerTx tests the exact-length check for
-// 0x02 records.
-func TestUnmarshalRejectsWrongLengthInnerTx(t *testing.T) {
-	p := Payload{
-		TxHash: makeTxHash(0x01), InnerTxHash: makeTxHash(0x02), ContractEventBytes: eventBytesFor(t, "X"),
+// TestUnmarshalRejectsWrongLength tests the exact-length check for both
+// layouts, including a record whose flags byte does not match its layout.
+func TestUnmarshalRejectsWrongLength(t *testing.T) {
+	for _, inner := range []xdr.Hash{{}, makeTxHash(0x02)} {
+		p := Payload{TxHash: makeTxHash(0x01), InnerTxHash: inner, ContractEventBytes: eventBytesFor(t, "X")}
+		buf, err := p.Marshal()
+		require.NoError(t, err)
+
+		var got Payload
+		err = got.Unmarshal(append(bytes.Clone(buf), 0x00))
+		require.ErrorIs(t, err, ErrPayloadLengthMismatch, "flags 0x%02x", buf[0])
+
+		err = got.Unmarshal(buf[:len(buf)-1])
+		require.ErrorIs(t, err, ErrShortPayloadBuffer, "flags 0x%02x", buf[0])
+
+		err = got.Unmarshal(buf[:headerLen-1])
+		require.ErrorIs(t, err, ErrShortPayloadBuffer, "flags 0x%02x", buf[0])
+
+		// The same bytes under the other layout's flags must not decode.
+		swapped := bytes.Clone(buf)
+		swapped[0] ^= flagInnerTxHash
+		err = got.Unmarshal(swapped)
+		require.Error(t, err, "flags 0x%02x", swapped[0])
+		assert.True(t, errors.Is(err, ErrShortPayloadBuffer) || errors.Is(err, ErrPayloadLengthMismatch), "got %v", err)
 	}
-	buf, err := p.Marshal()
-	require.NoError(t, err)
-
-	var got Payload
-	err = got.Unmarshal(append(bytes.Clone(buf), 0x00))
-	require.ErrorIs(t, err, ErrPayloadLengthMismatch)
-
-	err = got.Unmarshal(buf[:len(buf)-1])
-	require.ErrorIs(t, err, ErrShortPayloadBuffer)
-
-	err = got.Unmarshal(buf[:innerHeaderLen-1])
-	require.ErrorIs(t, err, ErrShortPayloadBuffer)
-
-	// A 0x01 record relabeled 0x02 must not decode.
-	v1, err := (&Payload{TxHash: makeTxHash(0x01), ContractEventBytes: eventBytesFor(t, "X")}).Marshal()
-	require.NoError(t, err)
-	v1[0] = PayloadVersionInnerTx
-	err = got.Unmarshal(v1)
-	require.Error(t, err)
-	assert.True(t, errors.Is(err, ErrShortPayloadBuffer) || errors.Is(err, ErrPayloadLengthMismatch), "got %v", err)
 }
 
-// TestMarshalLedgerEventsMixedVersions tests that one ledger can hold 0x01
-// and 0x02 records and that each decodes back.
-func TestMarshalLedgerEventsMixedVersions(t *testing.T) {
+// TestMarshalLedgerEventsMixedFlags tests that one ledger can hold records
+// with and without an inner hash and that each decodes back.
+func TestMarshalLedgerEventsMixedFlags(t *testing.T) {
 	payloads := []Payload{
 		{TxHash: makeTxHash(0x01), InnerTxHash: makeTxHash(0x0a), ContractEventBytes: eventBytesFor(t, "A")},
 		{TxHash: makeTxHash(0x02), ContractEventBytes: eventBytesFor(t, "B")},
@@ -302,7 +332,7 @@ func TestUnmarshalRejectsTruncatedHeader(t *testing.T) {
 	buf, err := p.Marshal()
 	require.NoError(t, err)
 
-	// Anything between 1 and headerLen-1 is a valid version byte but
+	// Anything between 1 and headerLen-1 is a valid flags byte but
 	// an incomplete header.
 	truncated := buf[:headerLen-1]
 	var got Payload
@@ -364,15 +394,16 @@ func TestUnmarshalAliasesContractEventBytes(t *testing.T) {
 	assert.Equal(t, wire, roundTrip)
 }
 
-func TestVersionByteIsAtOffsetZero(t *testing.T) {
-	// Explicit guard: callers (e.g. cold-readers introspecting
-	// unknown bytes) rely on the version byte being the very first
-	// byte of the wire format. Lock this in.
-	p := Payload{ContractEventBytes: eventBytesFor(t, "X")}
-	buf, err := p.Marshal()
+// TestFlagsByteIsAtOffsetZero tests that the flags byte is the first byte of
+// both layouts.
+func TestFlagsByteIsAtOffsetZero(t *testing.T) {
+	plain, err := (&Payload{ContractEventBytes: eventBytesFor(t, "X")}).Marshal()
 	require.NoError(t, err)
-	require.NotEmpty(t, buf)
-	assert.Equal(t, byte(0x01), buf[0])
+	assert.Equal(t, byte(0x00), plain[0])
+
+	inner, err := (&Payload{InnerTxHash: makeTxHash(0x02), ContractEventBytes: eventBytesFor(t, "X")}).Marshal()
+	require.NoError(t, err)
+	assert.Equal(t, flagInnerTxHash, inner[0])
 }
 
 // TestUnmarshalRejectsOldLayoutAndTrailingBytes locks in the loud-failure
@@ -387,7 +418,7 @@ func TestUnmarshalRejectsOldLayoutAndTrailingBytes(t *testing.T) {
 	// + eventLen + event bytes.
 	eventBytes := eventBytesFor(t, "OLDFMT")
 	old := make([]byte, 0, 57+len(eventBytes))
-	old = append(old, PayloadVersion)
+	old = append(old, 0x00)                // flags
 	old = append(old, make([]byte, 32)...) // txHash
 	old = binary.BigEndian.AppendUint32(old, 50_002)
 	old = binary.BigEndian.AppendUint32(old, 7)

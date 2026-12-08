@@ -84,7 +84,9 @@ const (
 	// Bumped from 0xFE1E000A when events.pack switched to zstd-compressed
 	// records. The Format value identifies the on-disk codec; readers
 	// dispatch on it to select a matching RecordDecoder.
-	eventsPackFormat packfile.Format = 0xFE1E000C // "Fellow Events 0xC" (zstd)
+	// Bumped from 0xFE1E000C when the event payload's leading byte became a
+	// flags byte, so an older events.pack is rejected instead of misread.
+	eventsPackFormat packfile.Format = 0xFE1E000E // "Fellow Events 0xE" (zstd)
 	// Bumped from 0xFE1E000B when the record fingerprint changed, so an older
 	// index.pack is rejected instead of missing every lookup.
 	indexPackFormat packfile.Format = 0xFE1E000D // "Fellow Events 0xD"

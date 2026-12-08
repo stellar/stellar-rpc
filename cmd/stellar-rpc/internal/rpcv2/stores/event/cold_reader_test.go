@@ -1103,27 +1103,24 @@ func TestColdReader_TruncatedIndexHashIsCorrupt(t *testing.T) {
 	assert.Greater(t, stores.CorruptFileReads(), corrupt)
 }
 
-// A payload that passed its record checksum but does not decode is bad
-// content, so it counts. An unknown version is an upgrade problem.
+// TestColdPayloadErr tests that every payload decode failure, an unknown flag
+// bit included, is a counted corruption error.
 func TestColdPayloadErr(t *testing.T) {
 	require.NoError(t, coldPayloadErr(nil))
 
 	before := stores.CorruptFileReads()
-	version := fmt.Errorf("%w: 0x09", ErrUnknownPayloadVersion)
-	require.NotErrorIs(t, coldPayloadErr(version), stores.ErrCorrupt)
-	require.Equal(t, before, stores.CorruptFileReads())
-
-	for _, cause := range []error{ErrShortPayloadBuffer, ErrPayloadLengthMismatch} {
+	flags := fmt.Errorf("%w: 0x80", ErrUnknownPayloadFlags)
+	for _, cause := range []error{flags, ErrShortPayloadBuffer, ErrPayloadLengthMismatch} {
 		err := coldPayloadErr(cause)
 		require.ErrorIs(t, err, stores.ErrCorrupt)
 		require.ErrorIs(t, err, cause)
 	}
-	require.Equal(t, before+2, stores.CorruptFileReads())
+	require.Equal(t, before+3, stores.CorruptFileReads())
 }
 
-// TestColdReader_MixedPayloadVersions tests that one events.pack holding 0x02
-// and 0x01 records reads back through FetchEvents and FetchRange.
-func TestColdReader_MixedPayloadVersions(t *testing.T) {
+// TestColdReader_MixedPayloadFlags tests that one events.pack holding records
+// with and without an inner hash reads back through FetchEvents and FetchRange.
+func TestColdReader_MixedPayloadFlags(t *testing.T) {
 	const chunkID = chunk.ID(0)
 	dir := t.TempDir()
 	first := chunkID.FirstLedger()
