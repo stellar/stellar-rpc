@@ -1,4 +1,4 @@
-// stellar-rpc runs rpcv1 by default and rpcv2 behind --enable-rpcv2.
+// stellar-rpc runs rpcv1 by default and rpcv2 behind --storage-engine=tiered.
 package main
 
 import (

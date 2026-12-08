@@ -2,7 +2,6 @@ package cli
 
 import (
 	"fmt"
-	"strconv"
 	"strings"
 )
 
@@ -30,16 +29,19 @@ func (m Mode) String() string {
 // howToSwitch tells an operator how to select the other mode.
 func (m Mode) howToSwitch() string {
 	if m == ModeRPCv2 {
-		return "pass --" + EnableRPCv2Flag + "=false to run rpcv1"
+		return "pass --" + StorageEngineFlag + "=" + EngineLegacy + " to run rpcv1"
 	}
-	return "pass --" + EnableRPCv2Flag + " to run rpcv2"
+	return "pass --" + StorageEngineFlag + "=" + EngineTiered + " to run rpcv2"
 }
 
 const (
-	// EnableRPCv2Flag selects rpcv2. It is a flag and an environment variable,
-	// never a TOML key, because the mode decides which parser reads the file.
-	EnableRPCv2Flag = "enable-rpcv2"
-	EnableRPCv2Env  = "STELLAR_RPC_ENABLE_RPCV2"
+	// StorageEngineFlag selects the mode: legacy (the default) runs rpcv1 and
+	// tiered runs rpcv2. It is a flag and an environment variable, never a
+	// TOML key, because the mode decides which parser reads the file.
+	StorageEngineFlag = "storage-engine"
+	StorageEngineEnv  = "STELLAR_RPC_STORAGE_ENGINE"
+	EngineLegacy      = "legacy"
+	EngineTiered      = "tiered"
 
 	// ConfigPathFlag names the config file in both modes.
 	ConfigPathFlag = "config-path"
@@ -54,37 +56,51 @@ const (
 // last flag wins. Arguments after "--" are not flags.
 func SelectMode(args []string, lookupEnv func(string) (string, bool)) (Mode, error) {
 	mode := ModeRPCv1
-	if value, ok := lookupEnv(EnableRPCv2Env); ok && value != "" {
-		enabled, err := strconv.ParseBool(value)
+	if value, ok := lookupEnv(StorageEngineEnv); ok && value != "" {
+		m, err := modeFor(value)
 		if err != nil {
-			return 0, fmt.Errorf("%s=%q: want true or false", EnableRPCv2Env, value)
+			return 0, fmt.Errorf("%s=%q: %w", StorageEngineEnv, value, err)
 		}
-		mode = modeFor(enabled)
+		mode = m
 	}
+	// The value is either joined with "=" or, as cobra also accepts, the
+	// next argument.
+	bare := false
 	for _, arg := range args {
-		if arg == "--" {
-			break
-		}
-		if arg == "--"+EnableRPCv2Flag {
-			mode = ModeRPCv2
+		value := arg
+		switch {
+		case bare:
+			bare = false
+		case arg == "--":
+			return mode, nil
+		case arg == "--"+StorageEngineFlag:
+			bare = true
 			continue
+		default:
+			var ok bool
+			if value, ok = strings.CutPrefix(arg, "--"+StorageEngineFlag+"="); !ok {
+				continue
+			}
 		}
-		value, ok := strings.CutPrefix(arg, "--"+EnableRPCv2Flag+"=")
-		if !ok {
-			continue
-		}
-		enabled, err := strconv.ParseBool(value)
+		m, err := modeFor(value)
 		if err != nil {
-			return 0, fmt.Errorf("--%s=%q: want true or false", EnableRPCv2Flag, value)
+			return 0, fmt.Errorf("--%s=%q: %w", StorageEngineFlag, value, err)
 		}
-		mode = modeFor(enabled)
+		mode = m
+	}
+	if bare {
+		return 0, fmt.Errorf("--%s needs a value: %s or %s", StorageEngineFlag, EngineLegacy, EngineTiered)
 	}
 	return mode, nil
 }
 
-func modeFor(rpcv2 bool) Mode {
-	if rpcv2 {
-		return ModeRPCv2
+func modeFor(engine string) (Mode, error) {
+	switch engine {
+	case EngineLegacy:
+		return ModeRPCv1, nil
+	case EngineTiered:
+		return ModeRPCv2, nil
+	default:
+		return 0, fmt.Errorf("want %s or %s", EngineLegacy, EngineTiered)
 	}
-	return ModeRPCv1
 }
