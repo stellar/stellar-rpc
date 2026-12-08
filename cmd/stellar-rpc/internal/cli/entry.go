@@ -100,7 +100,8 @@ func (e *Entry) rootCommand(mode Mode, runErr *error) (*cobra.Command, error) {
 	// registered here so cobra accepts it and --help lists it.
 	flags := root.PersistentFlags()
 	flags.String(StorageEngineFlag, mode.engine(),
-		EngineLegacy+" (the default) or "+EngineTiered+", the full-history daemon ("+StorageEngineEnv+")")
+		"'"+EngineLegacy+"' (limited retention) or '"+
+			EngineTiered+"' (unlimited) ("+StorageEngineEnv+")")
 	root.AddCommand(e.versionCommand(mode))
 	return root, nil
 }
