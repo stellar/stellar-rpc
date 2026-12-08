@@ -101,14 +101,12 @@ func TestBinaryRefusesRPCv2ConfigInRPCv1Mode(t *testing.T) {
 
 	code, out := runBinary(t, nil, "--config-path", path)
 	assert.Equal(t, 1, code, out)
-	assert.Contains(t, out, "rpcv2 config")
-	assert.Contains(t, out, "--storage-engine")
-	assert.Contains(t, out, "[storage]")
+	assert.Contains(t, out, "appears to be for --storage-engine=tiered")
 	assert.NotContains(t, out, "starting Stellar RPC", "the daemon must not start")
 
 	code, out = runBinary(t, []string{ConfigPathEnv + "=" + path})
 	assert.Equal(t, 1, code, out)
-	assert.Contains(t, out, "rpcv2 config")
+	assert.Contains(t, out, "appears to be for --storage-engine=tiered")
 }
 
 func TestBinaryRPCv2RequiresConfigFile(t *testing.T) {

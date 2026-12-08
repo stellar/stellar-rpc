@@ -16,9 +16,9 @@ func rpcv2Tables() []string {
 	return []string{"service", "history", "storage", "backfill", "captive_core", "log"}
 }
 
-// refuseRPCv2File returns an error, ending with hint, when the TOML file at
-// path has a rpcv2 table. An empty path means no file and is fine.
-func refuseRPCv2File(path, hint string) error {
+// refuseRPCv2File returns an error when the TOML file at path has a rpcv2
+// table. An empty path means no file and is fine.
+func refuseRPCv2File(path string) error {
 	if path == "" {
 		return nil
 	}
@@ -26,8 +26,8 @@ func refuseRPCv2File(path, hint string) error {
 	if err != nil {
 		return err
 	}
-	if table := rpcv2TableIn(tree); table != "" {
-		return fmt.Errorf("the config file %s is a rpcv2 config (it has a [%s] table)%s", path, table, hint)
+	if rpcv2TableIn(tree) != "" {
+		return fmt.Errorf("the config file (%s) appears to be for --%s=%s", path, StorageEngineFlag, EngineTiered)
 	}
 	return nil
 }

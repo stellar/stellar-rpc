@@ -34,14 +34,6 @@ func (m Mode) engine() string {
 	return EngineLegacy
 }
 
-// howToSwitch tells an operator how to select the other mode.
-func (m Mode) howToSwitch() string {
-	if m == ModeRPCv2 {
-		return "pass --" + StorageEngineFlag + "=" + EngineLegacy + " to run rpcv1"
-	}
-	return "pass --" + StorageEngineFlag + "=" + EngineTiered + " to run rpcv2"
-}
-
 const (
 	// StorageEngineFlag selects the mode: legacy (the default) runs rpcv1 and
 	// tiered runs rpcv2. It is a flag and an environment variable, never a
