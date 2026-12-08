@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"slices"
 	"strconv"
+	"sync"
 
 	supportlog "github.com/stellar/go-stellar-sdk/support/log"
 
@@ -31,6 +32,9 @@ type Catalog struct {
 	logger *supportlog.Entry
 	layout geometry.Layout
 	secret [32]byte // cold-index secret, minted once at Open then read-only
+
+	// hotCountMu makes PublishHotChunkCount's read and publish one step.
+	hotCountMu sync.Mutex
 }
 
 // Open opens the catalog's backing KV store at path (created if absent) and
@@ -184,6 +188,20 @@ func (c *Catalog) TxHashIndexKeys(w geometry.TxHashIndexID) ([]geometry.TxHashIn
 // The highest is the live chunk — the ingestion/lifecycle partition boundary.
 func (c *Catalog) HotChunkKeys() ([]chunk.ID, error) {
 	return c.hotChunkKeysWith(nil, nil)
+}
+
+// PublishHotChunkCount reads the number of hot-DB chunk keys and passes it to
+// publish, as one step. The ingestion loop and the lifecycle run both publish
+// this count; without the lock, an older count could land after a newer one.
+func (c *Catalog) PublishHotChunkCount(publish func(count int)) error {
+	c.hotCountMu.Lock()
+	defer c.hotCountMu.Unlock()
+	keys, err := c.HotChunkKeys()
+	if err != nil {
+		return err
+	}
+	publish(len(keys))
+	return nil
 }
 
 // ReadyHotChunkKeys returns only the chunks whose hot-DB key is "ready", sorted

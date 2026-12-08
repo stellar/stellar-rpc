@@ -112,24 +112,27 @@ func (c *ColdReader) loadHeader() (coldHeader, error) {
 		return coldHeader{}, fmt.Errorf("cold: open %q: %w", c.path, err)
 	}
 	if tr.Format != formatLedgerCold {
-		return coldHeader{}, fmt.Errorf("cold %q: expected format %d, got %d", c.path, formatLedgerCold, tr.Format)
+		return coldHeader{}, stores.Corruptf("cold %q: expected format %d, got %d", c.path, formatLedgerCold, tr.Format)
 	}
 	if tr.TotalItems == 0 {
-		return coldHeader{}, fmt.Errorf("cold %q: pack contains no items", c.path)
+		return coldHeader{}, stores.Corruptf("cold %q: pack contains no items", c.path)
 	}
 	ad, err := c.r.AppData()
 	if err != nil {
 		return coldHeader{}, fmt.Errorf("cold: read AppData %q: %w", c.path, err)
 	}
 	if err := stores.CheckBlobVersion(ad, coldAppDataVersion); err != nil {
-		return coldHeader{}, fmt.Errorf("cold %q: AppData: %w", c.path, err)
+		if errors.Is(err, stores.ErrUnsupportedVersion) {
+			return coldHeader{}, fmt.Errorf("cold %q: AppData: %w", c.path, err)
+		}
+		return coldHeader{}, stores.Corruptf("cold %q: AppData: %w", c.path, err)
 	}
 	if len(ad) != appDataSize {
-		return coldHeader{}, fmt.Errorf("cold %q: expected %d-byte AppData, got %d", c.path, appDataSize, len(ad))
+		return coldHeader{}, stores.Corruptf("cold %q: expected %d-byte AppData, got %d", c.path, appDataSize, len(ad))
 	}
 	first := binary.BigEndian.Uint32(ad[1:])
 	if uint64(first)+uint64(tr.TotalItems)-1 > math.MaxUint32 {
-		return coldHeader{}, fmt.Errorf(
+		return coldHeader{}, stores.Corruptf(
 			"cold %q: lastSeq overflows uint32 (firstSeq=%d, items=%d)",
 			c.path, first, tr.TotalItems)
 	}

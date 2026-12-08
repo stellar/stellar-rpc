@@ -181,6 +181,10 @@ func (r *Registry) HasCommittedSinceBoot() bool {
 // latest field).
 func (r *Registry) LatestLedger() uint32 { return r.latest.Load().seq }
 
+// LatestCloseTime returns the close time (unix seconds) of the latest ledger,
+// and whether one is known.
+func (r *Registry) LatestCloseTime() (int64, bool) { return r.latest.Load().closeTime.Unix() }
+
 // Handle returns the currently published hot database for chunk c, if any. The
 // freeze source reads a completed chunk through this shared handle rather than
 // opening a second reader against the still-open writer.

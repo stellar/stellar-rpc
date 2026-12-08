@@ -44,15 +44,15 @@ func TestPendingDeletions_ColdArtifactDeferred(t *testing.T) {
 	assert.NoFileExists(t, cat.Layout().LedgerPackPath(c), "file destroyed at end of run")
 }
 
-// tickMetricsRecorder counts the two gauges the lifecycle tick could touch, to pin
-// which one it owns. Embeds NopMetrics for every other signal (Discard/Prune/etc.).
+// tickMetricsRecorder records the gauges a lifecycle run sets, and counts the
+// one it must not. Embeds NopMetrics for every other signal.
 type tickMetricsRecorder struct {
 	observability.NopMetrics
 
-	mu             sync.Mutex
-	lastCommitted  int
-	retentionFloor int
-	liveHotChunks  []int // every value set, in order
+	mu              sync.Mutex
+	lastCommitted   int
+	liveHotChunks   []int // every value set, in order
+	failedDeletions []int // every value set, in order
 }
 
 func (r *tickMetricsRecorder) LiveHotChunks(n int) {
@@ -67,15 +67,15 @@ func (r *tickMetricsRecorder) LastCommitted(uint32) {
 	r.lastCommitted++
 }
 
-func (r *tickMetricsRecorder) RetentionFloor(uint32) {
+func (r *tickMetricsRecorder) FailedDeletions(n int) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.retentionFloor++
+	r.failedDeletions = append(r.failedDeletions, n)
 }
 
-// TestRunLifecycleTick_DoesNotReEmitLastCommitted: the lifecycle tick owns the
-// retention-floor gauge but must NOT re-emit last-committed — its chunk-aligned value
-// would regress the ingestion loop's mid-chunk last-committed on every tick.
+// TestRunLifecycleTick_DoesNotReEmitLastCommitted: the lifecycle tick must NOT
+// re-emit last-committed — its chunk-aligned value would regress the ingestion
+// loop's mid-chunk last-committed on every tick.
 func TestRunLifecycleTick_DoesNotReEmitLastCommitted(t *testing.T) {
 	cat, _ := smallTxHashIndexCatalog(t, 1)
 	cfg := lifecycleTestConfig(t, cat, 0)
@@ -93,7 +93,6 @@ func TestRunLifecycleTick_DoesNotReEmitLastCommitted(t *testing.T) {
 
 	require.NoError(t, runLifecycle(context.Background(), cfg, cat, chunk.ID(0)))
 
-	assert.Positive(t, rec.retentionFloor, "the tick owns and emits the retention-floor gauge")
 	assert.Zero(t, rec.lastCommitted, "the tick must NOT re-emit last-committed (ingestion owns it)")
 }
 
@@ -118,6 +117,7 @@ func TestRunLifecycleTick_LiveHotChunksCountsAfterDestroy(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, has, "chunk 0's hot key is gone after the tick")
 	assert.Equal(t, []int{1}, rec.liveHotChunks, "only the live chunk remains, set once")
+	assert.Equal(t, []int{0}, rec.failedDeletions, "every destroy of the run succeeded")
 }
 
 // TestRunLifecycleTick_LiveHotChunksKeepsBusyHandle: a demoted chunk whose destroy
@@ -166,6 +166,7 @@ func TestRunLifecycleTick_LiveHotChunksKeepsBusyHandle(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, geometry.HotTransient, hs, "the demoted key survives the busy destroy")
 	assert.Equal(t, []int{2}, rec.liveHotChunks, "the transient chunk is still on disk and counts")
+	assert.Equal(t, []int{1}, rec.failedDeletions, "the busy destroy is the run's one failed deletion")
 }
 
 // ---------------------------------------------------------------------------

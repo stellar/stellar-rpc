@@ -22,6 +22,10 @@ type Transaction struct {
 	Successful       bool
 	Ledger           LedgerInfo
 
+	// InnerTransactionHash is the hex inner hash of a fee-bump, or "" when the
+	// result has no inner result pair.
+	InnerTransactionHash string
+
 	TransactionEvents []xdr.TransactionEventView
 	ContractEvents    [][]xdr.ContractEventView
 }
@@ -34,7 +38,7 @@ type TransactionReader interface {
 // ParseTransactionView reshapes an SDK transaction view into a Transaction; the
 // byte fields alias the view's buffer.
 func ParseTransactionView(txView ingest.LedgerTransactionView) Transaction {
-	return Transaction{
+	tx := Transaction{
 		TransactionHash:  hex.EncodeToString(txView.Hash[:]),
 		Result:           txView.Result,
 		Meta:             txView.Meta,
@@ -50,4 +54,8 @@ func ParseTransactionView(txView ingest.LedgerTransactionView) Transaction {
 		TransactionEvents: txView.TransactionEvents,
 		ContractEvents:    txView.ContractEvents,
 	}
+	if txView.InnerHash != ([32]byte{}) {
+		tx.InnerTransactionHash = hex.EncodeToString(txView.InnerHash[:])
+	}
+	return tx
 }

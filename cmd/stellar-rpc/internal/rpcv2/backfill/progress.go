@@ -36,12 +36,9 @@ type progress struct {
 }
 
 func newProgress(cfg ExecConfig, plan Plan, start time.Time) *progress {
-	// Only a pass with work republishes. A steady-state tick resolves an empty
-	// plan, and zeroing both gauges there would erase the finished backfill.
-	if len(plan.ChunkBuilds) > 0 {
-		cfg.metrics().BackfillPlanned(len(plan.ChunkBuilds))
-		cfg.metrics().BackfillCompleted(0)
-	}
+	// An empty plan publishes too: zero work remaining is its true value.
+	cfg.metrics().ChunksRemaining(len(plan.ChunkBuilds))
+	cfg.metrics().TxHashIndexesRemaining(len(plan.IndexBuilds))
 	return &progress{
 		logger:  cfg.Logger,
 		metrics: cfg.metrics(),
@@ -82,7 +79,7 @@ func (p *progress) chunkFrozen(cb ChunkBuild) {
 	done, total, written, flight := p.chunksDone, p.chunks, p.bytes, p.inFlight
 	// Under the lock: two workers finishing together could otherwise Set in the
 	// opposite order to the one they counted in. Not a race the detector sees.
-	p.metrics.BackfillCompleted(done)
+	p.metrics.ChunksRemaining(total - done)
 	p.mu.Unlock()
 
 	elapsed := time.Since(p.start)
@@ -131,9 +128,12 @@ func (p *progress) indexBuilt(b IndexBuild, dur time.Duration, err error) {
 	}
 	if err == nil {
 		// Only a build that produced an index is progress.
+		// Set under the lock, so two builds that finish together publish in
+		// the order of their counts.
 		p.mu.Lock()
 		p.indexDone++
 		fields["done"], fields["of"] = p.indexDone, p.indexes
+		p.metrics.TxHashIndexesRemaining(p.indexes - p.indexDone)
 		p.mu.Unlock()
 	}
 	switch {

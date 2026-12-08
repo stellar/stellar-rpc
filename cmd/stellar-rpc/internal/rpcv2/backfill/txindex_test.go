@@ -269,8 +269,6 @@ func TestBuildThenSweep_RollingPredecessorDemotedNotSwept(t *testing.T) {
 func TestBuildThenSweep_TerminalDemotesAndSweepsAllInputs(t *testing.T) {
 	cat, _ := smallTxHashIndexCatalog(t, 4) // window 0 = chunks [0,3]
 	cfg := testBuildConfig(cat)
-	rec := newRecordingMetrics()
-	cfg.Metrics = rec
 
 	var all []txEntry
 	for c := chunk.ID(0); c <= 3; c++ {
@@ -284,10 +282,6 @@ func TestBuildThenSweep_TerminalDemotesAndSweepsAllInputs(t *testing.T) {
 
 	// Terminal build [0,3]: hi == window-last 3.
 	require.NoError(t, buildThenSweep(context.Background(), IndexBuild{Index: 0, Lo: 0, Hi: 3}, cfg))
-
-	// The eager sweep reports one Prune covering the 4 demoted .bin inputs.
-	require.Len(t, rec.prune, 1)
-	require.Equal(t, 4, rec.prune[0].count)
 
 	// Frozen full-window coverage.
 	frozen, ok, err := cat.FrozenTxHashIndex(0)
@@ -323,6 +317,8 @@ func TestBuildThenSweep_TerminalDemotesAndSweepsAllInputs(t *testing.T) {
 func TestBuildTxhashIndex_SkipsWhenCoverageAlreadyFrozen(t *testing.T) {
 	cat, _ := rpcv2test.OpenTestCatalog(t, 4)
 	cfg := testBuildConfig(cat)
+	rec := newRecordingMetrics()
+	cfg.Metrics = rec
 
 	e := txEntry{hashAt(300), seqIn(0, 3)}
 	freezeChunkBin(t, cat, 0, []txEntry{e})
@@ -353,6 +349,7 @@ func TestBuildTxhashIndex_SkipsWhenCoverageAlreadyFrozen(t *testing.T) {
 	after, err := os.Stat(idxPath)
 	require.NoError(t, err)
 	require.Equal(t, before.ModTime(), after.ModTime(), "skipped build must not rewrite the .idx")
+	require.Len(t, rec.rebuild, 1, "the build reports its time once; the skip reports none")
 
 	// Still exactly one frozen coverage.
 	keys, err := cat.TxHashIndexKeys(0)
@@ -369,6 +366,8 @@ func TestBuildTxhashIndex_SkipsWhenCoverageAlreadyFrozen(t *testing.T) {
 func TestBuildTxhashIndex_PreconditionFailsLoudly(t *testing.T) {
 	cat, _ := smallTxHashIndexCatalog(t, 4)
 	cfg := testBuildConfig(cat)
+	rec := newRecordingMetrics()
+	cfg.Metrics = rec
 
 	// Chunk 0 frozen, chunk 1 absent (never produced).
 	freezeChunkBin(t, cat, 0, []txEntry{{hashAt(400), seqIn(0, 1)}})
@@ -389,6 +388,7 @@ func TestBuildTxhashIndex_PreconditionFailsLoudly(t *testing.T) {
 	err = buildTxhashIndex(context.Background(), 0, 0, 1, cfg)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "precondition violated")
+	require.Empty(t, rec.rebuild, "a failed build reports no time")
 }
 
 // ---------------------------------------------------------------------------

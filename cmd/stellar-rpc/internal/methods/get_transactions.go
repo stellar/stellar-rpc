@@ -174,6 +174,10 @@ func transactionInfo(tx store.Transaction, format string) (protocol.TransactionI
 		},
 		LedgerCloseTime: tx.Ledger.CloseTime,
 	}
+	if tx.FeeBump {
+		txInfo.FeeBumpTransactionHash = tx.TransactionHash
+		txInfo.InnerTransactionHash = tx.InnerTransactionHash
+	}
 
 	switch format {
 	case protocol.FormatJSON:

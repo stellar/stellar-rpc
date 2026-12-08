@@ -3,6 +3,7 @@ package txhash
 import (
 	"context"
 	"fmt"
+	"os"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -17,6 +18,21 @@ import (
 func TestOpenColdReader_NonExistentErrors(t *testing.T) {
 	_, err := OpenColdReader(filepath.Join(t.TempDir(), "missing.idx"), fixtureMeta())
 	assert.Error(t, err)
+}
+
+// The lookup only opens the index of a coverage the snapshot holds as frozen,
+// so a missing file must count; an index that is there must not.
+func TestMissingIndexOpens_CountsAbsentFileOnly(t *testing.T) {
+	before := MissingIndexOpens()
+	_, err := OpenColdReader(filepath.Join(t.TempDir(), "missing.idx"), fixtureMeta())
+	require.Error(t, err)
+	assert.Equal(t, before+1, MissingIndexOpens())
+
+	idxPath, _ := buildColdFixture(t, 4)
+	r, err := OpenColdReader(idxPath, fixtureMeta())
+	require.NoError(t, err)
+	require.NoError(t, r.Close())
+	assert.Equal(t, before+1, MissingIndexOpens())
 }
 
 func TestColdReader_GetHitAndMiss(t *testing.T) {
@@ -158,4 +174,39 @@ func TestColdReader_ConcurrentGets(t *testing.T) {
 	for err := range errCh {
 		t.Error(err)
 	}
+}
+
+// A truncated index is damage, not a missing file. A short cut fails the
+// open; a longer cut opens and fails each lookup. Both return
+// stores.ErrCorrupt and count.
+func TestColdReader_TruncatedIndexIsCorrupt(t *testing.T) {
+	truncated := func(t *testing.T, keep int) (string, []fixtureEntry) {
+		t.Helper()
+		idxPath, entries := buildColdFixture(t, 64)
+		b, err := os.ReadFile(idxPath)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(idxPath, b[:len(b)/keep], 0o600))
+		return idxPath, entries
+	}
+
+	t.Run("open", func(t *testing.T) {
+		idxPath, _ := truncated(t, 4)
+		missing, corrupt := MissingIndexOpens(), stores.CorruptFileReads()
+		_, err := OpenColdReader(idxPath, fixtureMeta())
+		require.ErrorIs(t, err, stores.ErrCorrupt)
+		assert.Equal(t, missing, MissingIndexOpens())
+		assert.Greater(t, stores.CorruptFileReads(), corrupt)
+	})
+
+	t.Run("lookup", func(t *testing.T) {
+		idxPath, entries := truncated(t, 2)
+		r, err := OpenColdReader(idxPath, fixtureMeta())
+		require.NoError(t, err, "the header and metadata are whole")
+		t.Cleanup(func() { _ = r.Close() })
+
+		corrupt := stores.CorruptFileReads()
+		_, err = r.Get(entries[0].hash)
+		require.ErrorIs(t, err, stores.ErrCorrupt)
+		assert.Greater(t, stores.CorruptFileReads(), corrupt)
+	})
 }
