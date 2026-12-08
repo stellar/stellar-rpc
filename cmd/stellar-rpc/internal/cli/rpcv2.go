@@ -21,7 +21,7 @@ func (e *Entry) rpcv2Command(runErr *error) *cobra.Command {
 
 	root := &cobra.Command{
 		Use:   "stellar-rpc",
-		Short: "Run the full-history streaming ingestion daemon (rpcv2)",
+		Short: "Run the Stellar RPC service (tiered storage, any history window)",
 		Run: func(cmd *cobra.Command, _ []string) {
 			*runErr = e.runRPCv2(cmd, configPath, printRuntimeConfig)
 		},
