@@ -53,7 +53,7 @@ func (e *Entry) rpcv2Command(runErr *error) *cobra.Command {
 
 func (e *Entry) runRPCv2(cmd *cobra.Command, configPath string, printRuntimeConfig bool) error {
 	if configPath == "" {
-		return errors.New("rpcv2 mode needs a config file: pass --" + ConfigPathFlag + " or set " + ConfigPathEnv)
+		return errors.New("tiered storage needs a new config file: pass --" + ConfigPathFlag + " or set " + ConfigPathEnv)
 	}
 	if printRuntimeConfig {
 		cfg, err := v2config.LoadConfigWithFlags(configPath, cmd.Flags())
