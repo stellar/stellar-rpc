@@ -105,7 +105,7 @@ type Tuning struct {
 
 	// BottommostFileCompactionDelay is RocksDB's bottommost_file_compaction_delay:
 	// how many seconds old a bottom-level file must be before RocksDB rewrites
-	// it once a snapshot is released. grocksdb has no setter for it, so a
-	// writable store sets it on every CF by name after the open.
+	// it once a snapshot is released. grocksdb has no setter for it, so every
+	// CF's options start from an options string that sets it.
 	BottommostFileCompactionDelay uint32
 }

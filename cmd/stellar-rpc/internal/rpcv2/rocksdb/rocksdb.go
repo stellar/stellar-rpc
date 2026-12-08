@@ -775,15 +775,21 @@ func (s *Store) constructAndOpen() error {
 	}
 
 	cfNames := resolveCFNames(s.cfg)
+	optionsString := fmt.Sprintf("bottommost_file_compaction_delay=%d", s.cfg.Tuning.BottommostFileCompactionDelay)
+	cfOpts := make([]*grocksdb.Options, len(cfNames))
+	for i := range cfOpts {
+		if cfOpts[i], err = grocksdb.GetOptionsFromString(nil, optionsString); err != nil {
+			for _, created := range cfOpts[:i] {
+				created.Destroy()
+			}
+			return fmt.Errorf("rocksdb: open %s: %w", abs, err)
+		}
+	}
+
 	opts := grocksdb.NewDefaultOptions()
 	if creating {
 		opts.SetCreateIfMissing(true)
 		opts.SetCreateIfMissingColumnFamilies(true)
-	}
-
-	cfOpts := make([]*grocksdb.Options, len(cfNames))
-	for i := range cfOpts {
-		cfOpts[i] = grocksdb.NewDefaultOptions()
 	}
 
 	s.applyTuning(opts, cfNames, cfOpts)
@@ -801,14 +807,6 @@ func (s *Store) constructAndOpen() error {
 		db, cfHandles, err = grocksdb.OpenDbForReadOnlyColumnFamilies(opts, abs, cfNames, cfOpts, false)
 	} else {
 		db, cfHandles, err = grocksdb.OpenDbColumnFamilies(opts, abs, cfNames, cfOpts)
-		if err == nil {
-			if err = setBottommostFileCompactionDelay(db, cfHandles, s.cfg.Tuning.BottommostFileCompactionDelay); err != nil {
-				for _, cfh := range cfHandles {
-					cfh.Destroy()
-				}
-				db.Close()
-			}
-		}
 	}
 	elapsed := time.Since(start)
 	if err != nil {
@@ -932,19 +930,6 @@ func applyDBTuning(opts *grocksdb.Options, t Tuning) {
 	if t.WALBytesPerSyncMB > 0 {
 		opts.SetWALBytesPerSync(uint64(t.WALBytesPerSyncMB) << 20)
 	}
-}
-
-func setBottommostFileCompactionDelay(db *grocksdb.DB, cfHandles []*grocksdb.ColumnFamilyHandle, seconds uint32) error {
-	if seconds == 0 {
-		return nil
-	}
-	value := strconv.FormatUint(uint64(seconds), 10)
-	for _, cfh := range cfHandles {
-		if err := db.SetOptionsCF(cfh, []string{"bottommost_file_compaction_delay"}, []string{value}); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 // applySharedTableOptions builds one BBTO per CF, referencing the
