@@ -158,7 +158,7 @@ func runDaemonWith(ctx context.Context, configPath string, opts daemonOptions) e
 	logger.WithFields(supportlog.F{
 		"version": version.Version,
 		"commit":  version.CommitHash,
-		"mode":    "rpcv2",
+		"mode":    "tiered",
 	}).Info("starting Stellar RPC")
 
 	paths := cfg.ResolvePaths()
