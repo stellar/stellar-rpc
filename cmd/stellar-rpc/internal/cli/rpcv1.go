@@ -16,7 +16,7 @@ func (e *Entry) rpcv1Command(runErr *error) (*cobra.Command, error) {
 
 	root := &cobra.Command{
 		Use:   "stellar-rpc",
-		Short: "Start the remote stellar-rpc server (rpcv1)",
+		Short: "Run the Stellar RPC service (legacy storage, recent history only)",
 		Run: func(_ *cobra.Command, _ []string) {
 			*runErr = e.runRPCv1(&cfg)
 		},
