@@ -7,7 +7,7 @@
 // time. Backfill writers use the same format. Choosing one format
 // here means no re-serialization happens anywhere downstream.
 //
-// Format (version 0x01):
+// Format (version 0x01, an event with no inner transaction hash):
 //
 //	offset  size  field
 //	0       1     version            (0x01)
@@ -19,6 +19,20 @@
 //	53      4     eventIdx           (uint32 BE)
 //	57      4     contractEventLen N (uint32 BE)
 //	61      N     contractEvent      (xdr.ContractEvent.MarshalBinary)
+//
+// Format (version 0x02, an event with an inner transaction hash): the inner
+// transaction hash follows txHash, and the 0x01 fields from ledgerSequence
+// onward follow it at offsets shifted by 32.
+//
+//	offset  size  field
+//	0       1     version            (0x02)
+//	1       32    txHash             (xdr.Hash, the outer fee-bump hash)
+//	33      32    innerTxHash        (xdr.Hash)
+//	65      ...   ledgerSequence .. contractEvent, as in 0x01
+//
+// The writer uses 0x02 only for a non-zero inner hash, so events of other
+// transactions keep the 0x01 bytes, and one events.pack can hold both
+// versions.
 //
 // eventIdx is the per-event index within its (ledger, txIdx, opIdx) cursor
 // group: an operation event's position within its operation, and a V4 stage
@@ -54,8 +68,13 @@ import (
 	"github.com/stellar/go-stellar-sdk/xdr"
 )
 
-// PayloadVersion is the current event payload format version.
+// PayloadVersion is the event payload format version for an event with no
+// inner transaction hash.
 const PayloadVersion byte = 0x01
+
+// PayloadVersionInnerTx is the event payload format version for an event that
+// carries an inner transaction hash.
+const PayloadVersionInnerTx byte = 0x02
 
 const (
 	versionLen        = 1
@@ -71,6 +90,9 @@ const (
 	// the variable-length ContractEvent XDR bytes.
 	headerLen = versionLen + txHashLen + ledgerSeqLen + txIdxLen + opIdxLen +
 		ledgerClosedAtLen + eventIdxLen + contractEventLen
+
+	// innerHeaderLen is headerLen for version 0x02.
+	innerHeaderLen = headerLen + txHashLen
 )
 
 // ErrUnknownPayloadVersion is returned by Unmarshal when the leading
@@ -95,7 +117,11 @@ var ErrPayloadLengthMismatch = errors.New("events: payload length mismatch")
 // keeps the reader path self-contained: no inverse-lookup against
 // events_offsets at fetch time.
 type Payload struct {
-	TxHash         xdr.Hash
+	TxHash xdr.Hash
+	// InnerTxHash is the inner transaction hash of a fee-bump transaction
+	// (CAP-15). It is zero when the result has no inner result pair and for
+	// events stored before this field existed.
+	InnerTxHash    xdr.Hash
 	LedgerSequence uint32
 	TxIdx          uint32
 	OpIdx          uint32
@@ -129,7 +155,7 @@ func (p *Payload) MarshalInto(dst []byte) ([]byte, error) {
 	}
 	eventBytes := p.ContractEventBytes
 
-	need := headerLen + len(eventBytes)
+	need := p.encodedLen()
 	buf := dst[:0]
 	if cap(buf) < need {
 		buf = make([]byte, need)
@@ -138,9 +164,16 @@ func (p *Payload) MarshalInto(dst []byte) ([]byte, error) {
 	}
 	off := 0
 	buf[off] = PayloadVersion
+	if p.hasInnerTxHash() {
+		buf[off] = PayloadVersionInnerTx
+	}
 	off += versionLen
 	copy(buf[off:off+txHashLen], p.TxHash[:])
 	off += txHashLen
+	if p.hasInnerTxHash() {
+		copy(buf[off:off+txHashLen], p.InnerTxHash[:])
+		off += txHashLen
+	}
 	binary.BigEndian.PutUint32(buf[off:], p.LedgerSequence)
 	off += ledgerSeqLen
 	binary.BigEndian.PutUint32(buf[off:], p.TxIdx)
@@ -184,6 +217,18 @@ func (p *Payload) Unmarshal(data []byte) error {
 	return nil
 }
 
+// encodedLen returns the length of p's wire form.
+func (p *Payload) encodedLen() int {
+	if p.hasInnerTxHash() {
+		return innerHeaderLen + len(p.ContractEventBytes)
+	}
+	return headerLen + len(p.ContractEventBytes)
+}
+
+func (p *Payload) hasInnerTxHash() bool {
+	return p.InnerTxHash != xdr.Hash{}
+}
+
 // unmarshalHeader parses the fixed-width header out of data into p's
 // scalar fields and returns the raw ContractEvent XDR bytes (a slice
 // into data).
@@ -191,16 +236,27 @@ func (p *Payload) unmarshalHeader(data []byte) ([]byte, error) {
 	if len(data) < versionLen {
 		return nil, ErrShortPayloadBuffer
 	}
-	if data[0] != PayloadVersion {
+	hdrLen := headerLen
+	switch data[0] {
+	case PayloadVersion:
+	case PayloadVersionInnerTx:
+		hdrLen = innerHeaderLen
+	default:
 		return nil, fmt.Errorf("%w: 0x%02x", ErrUnknownPayloadVersion, data[0])
 	}
-	if len(data) < headerLen {
+	if len(data) < hdrLen {
 		return nil, ErrShortPayloadBuffer
 	}
 
 	off := versionLen
 	copy(p.TxHash[:], data[off:off+txHashLen])
 	off += txHashLen
+	// Clear it for 0x01 too: callers reuse one Payload across records.
+	p.InnerTxHash = xdr.Hash{}
+	if data[0] == PayloadVersionInnerTx {
+		copy(p.InnerTxHash[:], data[off:off+txHashLen])
+		off += txHashLen
+	}
 	p.LedgerSequence = binary.BigEndian.Uint32(data[off:])
 	off += ledgerSeqLen
 	p.TxIdx = binary.BigEndian.Uint32(data[off:])

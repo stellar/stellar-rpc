@@ -1120,3 +1120,51 @@ func TestColdPayloadErr(t *testing.T) {
 	}
 	require.Equal(t, before+2, stores.CorruptFileReads())
 }
+
+// TestColdReader_MixedPayloadVersions tests that one events.pack holding 0x02
+// and 0x01 records reads back through FetchEvents and FetchRange.
+func TestColdReader_MixedPayloadVersions(t *testing.T) {
+	const chunkID = chunk.ID(0)
+	dir := t.TempDir()
+	first := chunkID.FirstLedger()
+	cw, err := NewColdWriter(chunkID, dir, ColdWriterOptions{})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = cw.Close() })
+
+	want := []Payload{
+		makeColdPayload(first, 1, "a"),
+		makeColdPayload(first, 2, "b"),
+		makeColdPayload(first, 3, "c"),
+	}
+	want[0].InnerTxHash[0] = 0x0a
+	want[2].InnerTxHash[0] = 0x0c
+	idx := NewBitmaps()
+	for i, p := range want {
+		require.NoError(t, cw.Append(p))
+		idx.AddTo(contractTerm(p).Key(testIndexSecret), uint32(i))
+	}
+	offsets := NewLedgerOffsets(first)
+	require.NoError(t, offsets.Append(first, uint32(len(want))))
+	require.NoError(t, cw.Finish(offsets))
+	require.NoError(t, writeColdIndex(context.Background(), chunkID, idx, dir, testIndexSecret))
+
+	cr, err := OpenColdReader(chunkID, ColdDirs{Data: dir, Index: dir}, ColdReaderOptions{})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = cr.Close() })
+
+	fetched, err := cr.FetchEvents(context.Background(), []uint32{0, 1, 2})
+	require.NoError(t, err)
+	require.Len(t, fetched, len(want))
+	for i := range want {
+		assert.Equal(t, want[i].InnerTxHash, fetched[i].InnerTxHash, "FetchEvents %d", i)
+		assert.Equal(t, want[i].TxIdx, fetched[i].TxIdx, "FetchEvents %d", i)
+	}
+	i := 0
+	for p, err := range cr.FetchRange(context.Background(), 0, uint32(len(want))) {
+		require.NoError(t, err)
+		assert.Equal(t, want[i].InnerTxHash, p.InnerTxHash, "FetchRange %d", i)
+		assert.Equal(t, dataSym(t, want[i]), dataSym(t, p), "FetchRange %d", i)
+		i++
+	}
+	assert.Equal(t, len(want), i)
+}

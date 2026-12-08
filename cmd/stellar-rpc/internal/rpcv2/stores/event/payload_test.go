@@ -1,6 +1,7 @@
 package event
 
 import (
+	"bytes"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
@@ -145,10 +146,149 @@ func TestUnmarshalRejectsUnknownVersion(t *testing.T) {
 	err = got.Unmarshal(buf)
 	require.ErrorIs(t, err, ErrUnknownPayloadVersion)
 
-	// Also reject a zero version byte — only 0x01 is valid today.
-	buf[0] = 0x00
-	err = got.Unmarshal(buf)
-	require.ErrorIs(t, err, ErrUnknownPayloadVersion)
+	// Also reject a zero version byte and 0x03: only 0x01 and 0x02 are valid.
+	for _, v := range []byte{0x00, 0x03} {
+		buf[0] = v
+		err = got.Unmarshal(buf)
+		require.ErrorIs(t, err, ErrUnknownPayloadVersion)
+	}
+}
+
+// TestMarshalV1BytesPinned tests that a payload with no inner hash encodes to
+// the 0x01 layout byte for byte and decodes with a zero inner hash.
+func TestMarshalV1BytesPinned(t *testing.T) {
+	p := Payload{
+		TxHash:             makeTxHash(0xab),
+		LedgerSequence:     50_002,
+		TxIdx:              7,
+		OpIdx:              2,
+		LedgerClosedAt:     1_700_000_000,
+		EventIdx:           3,
+		ContractEventBytes: eventBytesFor(t, "TRANSFER"),
+	}
+	want := []byte{0x01}
+	want = append(want, p.TxHash[:]...)
+	want = binary.BigEndian.AppendUint32(want, 50_002)
+	want = binary.BigEndian.AppendUint32(want, 7)
+	want = binary.BigEndian.AppendUint32(want, 2)
+	want = binary.BigEndian.AppendUint64(want, 1_700_000_000)
+	want = binary.BigEndian.AppendUint32(want, 3)
+	want = binary.BigEndian.AppendUint32(want, uint32(len(p.ContractEventBytes)))
+	want = append(want, p.ContractEventBytes...)
+
+	buf, err := p.Marshal()
+	require.NoError(t, err)
+	assert.Equal(t, want, buf)
+
+	var got Payload
+	require.NoError(t, got.Unmarshal(buf))
+	assert.Equal(t, xdr.Hash{}, got.InnerTxHash)
+}
+
+// TestMarshalUnmarshalInnerTxHash tests the 0x02 round trip: the inner hash
+// follows txHash and the remaining bytes equal the 0x01 encoding.
+func TestMarshalUnmarshalInnerTxHash(t *testing.T) {
+	p := Payload{
+		TxHash:             makeTxHash(0xab),
+		InnerTxHash:        makeTxHash(0xcd),
+		LedgerSequence:     50_002,
+		TxIdx:              7,
+		OpIdx:              2,
+		LedgerClosedAt:     1_700_000_000,
+		EventIdx:           3,
+		ContractEventBytes: eventBytesFor(t, "TRANSFER"),
+	}
+	buf, err := p.Marshal()
+	require.NoError(t, err)
+	require.Len(t, buf, innerHeaderLen+len(p.ContractEventBytes))
+	assert.Equal(t, PayloadVersionInnerTx, buf[0])
+	assert.Equal(t, p.TxHash[:], buf[1:33])
+	assert.Equal(t, p.InnerTxHash[:], buf[33:65])
+
+	v1 := p
+	v1.InnerTxHash = xdr.Hash{}
+	v1Buf, err := v1.Marshal()
+	require.NoError(t, err)
+	assert.Equal(t, v1Buf[versionLen+txHashLen:], buf[versionLen+2*txHashLen:])
+
+	var got Payload
+	require.NoError(t, got.Unmarshal(buf))
+	assert.Equal(t, p, got)
+
+	again, err := got.Marshal()
+	require.NoError(t, err)
+	assert.Equal(t, buf, again)
+}
+
+// TestUnmarshalInnerTxHashResetOnReuse tests that decoding a 0x01 record into
+// a Payload that held a 0x02 record clears the inner hash.
+func TestUnmarshalInnerTxHashResetOnReuse(t *testing.T) {
+	withInner, err := (&Payload{
+		TxHash: makeTxHash(0x01), InnerTxHash: makeTxHash(0x02), ContractEventBytes: eventBytesFor(t, "A"),
+	}).Marshal()
+	require.NoError(t, err)
+	without, err := (&Payload{TxHash: makeTxHash(0x03), ContractEventBytes: eventBytesFor(t, "B")}).Marshal()
+	require.NoError(t, err)
+
+	var p Payload
+	require.NoError(t, p.Unmarshal(withInner))
+	assert.Equal(t, makeTxHash(0x02), p.InnerTxHash)
+	require.NoError(t, p.Unmarshal(without))
+	assert.Equal(t, xdr.Hash{}, p.InnerTxHash)
+	assert.Equal(t, makeTxHash(0x03), p.TxHash)
+}
+
+// TestUnmarshalRejectsWrongLengthInnerTx tests the exact-length check for
+// 0x02 records.
+func TestUnmarshalRejectsWrongLengthInnerTx(t *testing.T) {
+	p := Payload{
+		TxHash: makeTxHash(0x01), InnerTxHash: makeTxHash(0x02), ContractEventBytes: eventBytesFor(t, "X"),
+	}
+	buf, err := p.Marshal()
+	require.NoError(t, err)
+
+	var got Payload
+	err = got.Unmarshal(append(bytes.Clone(buf), 0x00))
+	require.ErrorIs(t, err, ErrPayloadLengthMismatch)
+
+	err = got.Unmarshal(buf[:len(buf)-1])
+	require.ErrorIs(t, err, ErrShortPayloadBuffer)
+
+	err = got.Unmarshal(buf[:innerHeaderLen-1])
+	require.ErrorIs(t, err, ErrShortPayloadBuffer)
+
+	// A 0x01 record relabeled 0x02 must not decode.
+	v1, err := (&Payload{TxHash: makeTxHash(0x01), ContractEventBytes: eventBytesFor(t, "X")}).Marshal()
+	require.NoError(t, err)
+	v1[0] = PayloadVersionInnerTx
+	err = got.Unmarshal(v1)
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, ErrShortPayloadBuffer) || errors.Is(err, ErrPayloadLengthMismatch), "got %v", err)
+}
+
+// TestMarshalLedgerEventsMixedVersions tests that one ledger can hold 0x01
+// and 0x02 records and that each decodes back.
+func TestMarshalLedgerEventsMixedVersions(t *testing.T) {
+	payloads := []Payload{
+		{TxHash: makeTxHash(0x01), InnerTxHash: makeTxHash(0x0a), ContractEventBytes: eventBytesFor(t, "A")},
+		{TxHash: makeTxHash(0x02), ContractEventBytes: eventBytesFor(t, "B")},
+		{TxHash: makeTxHash(0x03), InnerTxHash: makeTxHash(0x0c), ContractEventBytes: eventBytesFor(t, "C")},
+	}
+	e, err := MarshalLedgerEvents(2, payloads)
+	require.NoError(t, err)
+	want := 0
+	for i := range payloads {
+		want += payloads[i].encodedLen()
+	}
+	assert.Equal(t, want, cap(e.data), "the size estimate must be exact")
+
+	var got Payload
+	for i := range payloads {
+		require.NoError(t, got.Unmarshal(e.event(uint32(i))))
+		assert.Equal(t, payloads[i].TxHash, got.TxHash, "event %d", i)
+		assert.Equal(t, payloads[i].InnerTxHash, got.InnerTxHash, "event %d", i)
+		assert.Equal(t, payloads[i].ContractEventBytes, got.ContractEventBytes, "event %d", i)
+	}
 }
 
 func TestUnmarshalRejectsEmptyBuffer(t *testing.T) {

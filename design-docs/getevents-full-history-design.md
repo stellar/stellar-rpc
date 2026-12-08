@@ -41,6 +41,7 @@ During ingestion, the system attaches metadata from the surrounding ledger conte
 | Field | Notes |
 | :---- | :---- |
 | txHash | Transaction hash |
+| innerTxHash | Inner transaction hash, for a fee-bump transaction only |
 | transactionIndex | Position of the transaction within the ledger |
 | operationIndex | Position of the operation within the transaction |
 | ledger | Ledger sequence number |

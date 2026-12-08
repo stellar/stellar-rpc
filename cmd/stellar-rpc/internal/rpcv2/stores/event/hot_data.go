@@ -34,7 +34,7 @@ type LedgerEvents struct {
 func MarshalLedgerEvents(seq uint32, payloads []Payload) (LedgerEvents, error) {
 	size := 0
 	for i := range payloads {
-		size += headerLen + len(payloads[i].ContractEventBytes)
+		size += payloads[i].encodedLen()
 	}
 	e := LedgerEvents{seq: seq, data: make([]byte, 0, size), ends: make([]uint32, len(payloads))}
 	for i := range payloads {
