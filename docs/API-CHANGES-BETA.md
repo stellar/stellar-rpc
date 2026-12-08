@@ -115,7 +115,7 @@ Rules:
   - `transactionIndex`: `<number>` Position of the transaction in the ledger, starting at 1.
   - `operationIndex`: `<number>` Position of the operation in the transaction, starting at 0.
   - `txHash`: `<string>` Hash of the transaction.
-  - `innerTxHash`: `<string>` Hash of the inner transaction, for an event of a fee-bump transaction. `txHash` is then the hash of the fee-bump transaction. Absent unless the result code is `txFEE_BUMP_INNER_SUCCESS` or `txFEE_BUMP_INNER_FAILED`. Also absent for events that the node stored before it got this field. A missing `innerTxHash` does not mean the transaction is not a fee-bump: call `getTransaction` with `txHash` to check `feeBump`. `getEvents` returns this field too.
+  - `innerTxHash`: `<string>` Hash of the inner transaction, for an event of a fee-bump transaction. `txHash` is then the hash of the fee-bump transaction. Absent unless the result code is `txFEE_BUMP_INNER_SUCCESS` or `txFEE_BUMP_INNER_FAILED`. A missing `innerTxHash` does not mean the transaction is not a fee-bump: call `getTransaction` with `txHash` to check `feeBump`. `getEvents` returns this field too.
   - `topic`: `<string[]>` Topics as base64-encoded XDR. Present when `xdrFormat` is `base64`.
   - `value`: `<string>` Event value as base64-encoded XDR. Present when `xdrFormat` is `base64`.
   - `topicJson`: `<object[]>` Topics as JSON. Present when `xdrFormat` is `json`.
