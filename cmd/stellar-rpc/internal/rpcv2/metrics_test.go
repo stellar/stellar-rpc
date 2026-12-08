@@ -44,8 +44,10 @@ func TestRunDaemon_ExposesProcessMetrics(t *testing.T) {
 	logger.WithError(errors.New("test-error")).Error("test error 2")
 
 	body := scrapeMetrics(t, "http://"+adminEndpoint+"/metrics")
-	assert.Contains(t, body, "soroban_rpc_build_info{")
-	assert.Contains(t, body, "soroban_rpc_log_error_total 2")
+	assert.Contains(t, body, "stellar_rpc_build_info{")
+	assert.Contains(t, body, "stellar_rpc_log_error_total 2")
+	// rpcv2 serves no metric under the old namespace.
+	assert.NotContains(t, body, "soroban_rpc_")
 	assert.Contains(t, body, "go_goroutines ")
 	assert.Contains(t, body, "process_start_time_seconds ")
 	// The ingest sink registers under the stellar_rpc namespace.

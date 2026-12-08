@@ -62,7 +62,7 @@ func TestNew_WiresBothClientsAtTheirPorts(t *testing.T) {
 		"one http.Client per server, so the metrics-wrapped submission path never shares a Client with queries")
 	assert.Same(t, registry, d.MetricsRegistry(),
 		"handlers must register on the daemon's real registry, not a throwaway")
-	assert.Equal(t, host.PrometheusNamespace, d.MetricsNamespace())
+	assert.Equal(t, host.StellarPrometheusNamespace, d.MetricsNamespace())
 }
 
 func TestCoreClient_PublishesTxsubMetrics(t *testing.T) {
@@ -105,8 +105,8 @@ func TestCoreClient_PublishesTxsubMetrics(t *testing.T) {
 	for _, family := range families {
 		names = append(names, family.GetName())
 	}
-	assert.Contains(t, names, "soroban_rpc_txsub_submission_duration_seconds")
-	assert.Contains(t, names, "soroban_rpc_txsub_operation_count")
+	assert.Contains(t, names, "stellar_rpc_txsub_submission_duration_seconds")
+	assert.Contains(t, names, "stellar_rpc_txsub_operation_count")
 }
 
 func TestNew_NamespaceOverride(t *testing.T) {
