@@ -9,7 +9,7 @@ It keeps two tiers of data. **Hot** data is the most recent ledgers near the net
 The daemon does three things:
 
 - **Backfills on startup.** Before it serves anything, it runs backfill as a subroutine to bring what's on disk in line with the current retention window. It pulls every chunk inside that window that isn't already frozen from a configured bulk source: an object-store lake read through BSB (the Buffered Storage Backend) when one is configured, otherwise captive core replaying from the history archives. It skips the partial chunk still forming at the tip; hot-DB ingestion fills that one once it starts. This single mechanism covers a first-ever start, gaps left by downtime, and gaps opened by widening retention.
-- **Ingests** live ledgers from `CaptiveStellarCore` into one hot RocksDB per chunk — ledgers, transaction hashes, and events as column families, written in one atomic batch per ledger.
+- **Ingests** live ledgers from `CaptiveStellarCore` into one hot RocksDB per chunk — ledgers, transaction hashes, and events as column families. Each ledger and its event count are written in one atomic batch. The tx-hash rows, the event payloads and the events term index are derived from the ledger: they are held in memory and loaded into their column families as sorted files, one full window or slab at a time.
 - **Freezes** completed chunks to immutable files, **rebuilds** the current tx-hash index from its frozen inputs on every chunk boundary, and **prunes** superseded and past-retention artifacts. All run in a background lifecycle goroutine.
 
 ---
@@ -46,110 +46,96 @@ One TOML file configures the daemon, passed as `--config-path` to the binary in 
 
 Every TOML leaf is also settable from the command line:
 
-- One flag per leaf, named by its dotted TOML path: `--storage.default_data_dir`, `--service.methods.getLedgers.queue_limit`.
+- One flag per leaf, named by its dotted TOML path: `--storage.data_path`, `--service.methods.getLedgers.queue_limit`.
 - The flag set is derived from the config structs by reflection, so it can never drift from the file schema.
 - Precedence: specificity beats source; within a tier, a set flag beats the file; compiled defaults are the last tier.
 - Map-valued keys merge per entry (`--backfill.datastore.params=region=x` sets one param and keeps the file's others); list-valued keys are replaced wholesale.
 - `--config-path` stays required — the file is the source of truth, flags are one-off overrides.
 - No environment variables.
 
-**[service]** — the JSON-RPC read-serving policy (#882; the read server enforces the serving limits — #908 — and live ingestion feeds the `[service.fee_stats]` windows — #881). Key naming: camelCase only for the JSON-RPC method table names, snake_case elsewhere. Durations are strings (`"10s"`); any duration under 1ms is rejected (a bare TOML integer parses as nanoseconds).
+**Value formats.** A byte size is a number of bytes or a string with a binary unit: `"256MiB"` (B, KiB, MiB, GiB, TiB). Decimal units such as `MB` are rejected as ambiguous, and so are fractions.
+
+**[service]** — the JSON-RPC read-serving policy (#882; the read server enforces the serving limits — #908 — and live ingestion feeds the `[service.methods.getFeeStats]` windows — #881). Key naming: camelCase only for the JSON-RPC method table names, snake_case elsewhere. Durations are strings (`"10s"`); any duration under 1ms is rejected (a bare TOML integer parses as nanoseconds).
 
 | Key | Type | Default | Description |
 |---|---|---|---|
 | `endpoint` | string | `localhost:8000` | JSON-RPC listen address. |
 | `admin_endpoint` | string | `""` (disabled) | pprof/metrics endpoint, plaintext HTTP. |
-| `max_concurrent_requests` | uint | `5000` | HTTP-layer gate: bounds total in-flight requests across ALL methods, in addition to per-method limits. |
+| `request_backlog_global_queue_limit` | uint | `5000` | HTTP-layer gate: bounds total in-flight requests across ALL methods, in addition to per-method limits. |
 | `max_request_execution_duration` | duration | `"25s"` | HTTP-layer global timeout. |
 | `request_execution_warning_threshold` | duration | `"5s"` | Slower requests log a warning. |
 | `max_request_batch_size` | uint | `10` | Most calls in one JSON-RPC batch; a larger batch gets one error and none of its calls run. |
-| `max_json_conversion_bytes` | uint | `268435456` (256 MiB) | Most JSON one XDR value may convert to with `xdrFormat: "json"`; a larger value fails the request. |
-| `max_response_bytes` | uint | `0` | Most XDR or JSON one response may carry; `0` = no limit. getLedgerEntries fails a larger response; getLedgers, getTransactions, getEvents and queryEvents end the page early. |
-| `max_total_response_bytes` | uint | `4294967296` (4 GiB) | Most bytes all responses may hold together before they are written; while they do, a response over 4 KiB fails. `0` = no limit; otherwise at least `max_response_bytes` and `max_json_conversion_bytes`. |
-
-**[service.fee_stats]** — sizes (in ledgers, 1..1000) of the in-memory fee windows behind getFeeStats; they are fed by live ingestion (#881), and size ingestion-time memory rather than request handling, hence not method config:
-
-| Key | Default |
-|---|---|
-| `classic_fee_window_ledgers` | `10` |
-| `soroban_inclusion_fee_window_ledgers` | `50` |
+| `max_json_conversion_bytes` | byte size | `"256MiB"` | Most JSON one XDR value may convert to with `xdrFormat: "json"`; a larger value fails the request. |
+| `max_response_bytes` | byte size | `0` | Most XDR or JSON one response may carry; `0` = no limit. getLedgerEntries fails a larger response; getLedgers, getTransactions, getEvents and queryEvents end the page early. |
+| `max_total_response_bytes` | byte size | `"4GiB"` | Most bytes all responses may hold together before they are written; while they do, a response over 4 KiB fails. `0` = no limit; otherwise at least `max_response_bytes` and `max_json_conversion_bytes`. |
 
 **[service.methods.\<methodName\>]** — one table per served method (getHealth, getNetwork, getVersionInfo, getLatestLedger, getTransaction, getTransactions, getLedgers, getEvents, getFeeStats, sendTransaction, simulateTransaction, getLedgerEntries):
 
 - Every method: `queue_limit` and `max_execution_duration`. v1's defaults: 1000 / 5s, except getFeeStats's queue is 100, getLedgers/getEvents get 10s, and sendTransaction (500) / simulateTransaction (100) get 15s.
-- The three paginated methods (getTransactions, getLedgers, getEvents) add `max_items_per_response` / `default_items_per_response`. Two deliberate breaks from v1's page sizes (TODO: revisit under the v2 benchmarking epic): getEvents max is 1000 (the v2 API's spec constant, not v1's 10000), and getLedgers is 20/5 (one item is a full ledger's meta — megabytes each — so v1's 200/50 could produce >100MB responses).
+- The three paginated methods (getTransactions, getLedgers, getEvents) add `max_limit` / `default_limit`. Two deliberate breaks from v1's page sizes (TODO: revisit under the v2 benchmarking epic): getEvents max is 1000 (the v2 API's spec constant, not v1's 10000), and getLedgers is 20/5 (one item is a full ledger's meta — megabytes each — so v1's 200/50 could produce >100MB responses).
 - getHealth adds `max_healthy_ledger_latency` (default `"30s"`).
+- simulateTransaction adds its worker pool, sized once at startup. The keys keep the ends of v1's `preflight-*` names: `worker_count` (default `GOMAXPROCS`), `worker_queue_size` (default the larger of `GOMAXPROCS` and `max_request_batch_size`), `enable_debug` (default `true`), and `memory_limit` (default `0`, meaning 8 times the network's per-transaction memory limit; any other value must be at least 16000000).
+- getFeeStats adds `classic_retention_window` (default `10`) and `soroban_retention_window` (default `50`): the sizes, in ledgers (1..1000), of its in-memory fee windows. Live ingestion feeds them (#881), so they size ingestion-time memory rather than request handling.
 - Bare `queue_limit` / `max_execution_duration` keys directly on `[service.methods]` form an optional methods-wide default tier: per-method value → wide default → compiled default.
 - Not here: `friendbot_url`, which arrives with the getNetwork handler.
 
-**[service.preflight]** — simulateTransaction's preflight worker pool. It sits under `[service]` rather than under the method table because it is sized once at startup, not per request:
+**[history]** — how much ledger history the daemon keeps: the two inputs to the retention floor; the effective floor is the higher of the two:
 
 | Key | Type | Default | Description |
 |---|---|---|---|
-| `worker_count` | uint | `GOMAXPROCS` | Concurrent preflights; >= 1. |
-| `worker_queue_size` | uint | `GOMAXPROCS` | Requests that may wait for a free worker; >= 1. |
-| `simulation_memory_limit` | uint | `0` | Most heap memory, in bytes, the simulation library may hold in a worker; 0 means 8 times the network's per-transaction memory limit, and any other value must be at least 16000000. Plan for about this limit + 128 MiB per worker. |
-| `enable_debug` | bool | `true` | Diagnostic events in simulateTransaction responses. |
+| `retention_window` | uint32 | `0` | Ledgers to keep, like v1's `history-retention-window`; `0` = full history. Rounded up to whole chunks; the chunk in progress is kept too. |
+| `earliest_ledger` | number \| `"<number>"` \| `"genesis"` \| `"now"` | `"genesis"` | Earliest ledger this daemon will ever have data for — a fixed lower floor on history. A number is rounded down to its chunk's first ledger; `"now"` resolves to the backfill backend's frontier chunk at first start. Resolved and pinned on the first start (a reachable backend is required, to resolve `"now"` and to reject a numeric floor past the tip; see `validateConfig`), immutable thereafter. Setting it above genesis typically skips upfront backfill — useful when no fast backfill source is available and the daemon only follows the live network (`earliest_ledger = "now"`). |
 
-**[retention]** — the two inputs to the retention floor; the effective floor is the higher of the two:
-
-| Key | Type | Default | Description |
-|---|---|---|---|
-| `retention_chunks` | uint32 | `0` | Retention window in chunks. `0` = full history. |
-| `earliest_ledger` | `"<number>"` \| `"genesis"` \| `"now"` (always a string — a bare TOML integer fails to parse) | `"genesis"` | Earliest ledger this daemon will ever have data for — a fixed lower floor on history. Must be chunk-aligned; `"now"` resolves to the backfill backend's frontier chunk at first start. Resolved and pinned on the first start (a reachable backend is required, to resolve `"now"` and to reject a numeric floor past the tip; see `validateConfig`), immutable thereafter. Setting it above genesis typically skips upfront backfill — useful when no fast backfill source is available and the daemon only follows the live network (`earliest_ledger = "now"`). |
-
-**[storage]** — the data root plus one optional path per on-disk tree; an unset per-store key defaults under `{default_data_dir}`:
+**[storage]** — the data root plus one optional path per on-disk tree; an unset per-store key defaults under `{data_path}`:
 
 | Key | Default path | Holds |
 |---|---|---|
-| `default_data_dir` | **required** | base directory for the catalog and default storage paths (moved here from `[service]` in #882) |
-| `catalog` | `{default_data_dir}/catalog/rocksdb` | the catalog RocksDB |
-| `ledgers` | `{default_data_dir}/ledgers` | `.pack` files |
-| `events` | `{default_data_dir}/events/data` | events `.pack` segments |
-| `events_index` | `{default_data_dir}/events/index` | events `index.pack` + `index.hash` |
-| `txhash_raw` | `{default_data_dir}/txhash/raw` | transient `.bin` files |
-| `txhash_index` | `{default_data_dir}/txhash/index` | per-window `.idx` |
-| `hot` | `{default_data_dir}/hot` | per-chunk hot RocksDB databases |
+| `data_path` | **required** | base directory for the catalog and default storage paths (moved here from `[service]` in #882) |
+| `catalog` | `{data_path}/catalog/rocksdb` | the catalog RocksDB |
+| `ledgers` | `{data_path}/ledgers` | `.pack` files |
+| `events` | `{data_path}/events/data` | events `.pack` segments |
+| `events_index` | `{data_path}/events/index` | events `index.pack` + `index.hash` |
+| `txhashes` | `{data_path}/txhash/raw` | transient `.bin` files |
+| `txhash_index` | `{data_path}/txhash/index` | the `.idx` files, of the window still being rebuilt and of each terminal window |
+| `hot` | `{data_path}/hot` | the per-chunk hot RocksDB databases, all but their WAL |
+| `hot_wal` | `{data_path}/hot-wal` | the same databases' WAL, which every ledger commit waits on |
+| `scratch` | `{data_path}/scratch` | build scratch |
 
 **[backfill]**
 
 | Key | Type | Default | Description |
 |---|---|---|---|
-| `workers` | int | `GOMAXPROCS` | Concurrent task slots for backfill. |
-| `max_retries` | int | `3` | Retries per backfill task, after the first attempt, before the task fails the run. |
+| `worker_count` | int | `GOMAXPROCS` | Concurrent task slots for backfill. |
+| `txhash_index_worker_count` | int | half of `GOMAXPROCS` | Workers each txhash index build uses. |
+| `retry_limit` | int | `3` | Retries per backfill task, after the first attempt, before the task fails the run. |
 
-**[backfill.datastore]** — the bulk ledger source (`type`, `params`, `schema.ledgers_per_file`, `schema.files_per_partition`; key names match the SDK's `datastore.DataStoreConfig`):
+**[backfill.datastore]** — the bulk ledger source (`type`, `params`; key names match v1's `[datastore_config]` and the SDK's `datastore.DataStoreConfig`):
 
 - Any SDK datastore (GCS, S3, Filesystem) works. Optional: an empty `type` means no lake, and backfill replays through captive core from the history archives instead.
-- The network passphrase is deliberately not a key here: the daemon copies it from the captive-core file at startup, and when the lake carries a manifest the SDK verifies the lake was exported from the same network — a wrong-network lake fails startup. A manifest-less lake skips the check, but its `schema` must then be set in the config (the SDK needs one of the two).
+- The network passphrase is deliberately not a key here: the daemon copies it from the captive-core file at startup, and the SDK verifies from the lake's manifest that the lake was exported from the same network — a wrong-network lake fails startup.
+- The lake must have a manifest (`.config.json`). The daemon reads the lake's file layout from it; there is no `schema` key, and a lake without a manifest fails startup.
 
-**[backfill.bsb]** — tuning for the buffered-storage stream that downloads ledger objects from the datastore. Optional:
+The buffered-storage stream that downloads ledger objects from the datastore is not configurable. The daemon uses `backfill.DefaultBSBConfig`, tuned per chunk task: a 32 MiB prefetch budget, 25 concurrent downloads, a 5000-object prefetch depth, and 3 retries 5s apart for one object download. That last retry is distinct from `[backfill].retry_limit`, which re-runs a whole chunk task. Totals scale with `[backfill].worker_count`.
 
-| Key | Type | Default | Description |
-|---|---|---|---|
-| `buffer_size` | uint32 | `5000` | Downloaded ledgers buffered in memory; >= 1. Per BSB instance — each backfill chunk task opens its own stream. |
-| `num_workers` | uint32 | `50` | Concurrent object downloads; >= 1 and <= `buffer_size`. Per BSB instance. |
-| `max_retries` | uint32 | `3` | Retries of ONE object download after a transient error; `0` = fail on the first error. Distinct from `[backfill].max_retries`, which re-runs a whole chunk task. |
-| `retry_wait` | duration | `"5s"` | Pause between retries of one object download; >= 1ms. |
-
-**[ingestion]** — the live-network (captive core) settings:
+**[captive_core]** — the live-network (captive core) settings:
 
 | Key | Type | Default | Description |
 |---|---|---|---|
-| `captive_core_config` | string | **required** | Path to the CaptiveStellarCore config file. Must define `NETWORK_PASSPHRASE`. |
-| `history_archive_urls` | []string | **required** | History-archive URLs for the SDK's archive client. Not derivable from the captive-core file, whose `[HISTORY.*]` entries are shell commands. |
-| `stellar_core_binary_path` | string | `stellar-core` on `PATH` | Path to the stellar-core binary. |
-| `captive_core_storage_path` | string | `{default_data_dir}/captive-core` | Captive core's working directory. |
-| `core_http_port` | uint | `11626` | Core's admin HTTP port, where sendTransaction submits. Base for `core_url`. |
-| `core_url` | string | `http://localhost:{core_http_port}` | Where transactions are submitted; set it only if core's admin server is not on localhost. |
-| `core_request_timeout` | duration | `"2s"` | Timeout for requests to either core server. |
-| `core_http_query_port` | uint | `11628` | Core's query port, serving ledger-entry reads for getLedgerEntries and preflight. |
-| `core_http_query_thread_pool_size` | uint | `GOMAXPROCS` | Threads core's query server uses. |
-| `core_http_query_snapshot_ledgers` | uint | `4` | Recent ledgers core's query server keeps snapshots of. |
+| `network` | string | unset | `"mainnet"` (or v1's `"pubnet"`), `"testnet"`, `"futurenet"` or `"standalone"`. Sets the network passphrase; for the first three, also the defaults for `config_path` (the SDK's built-in captive-core config) and `history_archive_urls`. As in v1, `history_archive_urls` that differ from the preset's, or a `config_path` file on another network, fail startup. |
+| `config_path` | string | **required** unless `network` is mainnet, testnet or futurenet | Path to the CaptiveStellarCore config file. Must define `NETWORK_PASSPHRASE` unless `network` is set. |
+| `history_archive_urls` | []string | **required** unless `network` is mainnet, testnet or futurenet | History-archive URLs for the SDK's archive client. Not derivable from the captive-core file, whose `[HISTORY.*]` entries are shell commands. |
+| `binary_path` | string | `stellar-core` on `PATH` | Path to the stellar-core binary. |
+| `storage_path` | string | `{data_path}/captive-core` | Captive core's working directory. |
+| `http_port` | uint | `11626` | Core's admin HTTP port, where sendTransaction submits. Base for `url`. |
+| `url` | string | `http://localhost:{http_port}` | Where transactions are submitted; set it only if core's admin server is not on localhost. |
+| `timeout` | duration | `"2s"` | Timeout for requests to either core server. |
+| `http_query_port` | uint | `11628` | Core's query port, serving ledger-entry reads for getLedgerEntries and preflight. |
+| `http_query_thread_pool_size` | uint | `GOMAXPROCS` | Threads core's query server uses. |
+| `http_query_snapshot_ledgers` | uint | `4` | Recent ledgers core's query server keeps snapshots of. |
 
 - The `core_*` keys are written into the **live** ingestion core's config only. A no-lake backfill runs one bounded-replay core per chunk in parallel, so fixed ports there would collide; nothing queries a backfill core.
 
-**[logging]** — optional `level` (`debug`/`info`/`warn`/`error`, default `info`) and `format` (`text`/`json`, default `text`).
+**[log]** — optional `level` (`debug`/`info`/`warn`/`error`, default `info`) and `format` (`text`/`json`, default `text`).
 
 **CLI**
 
@@ -177,36 +163,40 @@ The per-chunk artifacts are each written once at chunk freeze; the txhash index 
 | Sorted txhash file | per chunk | `.bin` (sorted **streamhash** entries — the sorted on-disk tx-hash index format, specified in [the transactions design](./gettransaction-full-history-design.md) §6) | `processChunk` |
 | Streamhash txhash index | per index | one `.idx` file per **coverage** (the chunk range `[lo, hi]` an index spans), named `{lo:08d}-{hi:08d}.idx` inside the window's dir; at most one coverage frozen at any moment | `buildTxhashIndex` |
 
-The `.bin` files are transient — they are the input `buildTxhashIndex` merges, and the terminal build deletes them once its window is complete (or retention pruning removes them first, once its chunks drop below the floor). The pack files, events segments, and `.idx` files persist until retention pruning removes them. State for each lives in [Catalog keys](#catalog-keys); the write ordering is [One write protocol](#one-write-protocol).
+The `.bin` files are transient — they are the input `buildTxhashIndex` builds from, and the terminal build deletes them once its window is complete (or retention pruning removes them first, once its chunks drop below the floor). The pack files, events segments, and `.idx` files persist until retention pruning removes them. State for each lives in [Catalog keys](#catalog-keys); the write ordering is [One write protocol](#one-write-protocol).
 
 ### Directory layout
 
 Chunk-level files group into buckets of 1,000 chunks (`bucket_id = chunk_id / 1000`, formatted `%05d`) — a filesystem concern only; bucket ids never appear in catalog keys. Directories are created on demand.
 
 ```
-{default_data_dir}/
+{data_path}/
 ├── catalog/rocksdb/                                  ← catalog (WAL always on)
-├── hot/{chunk:08d}/                               ← per-chunk hot RocksDB (transient)
+├── hot/{chunk:08d}/                               ← per-chunk hot RocksDB, all but its WAL (transient)
+├── hot-wal/{chunk:08d}/                           ← the same RocksDB's WAL
+├── scratch/
+│   ├── {chunk:08d}-index.runs/                    ← while the events key is "freezing": the index build's spilled slabs and their merge, removed before the key flips
+│   └── {chunk:08d}-txhash.runs/                   ← while the txhash key is "freezing": the .bin build's sorted runs, removed before the key flips
 ├── ledgers/{bucket:05d}/{chunk:08d}.pack
 ├── events/
 │   ├── data/{bucket:05d}/{chunk:08d}-events.pack
 │   └── index/{bucket:05d}/{chunk:08d}-index.pack   (+ -index.hash)
 └── txhash/
     ├── raw/{bucket:05d}/{chunk:08d}.bin           ← transient until window finalization (or retention pruning)
-    └── index/{window:08d}/{lo:08d}-{hi:08d}.idx   ← one frozen file per window, coverage-named
+    └── index/{window:08d}/{lo:08d}-{hi:08d}.idx   ← coverage-named: the window still being rebuilt, then one frozen file once it is terminal
 ```
 
 ### The chunk hot DB
 
-During ingestion the daemon maintains **one hot RocksDB per chunk** at `{storage.hot}/{chunk:08d}/`, holding everything for that chunk not yet materialized to cold artifacts. The data types are column families of the one instance:
+During ingestion the daemon maintains **one hot RocksDB per chunk**, at `{storage.hot}/{chunk:08d}/` with its WAL at `{storage.hot_wal}/{chunk:08d}/` (every ledger commit waits on an fsync there, so that root can sit on a volume with no bulk traffic), holding everything for that chunk not yet materialized to cold artifacts. The data types are column families of the one instance:
 
 | Column family | Holds | Serves |
 |---|---|---|
-| `ledgers` | compressed LCMs (LedgerCloseMeta), keyed by seq | `getLedger` for the live chunk; the source `processChunk` reads at freeze |
-| `txhash` | tx hash → seq | `getTransaction` for the live chunk |
+| `ledgers` | compressed LCMs (LedgerCloseMeta), keyed by seq | `getLedger` for the live chunk; the freeze copies them into the cold pack |
+| `txhash` | the sealed windows of the ledgers' tx-hash routing keys, routing key → seq | `getTransaction` for the live chunk; the freeze merges them into the `.bin`, with the rows after the last seal rebuilt from `ledgers` |
 | events CFs | live events (schema per the events doc) | `getEvents` for the live chunk |
 
-CFs share the instance's WAL, so each ledger commits as **one atomic WriteBatch across all CFs**. Per-CF options keep tuning independent (the events CFs carry their own settings). The DB is created when ingestion enters the chunk. It is discarded whole once every cold artifact derived from the chunk is durable **and** the rolling index covers the chunk. It keeps serving tx lookups across the brief freeze-to-coverage interval; freeze, rebuild, and discard all chain within one lifecycle run.
+CFs share the instance's WAL, and each ledger commits as **one atomic WriteBatch** holding the ledger and its event count (the ledgers and events offsets CFs). Everything else is derived from the ledger. The events data CF, the events index CF and the `txhash` CF are not in the batch, the WAL or a memtable: a full window or slab is loaded into them as one sorted file that is never compacted, and what is not yet loaded is held in memory. When the DB is opened, the ledgers whose derived data was not loaded are replayed once, eight at a time, for the events and the tx-hash rows together. Per-CF options keep tuning independent (the events CFs carry their own settings). The DB is created when ingestion enters the chunk. It is discarded whole once every cold artifact derived from the chunk is durable **and** the rolling index covers the chunk. It keeps serving tx lookups across the brief freeze-to-coverage interval; freeze, rebuild, and discard all chain within one lifecycle run.
 
 ### Catalog keys
 
@@ -241,7 +231,7 @@ For the per-chunk keys, `"freezing"` means the immutable file is being written; 
 
 ### Index keys
 
-An index key `index:{txhash_index:08d}:{lo:08d}:{hi:08d}` names the chunk range `[lo, hi]` that its `.idx` covers, mapping 1:1 to the file `txhash/index/{txhash_index:08d}/{lo:08d}-{hi:08d}.idx`.
+An index key `index:{txhash_index:08d}:{lo:08d}:{hi:08d}` names the chunk range `[lo, hi]` that its `.idx` covers, mapping 1:1 to the file `{lo:08d}-{hi:08d}.idx` under `txhash/index/{txhash_index:08d}/`, whether the window is still being rebuilt or terminal.
 
 `hi` grows as the window fills: each rebuild folds in the chunks frozen since the last one, advancing `hi` — by one in steady state, by many when catching up. When `hi` reaches the window's last chunk, the window is **complete** and its index is **terminal** — rebuilt again only if retention widening later drops the floor into the window, when backfill re-derives the spent `.bin` inputs from the local packs and rebuilds the index wider.
 
@@ -332,7 +322,7 @@ func resolve(cfg Config, rangeStart, rangeEnd ChunkID) Plan {
 
 ### The primitives
 
-`processChunk` writes a chunk's requested artifacts through the [one write protocol](#one-write-protocol), reading ledgers from `backfillSource`. Its hot-DB branch is what lets the lifecycle freeze a just-closed chunk from its own hot DB, on the same path as a cold backfill.
+`processChunk` writes a chunk's requested artifacts through the [one write protocol](#one-write-protocol), from the source `backfillSource` picks. Its hot-DB branch is what lets the lifecycle freeze a just-closed chunk from its own hot DB, on the same path as a cold backfill. A complete hot DB already holds every artifact's content, so the freeze reads no ledger stream, only the chunk's last ledgers from the DB itself: the pack is a copy of the compressed ledgers, the `.bin` a merge of the sealed tx-hash files and the rows after them, rebuilt from the ledgers after the last seal, and the events files a copy of the sealed events data and index slabs, with the events after the last data window derived from their ledgers again and those after the last slab indexed again. Every other source is a ledger stream the writers drain. Both write the same bytes. The hot DB is only a copy of the chunk, so if the freeze fails on it, from corrupt data or a bug, the chunk is built from the next source instead, as if it had no hot DB.
 
 ```go
 func processChunk(cfg Config, chunk ChunkID, artifacts ArtifactSet) error {
@@ -348,12 +338,20 @@ func processChunk(cfg Config, chunk ChunkID, artifacts ArtifactSet) error {
 	}
 	batch.Commit()
 
-	w := newArtifactWriters(chunk, artifacts)
-	for seq := chunkFirstLedger(chunk); seq <= chunkLastLedger(chunk); seq++ {
-		w.Add(source.GetLedger(seq))
+	if hot, ok := source.(*HotDB); ok {
+		source = nil
+		if err := freezeFromHotDB(hot, chunk, artifacts); err != nil { // copies and merges the hot DB's CFs
+			source = streamSource(cfg, chunk, artifacts) // as if the chunk had no hot DB
+		}
 	}
-	w.Finish()
-	w.FsyncAll() // durable before the keys flip to "frozen"
+	if source != nil {
+		w := newArtifactWriters(chunk, artifacts)
+		for seq := chunkFirstLedger(chunk); seq <= chunkLastLedger(chunk); seq++ {
+			w.Add(source.GetLedger(seq))
+		}
+		w.Finish()
+	}
+	fsyncAll(chunk, artifacts) // durable before the keys flip to "frozen"
 
 	batch = cat.NewBatch()
 	for _, kind := range artifacts.Kinds() {
@@ -375,17 +373,23 @@ func backfillSource(cfg Config, chunk ChunkID, artifacts ArtifactSet) (LedgerSou
 			return nil, fmt.Errorf("hot DB for chunk %d is ready but won't open: %w", chunk, err)
 		}
 		if maxCommittedSeq(db) >= chunkLastLedger(chunk) {
-			return &HotLedgers{chunk: chunk, store: db}, nil
+			return &HotDB{chunk: chunk, store: db}, nil
 		}
 		db.Close() // incomplete: stale leftover — close and fall through; the discard scan owns it
 	}
-	if cat.State(chunk, Ledgers) == Frozen && !artifacts.Has(Ledgers) {
-		return packReader(chunk), nil // re-derive locally
+	return streamSource(cfg, chunk, artifacts), nil
+}
+
+// streamSource is the source after the hot DB, and the one a hot DB the freeze
+// fails on gives way to.
+func streamSource(cfg Config, chunk ChunkID, artifacts ArtifactSet) LedgerSource {
+	if cfg.Catalog.State(chunk, Ledgers) == Frozen && !artifacts.Has(Ledgers) {
+		return packReader(chunk) // re-derive locally
 	}
 	// Backfill backend: the only source for a chunk with no local copy. If its
 	// tip lags below this chunk, wait for coverage.
 	waitForBackendCoverage(cfg, chunk) // bounded; a timeout fails the task
-	return backfillBackend(cfg), nil    // BSB by default
+	return backfillBackend(cfg)         // BSB by default
 }
 ```
 
@@ -401,11 +405,7 @@ func buildTxhashIndex(w WindowID, lo, hi ChunkID, cat Catalog) error {
 	key := indexKey(w, lo, hi)
 	cat.Put(key, "freezing") // mark before the writes
 
-	sb := streamhash.NewSortedBuilder(indexFilePath(key))
-	for entry := range kWayMerge(binFiles(lo, hi)) { // sorted .bin files → one stream
-		sb.Add(entry)
-	}
-	sb.Finish()
+	streamhash.BuildFromSortedFiles(ctx, indexFilePath(key), binFiles(lo, hi)) // reads each sorted .bin once
 	fsyncFile(indexFilePath(key))
 	fsyncDirs(indexFilePath(key)) // the dirent chain — incl. a just-created window dir — durable before the key freezes
 
@@ -414,7 +414,7 @@ func buildTxhashIndex(w WindowID, lo, hi ChunkID, cat Catalog) error {
 	if prev != nil {
 		batch.Put(indexKey(w, prev.Lo, prev.Hi), "pruning") // demote predecessor
 	}
-	if hi == windowLastChunk(w) { // terminal: the merged .bin inputs are spent
+	if hi == windowLastChunk(w) { // terminal: the window's .bin inputs are spent
 		for c := lo; c <= hi; c++ {
 			batch.Put(chunkKey(c, TxHashBin), "pruning")
 		}
@@ -424,7 +424,7 @@ func buildTxhashIndex(w WindowID, lo, hi ChunkID, cat Catalog) error {
 }
 ```
 
-`kWayMerge` and `SortedBuilder` are streamhash internals, covered in [the transactions design](./gettransaction-full-history-design.md) (§6–§7). A coverage containing no transactions builds a valid **empty** index — a zero-key `.idx` is an ordinary artifact, and lookups against it simply miss.
+The build is covered in [the transactions design](./gettransaction-full-history-design.md) (§6–§7). A coverage containing no transactions builds a valid **empty** index — a zero-key `.idx` is an ordinary artifact, and lookups against it simply miss.
 
 ### Execution model
 
@@ -498,7 +498,7 @@ func buildThenSweep(cfg Config, b IndexBuild) error {
 }
 ```
 
-- **`cfg.Workers`** (default `GOMAXPROCS`) is the only resource knob: at most that many tasks run at once, drawn from all windows' eligible work. Goroutines are cheap structure — thousands may be parked on the semaphore or on done-channels.
+- **`cfg.Workers`** (default `GOMAXPROCS`) bounds the tasks: at most that many run at once, drawn from all windows' eligible work. Each index build among them runs on `txhash_index_worker_count` workers. Goroutines are cheap structure — thousands may be parked on the semaphore or on done-channels.
 - Done-channels signal *success*: a chunk build closes its channel only once its `.bin` is frozen, so an index build proceeds only when every input it needs exists. A chunk build that exhausts its retries leaves its channel open and returns an error, which cancels `gctx`; any dependent waiting on it unblocks through the `<-gctx.Done()` case and bails. A task that exhausts its retries fails the run ([error policy](#lifecycle)); the next startup re-resolves from durable keys, so completed work never repeats.
 
 ---
@@ -514,7 +514,7 @@ Startup runs in two steps, both in `startStreaming` below:
 1. **Backfill** brings on-disk coverage in line with the retention window, up through the last *complete* chunk at the tip. The partial chunk still forming at the tip is left to hot-DB ingestion: on a restart its ledgers so far are already in the live hot DB, on a first start ingestion fetches them from the resume ledger forward, and either way ingestion completes the chunk as new ledgers arrive. Backfill re-runs if the tip advances mid-pass, and when it returns, the whole in-retention history up to that point is on disk as frozen files — ready to serve.
 2. **Serve + ingest** opens the resume chunk's hot DB, starts captive core, serving, the lifecycle goroutine, and the hot-DB ingestion loop. The lifecycle is seeded with the last complete chunk — when one exists; a young network's first run waits for the first boundary — so its first run fires at once and finishes any crash/downtime leftovers concurrently with serving. Reads never wait for it, because a reader only ever resolves a `"ready"` hot DB or a `"frozen"` cold file — never a transient key.
 
-Operational note — **peak disk after long downtime**: pruning runs only in the first run's prune stage, *after* backfill has materialized every newly-in-retention chunk, so a downtime approaching or exceeding the retention window transiently holds up to ~2× the retention footprint (the stale window plus its replacement). A deep backfill also holds the transient `.bin` inputs for every window it is building at once, not just one (the transactions design, §7.4). Size volumes accordingly; a disk-full during backfill fails the run before the relieving prune can fire, on every pass.
+Operational note — **peak disk after long downtime**: pruning runs only in the first run's prune stage, *after* backfill has materialized every newly-in-retention chunk, so a downtime approaching or exceeding the retention window transiently holds up to ~2× the retention footprint (the stale window plus its replacement). A deep backfill also holds the transient `.bin` inputs for every window it is building at once, not just one (the transactions design, §7.4), and, under the scratch root, the spilled runs of every events index and `.bin` build in flight (per chunk, the events runs and the terms file they merge into, about three times the chunk's index.pack or 9.3 GB at sac-9000, plus one `.bin`, for `worker_count` chunks at once). Size volumes accordingly; a disk-full during backfill fails the run before the relieving prune can fire, on every pass.
 
 The retention floor and resume point are computed by:
 
@@ -597,7 +597,7 @@ func startStreaming(ctx context.Context, cfg Config) error {
 		if target <= backfilledThrough {
 			break // the tip stopped advancing the target: backfill is done
 		}
-		rangeStart := retentionFloorChunk(target, cfg.RetentionChunks, earliest)
+		rangeStart := retentionFloorChunk(target, retentionChunks(cfg.RetentionWindow), earliest)
 		if rangeStart > target {
 			break // floor pinned above the target (e.g. a first start with "now")
 		}
@@ -642,22 +642,22 @@ func backfillTarget(tip, lastCommitted uint32) int64 {
 
 A pass with no reachable tip fails the run rather than proceeding: the daemon never serves behind an unknown frontier, and the restarted process re-samples (the daemon exits on failure; the orchestrator restarts it), so a transient backend outage self-heals.
 
-`validateConfig` checks the config and, on the first start, resolves and pins `earliest_ledger`. `fail` here rejects startup outright — including a first start whose backend is unreachable at pin time; unlike the per-pass tip sampling, nothing here retries in-process, so the daemon refuses to start rather than run against a wrong or unresolvable pin:
+`validateConfig` checks the config and, on the first start, refuses to start next to an earlier start's data, then resolves and pins `earliest_ledger`. `fail` here rejects startup outright — including a first start whose backend is unreachable at pin time; unlike the per-pass tip sampling, nothing here retries in-process, so the daemon refuses to start rather than run against a wrong or unresolvable pin:
 
 ```go
 func validateConfig(cfg Config) {
 	cat := cfg.Catalog
-	if cfg.Workers < 1 {
-		fail("workers must be > 0 (got %d)", cfg.Workers)
+	if cfg.WorkerCount < 1 {
+		fail("worker_count must be > 0 (got %d)", cfg.WorkerCount)
 	}
-	if cfg.MaxRetries < 0 {
-		fail("max_retries must be >= 0 (got %d)", cfg.MaxRetries)
+	if cfg.RetryLimit < 0 {
+		fail("retry_limit must be >= 0 (got %d)", cfg.RetryLimit)
 	}
 	if cfg.EarliestLedger != "genesis" && cfg.EarliestLedger != "now" {
 		n, err := parseUint32(cfg.EarliestLedger)
-		if err != nil || n < GenesisLedger || n != chunkFirstLedger(chunkID(n)) {
-			fail("earliest_ledger must be \"genesis\", \"now\", or a chunk-aligned "+
-				"ledger >= %d; got %q.", GenesisLedger, cfg.EarliestLedger)
+		if err != nil || n < GenesisLedger {
+			fail("earliest_ledger must be \"genesis\", \"now\", or a ledger number "+
+				">= %d; got %q.", GenesisLedger, cfg.EarliestLedger)
 		}
 	}
 
@@ -667,7 +667,7 @@ func validateConfig(cfg Config) {
 		if cfg.EarliestLedger != "now" { // "now" on restart keeps the pinned floor
 			want := uint32(GenesisLedger)
 			if cfg.EarliestLedger != "genesis" {
-				want = atoi(cfg.EarliestLedger)
+				want = chunkFirstLedger(chunkID(atoi(cfg.EarliestLedger))) // the pin is rounded down
 			}
 			if want != atoi(earliestStored) {
 				fail("earliest_ledger changed: stored=%s, config=%s; wipe the data dir to change it.",
@@ -677,7 +677,14 @@ func validateConfig(cfg Config) {
 		return
 	}
 
-	// First start: resolve earliest_ledger, then pin it. "now" and a numeric
+	// First start. A ledger pack or a hot DB already in the data roots means the
+	// catalog's volume is missing, not a new deployment.
+	if hasLedgerPack(cfg.LedgersRoot) || hasHotDB(cfg.HotRoot, cfg.HotWALRoot) {
+		fail("the catalog is new, but the data roots hold an earlier start's data: " +
+			"mount the catalog's volume, or empty the data roots to start over")
+	}
+
+	// Resolve earliest_ledger, then pin it. "now" and a numeric
 	// floor each need a reachable backend — "now" to resolve, a numeric floor to
 	// reject one past the tip (it is pinned immutably, so it can't be checked later).
 	var earliest uint32
@@ -691,14 +698,15 @@ func validateConfig(cfg Config) {
 		}
 		earliest = chunkFirstLedger(chunkID(tip))
 	default:
-		earliest = atoi(cfg.EarliestLedger)
+		asked := atoi(cfg.EarliestLedger)
 		tip, err := networkTip(cfg)
 		if err != nil {
 			fail("a numeric earliest_ledger needs a reachable backend to validate against the tip: %v", err)
 		}
-		if earliest > tip {
-			fail("earliest_ledger (%d) is past the network tip (%d)", earliest, tip)
+		if asked > tip {
+			fail("earliest_ledger (%d) is past the network tip (%d)", asked, tip)
 		}
+		earliest = chunkFirstLedger(chunkID(asked)) // round down to the chunk start
 	}
 	cat.Put("config:earliest_ledger", itoa(earliest))
 }
@@ -741,13 +749,13 @@ func runIngestionLoop(ctx context.Context, cat Catalog, core LedgerBackend, hotD
 			return err
 		}
 
-		// One atomic synced batch across all CFs, so a ledger is fully present or
-		// absent; it is the only per-ledger durability boundary.
+		// One atomic synced batch, so a ledger is fully present or absent; it is
+		// the only per-ledger durability boundary.
 		batch := hotDB.NewBatch()
 		putLedger(batch, lcm)
-		putTxHashes(batch, lcm)
-		putEvents(batch, lcm)
+		putEventCount(batch, lcm)
 		batch.Commit( /*sync=*/ true)
+		applyInMemory(hotDB, lcm) // tx-hash row, events and their terms; sealed in the background
 
 		if seq == chunkLastLedger(chunkID(seq)) {
 			// Close this chunk and open the next before notifying, so the lifecycle
@@ -768,7 +776,7 @@ A `GetLedger` failure returns from the loop and fails the run; the next startup 
 
 The lifecycle is a background goroutine. Each notification — one per ingestion boundary, plus a startup seed — wakes it for one **run** over the latest completed chunk; if several boundaries arrive while a run is in progress, the next run's single pass covers them all. A run does three stages in order:
 
-1. **Plan-and-execute** — `resolve` + `executePlan` over `[floor, last complete chunk]`, the same machinery backfill uses. In steady state this freezes the just-closed chunk from its hot DB and folds it into the current window's index; rebuilding the whole window each boundary costs ≈1 minute against a boundary that arrives only every ~14 h at mainnet rates.
+1. **Plan-and-execute** — `resolve` + `executePlan` over `[floor, last complete chunk]`, the same machinery backfill uses. In steady state this freezes the just-closed chunk from its hot DB and folds it into the current window's index; rebuilding the whole window each boundary costs about a minute and a half against a boundary that arrives only every ~14 h at mainnet rates.
 2. **Discard** — retire hot DBs the cold artifacts now fully serve.
 3. **Prune** — sweep demoted and past-retention files.
 
@@ -778,7 +786,7 @@ Everything the run does derives from the catalog plus the one chunk id ingestion
 
 ```go
 func runLifecycle(ctx context.Context, cfg Config, lastChunk ChunkID) error {
-	floor := retentionFloorChunk(lastChunk, cfg.RetentionChunks, cfg.Catalog.EarliestLedger())
+	floor := retentionFloorChunk(lastChunk, retentionChunks(cfg.RetentionWindow), cfg.Catalog.EarliestLedger())
 
 	if err := executePlan(ctx, cfg, resolve(cfg, floor, lastChunk)); err != nil {
 		return err // fails the run; startup is the recovery path
@@ -932,10 +940,12 @@ func sweepIndexKey(cat Catalog, key IndexKey) error {
 
 Two writer goroutines and read-only readers. The catalog partitions their domains at the **live chunk** — the highest chunk with a `hot:chunk` key:
 
-- **Ingestion** owns the live chunk: the sole writer of its hot DB, and the creator of each `hot:chunk` key (via `openHotDBForChunk` at the boundary).
+- **Ingestion** owns the live chunk. It is the writer of its hot DB: it commits each ledger's batch and seals the event data, the events index and the tx-hash rows in the background, one window or slab at a time. It also creates each `hot:chunk` key (via `openHotDBForChunk` at the boundary). Any read-write open of a hot DB can also seal a slab that a crash left unsealed.
 - **The lifecycle** owns everything below it: handed-off hot DBs (freeze + discard), all `chunk:*` and `index:*` keys, and the deletion side of `hot:chunk` keys.
 
-Their only link is the boundary notification. The handoff is by write ordering — ingestion closes the chunk and opens the next (moving the partition) *before* notifying — so the lifecycle never freezes a chunk a writer still holds. Both write the catalog at the same time but never the same key (RocksDB handles concurrent writes safely). And because the chunk ids ingestion hands over only increase, a chunk completing while a lifecycle run is already in progress just bumps the starting point of the *next* run — it can't disturb the one underway. Readers hold their own read-only handles and resolve files through keys, so writer activity never races them.
+Their two links are the boundary notification, which hands over each completed chunk, and the gate. The handoff is by write ordering — ingestion stops committing to the chunk and opens the next (moving the partition) *before* notifying — so the lifecycle never freezes a chunk ingestion still commits to, though a seal started by the chunk's last ledgers can still land during the freeze. Both write the catalog at the same time but never the same key (RocksDB handles concurrent writes safely). And because the chunk ids ingestion hands over only increase, a chunk completing while a lifecycle run is already in progress just bumps the starting point of the *next* run — it can't disturb the one underway. Readers hold their own read-only handles and resolve files through keys, so writer activity never races them.
+
+The gate (`ingest.Gate`) gives ingestion priority over the lifecycle's index builds. The hot loop holds it per ledger, from the ledger's arrival until the ledger is published. The index builds wait on it between blocks of about 3,000 keys, so they run while ingestion waits for the next ledger. It carries no data and only affects timing.
 
 **Single-process enforcement.** All of the above assumes a *single* daemon owns the data. The catalog's RocksDB holds an exclusive lock, so a second daemon pointed at the same catalog fails to start; the lock releases on any exit, including `kill -9`, so it never goes stale. The storage trees carry no locks of their own: cold trees are write-once (a redundant writer produces identical bytes), and each hot chunk DB holds its own RocksDB lock. Pointing two daemons with *different* catalogs at the same storage tree is an unsupported misconfiguration the daemon does not defend against.
 
@@ -970,14 +980,14 @@ Two terms recur below. The **retention window** runs from the retention floor up
 - **One frozen index per window, at all times** (settled or not). The commit batch promotes the new coverage and demotes the old one in a single write, so "the window's index" is always well-defined for readers — never two frozen keys, never none once the window has one.
 - **No transient artifact key survives a settled state.** Between runs, no `chunk:*` or `index:*` key is `"freezing"` or `"pruning"`. Each kind of transient has cleared: index transients by the run that observed them; per-chunk `"freezing"` keys by re-materialization (the plan stage rebuilds them, for chunks in `[floor, last complete chunk]`, from whatever source `backfillSource` picks) or by the below-floor prune once their chunk ages out; and `"pruning"` keys by the sweeps.
 - **No leftover hot DB for a fully-cold chunk** (when settled). No `hot:chunk:c` exists for a chunk `c` whose artifacts are all durable *and* whose window's index covers `c` — that chunk is served entirely from cold files, so its hot DB must be gone.
-- **No leftover `.bin` key in a finalized window** (when settled). No `chunk:c:txhash` exists for a chunk in a window whose frozen index is terminal: the terminal commit demotes the merged inputs `[lo, hi]` and the sweep removes them, chunks below the floor are cleared by retention pruning, and the prune scan's redundant-input branch catches any that a crashed widening re-froze.
+- **No leftover `.bin` key in a finalized window** (when settled). No `chunk:c:txhash` exists for a chunk in a window whose frozen index is terminal: the terminal commit demotes the inputs `[lo, hi]` and the sweep removes them, chunks below the floor are cleared by retention pruning, and the prune scan's redundant-input branch catches any that a crashed widening re-froze.
 
 Two transient states are tolerated even at a settled moment:
 
 - **A hot DB's `"transient"` bracket** around an in-flight directory operation (the boundary's `openHotDBForChunk`, startup's resume-chunk open, a discard mid-op). A crash-left bracket is finished by the next `openHotDBForChunk` or discard scan.
 - **After a recovery, when the backend tip lags, a partially-frozen chunk above the last committed ledger** may hold `"freezing"` keys while serving and settled. It sits above the last complete chunk — outside every plan range and the retention window, so no read can observe it — until the backend covers it or re-ingestion replays past it.
 
-**INV-3 (disk matches catalog).** When settled, the files and hot-DB directories on disk are exactly the set the catalog names — no more, no less. Every key maps to its expected path or paths (the events key names three files), and because a key is written before its file (mark-before-write), even a partial file is reachable from its key. The hot `"transient"` bracket's tolerated shapes are the bracket's own: a key over a partly-created directory, or a key whose directory is already gone. So the match holds whether a key is in a final state or in one of the transients INV-2 tolerates. No orphan files, no dangling keys, no duplicates: a file that no catalog key names is a real bug, not mid-run debris.
+**INV-3 (disk matches catalog).** When settled, the files and hot-DB directories on disk are exactly the set the catalog names — no more, no less. Every key maps to its expected path or paths (the events key names three files, and the events and txhash keys each also name their build's scratch directory while the key is `"freezing"`), and because a key is written before its file (mark-before-write), even a partial file is reachable from its key. The hot `"transient"` bracket's tolerated shapes are the bracket's own: a key over a partly-created directory, or a key whose directory is already gone. So the match holds whether a key is in a final state or in one of the transients INV-2 tolerates. No orphan files, no dangling keys, no duplicates: a file that no catalog key names is a real bug, not mid-run debris.
 
 **INV-4 (retention bound).** When settled, no file or catalog key maps to a ledger range strictly below the effective retention floor — with one exception: a frozen index key whose window straddles the floor keeps the `lo` it was built with, so its coverage `[lo, hi]` reaches below the floor. That below-floor portion is never served ([reader contract](#reader-contract) rule 2 returns not-found), and the key and its `.idx` are swept once the whole window falls below the floor.
 
@@ -987,7 +997,7 @@ Each invariant has a distinct audit. INV-1 you check by issuing reads or by re-d
 
 **Startup converges from any on-disk state this binary's own protocol can produce.** Whatever a partial-completion crash, an operator action, or surgical recovery leaves behind, startup drives the system to a settled state satisfying INV-1 ∧ INV-2 ∧ INV-3 ∧ INV-4. Catalog content outside the binary's compiled-in vocabulary is deliberately not converged: the open-time census refuses startup instead ([Format versioning and upgrades](#format-versioning-and-upgrades)), because "converging" a newer binary's state would mean overwriting artifacts this binary cannot read. Startup here is the backfill pass followed by the first lifecycle run — fired by the startup seed when a complete chunk exists; a young store with none is settled by construction — and it reaches a settled state within that first run, typically seconds after serving opens, bounded by the run's freeze, rebuild, and prune workload. From any state reachable *during* a run, the lifecycle run alone converges, within a bounded number of runs. And since a runtime op failure fails the run and hands recovery back to startup, every state a run can leave behind is one startup is built to converge.
 
-Two accepted limits. Convergence needs disk headroom: the prune that frees space runs after the backfill that needs it (the peak-disk note under [Startup](#startup)), so a disk sized below the transient peak fails the run on every pass until space is added. And a same-window 16-byte hash collision — the ~10⁻²⁰-per-window event the transactions design accepts (§8.2) — fails that window's index build permanently: the accepted risk presents as a run that never completes, never as wrong data.
+Two accepted limits. Convergence needs disk headroom: the prune that frees space runs after the backfill that needs it (the peak-disk note under [Startup](#startup)), so a disk sized below the transient peak fails the run on every pass until space is added. And a same-window 16-byte hash collision — the ~3×10⁻²⁰-per-window event the transactions design accepts (§8.2) — fails that window's index build permanently: the accepted risk presents as a run that never completes, never as wrong data.
 
 The split matters because some repairs are inherently backfill's, not the run's: a per-chunk `"freezing"` key with no hot DB behind it (a crashed backfill write) is repaired by re-materialization, and a surgically removed range is re-derived from the LedgerBackend — no run phase produces data. The run's province is everything else: index transients, demotions, freezes from live hot DBs, prunes.
 
@@ -998,7 +1008,7 @@ Convergence rests on three properties shared by the resolver and the scans — e
 Properties we rely on the underlying storage to provide:
 
 - **Sync WAL.** All catalog puts and deletes that the invariants depend on use RocksDB's `WriteOptions.sync = true`, which fsyncs the WAL before the write returns. Multi-key commits — the index commit batch, the sweeps' key-delete batches — are single atomic synced WriteBatches: all-or-nothing across keys.
-- **Per-ledger durability.** The chunk hot DB's synced WriteBatch (atomic across all CFs) is the sole per-ledger durability boundary; the last committed ledger is derived from it. Per-artifact: the per-chunk files **and the directory entries naming them** are fsynced before the key flips to `"frozen"`, and an index coverage's `.idx` (and the directory entries naming it, including a just-created window dir's own entry) is fsynced before the commit batch freezes its key.
+- **Per-ledger durability.** The chunk hot DB's synced WriteBatch (the ledger and its event count; the events data, events index and `txhash` CFs are loaded outside the WAL and re-derived from the ledgers on open) is the sole per-ledger durability boundary; the last committed ledger is derived from it. Per-artifact: the per-chunk files **and the directory entries naming them** are fsynced before the key flips to `"frozen"`, and an index coverage's `.idx` (and the directory entries naming it, including a just-created window dir's own entry) is fsynced before the commit batch freezes its key.
 - **Read-side WAL recovery.** A read-only open of a hot DB recovers the synced write-ahead log, so everything the last synced batch committed is visible to a reader — the freeze's completeness check and the startup derivation both depend on this, not just on the write side of the sync-WAL guarantee.
 - **Deterministic, idempotent writes.** Re-applying any write from the same source produces byte-identical state: tx-hash entries are keyed on consensus-fixed transaction hashes (deterministic from any backend), and the streamhash index is byte-identical from byte-identical sorted inputs. Ledger bytes are deterministic per source: a lake serves the LCM bytes it stores, but captive-core replay is not guaranteed byte-stable across core versions — byte-level comparisons must use the same source and version.
 - **Monotonic progress.** Within a process run, ingestion only moves forward: each synced batch extends the last, and the last-complete-chunk it hands the lifecycle climbs with it (strictly increasing chunk ids). Across a crash, the startup derivation equals exactly the durable state — the pre-crash value, or a hair above it (a batch that committed in the instant before the crash). It lands *below* the pre-crash value only when state was demoted or lost: surgical recovery shrinks the derivation's inputs by demoting them. For example, demoting hot state to `"transient"` rewinds the derivation to the durable cold boundary; demoting a finished window's index on a daemon interrupted during its first backfill (no hot DBs to anchor the derivation) can drop it below that window until backfill rebuilds the index — re-deriving the untainted chunks from their on-disk `.pack`s and re-fetching only the tainted ones.
@@ -1020,7 +1030,7 @@ These are streaming-specific properties the implementation guarantees on top of 
 INV-1 holds at every point the daemon is serving reads — transient states are never externally visible, because a read resolves only a `"ready"` hot DB or a `"frozen"` cold artifact (never a `"freezing"`/`"pruning"`/`"transient"` key), resolves from cold wherever cold fully covers the chunk, and the retention check masks everything else. INV-2, INV-3, and INV-4 hold at every settled state reached after the events below; startup's first settled state arrives when the first run completes, shortly after reads open.
 
 1. **Steady-state operation.** Hot DB ingestion advances the last committed ledger; the lifecycle goroutine freezes complete chunks within retention and prunes anything past it. All four invariants hold by induction on it.
-2. **Operator state changes — widening or shortening retention (`retention_chunks`).** Changing `retention_chunks` recomputes the retention floor, and the next startup converges to the new state. Backfill's per-window rule rebuilds any window whose desired coverage now exceeds what's stored, and the prune stage removes anything below a raised floor.
+2. **Operator state changes — widening or shortening retention (`retention_window`).** Changing `retention_window` recomputes the retention floor, and the next startup converges to the new state. Backfill's per-window rule rebuilds any window whose desired coverage now exceeds what's stored, and the prune stage removes anything below a raised floor.
 
    Widening takes effect on the *next startup*, not immediately: a running daemon holds the retention config it started with, so its floor never drops mid-run — the lower floor, and the backfill that fills down to it, apply only at the next startup. `earliest_ledger` is not a live change at all: it is pinned on the first start and immutable, so editing the config never moves the floor (the only way to change it is to wipe the data directory and start fresh).
 3. **Surgical recovery (tainted data).** The operator never touches the filesystem. Recovery is **one atomic catalog batch** that *demotes* the affected keys — it never removes them — split by tier. Tainted cold artifacts (`chunk:{c}:*` and every overlapping `index:*` key) go to `"freezing"`, the state that already means *this file is not to be trusted: re-derive or delete*. When hot data is tainted, also demote **every `hot:chunk` at or above the lowest tainted hot chunk — the live chunk included** — to `"transient"`, not just the directly-tainted ones (the reason is the third paragraph); a purely cold taint needs no hot demotion. `"transient"` makes a hot DB instantly ineligible as a source (`backfillSource` reads only `"ready"`) and invisible to the last-committed-ledger derivation (which counts only `"ready"` keys). The batch commits atomically or not at all, and re-running it is a no-op; the catalog's lock means it can only be written against a stopped daemon.
@@ -1059,7 +1069,7 @@ Every durable byte the daemon writes belongs to a storage format, and the policy
 
 **Roll-forward-only.** A release that changes any storage format, adds a catalog key family, or changes a value form cannot be rolled back past: the older binary refuses the tree, and the remedy is redeploying the newer binary. Release notes for a format-touching release must say so.
 
-**Where format identity lives.** The catalog value that makes an artifact visible also names its format: the planned grammar widens `"frozen"` to `"frozen@id"`, with a bare value meaning format 1 forever. Release 1 writes only bare values, so the grammar ships with the first bump. The grammar applies to the three state families only, never to `config:*` or `meta/*` values (the secret's random bytes can contain `@`). The files themselves stay self-describing as witnesses: the packfile trailer carries a container version and a per-store `Format` id, the streamhash files carry their own header version, and every app-data blob leads with its own version byte. The ledger app data, the txhash `.idx` metadata and the `index.pack` app data (stamp version `0x01`, slab count, split-term rows) require their exact length, so any growth is a version bump. A change to the term schema or the indexed-field set ships as a new events format id, never as a stamp-only bump: nothing ties the stamp to the trailer's format id, and a stamp-only bump would leave every chunk `frozen` in the catalog with an index that fails on every filtered lookup.
+**Where format identity lives.** The catalog value that makes an artifact visible also names its format: the planned grammar widens `"frozen"` to `"frozen@id"`, with a bare value meaning format 1 forever. Release 1 writes only bare values, so the grammar ships with the first bump. The grammar applies to the three state families only, never to `config:*` or `meta/*` values (the secret's random bytes can contain `@`). The files themselves stay self-describing as witnesses: the packfile trailer carries a container version and a per-store `Format` id, the streamhash files carry their own header version, and every app-data blob leads with its own version byte. The ledger app data, the txhash `.idx` metadata and the `index.pack` app data (stamp version `0x01`, secret, slab count, split-term rows) require their exact length, so any growth is a version bump. A change to the term schema or the indexed-field set ships as a new events format id, never as a stamp-only bump: nothing ties the stamp to the trailer's format id, and a stamp-only bump would leave every chunk `frozen` in the catalog with an index that fails on every filtered lookup.
 
 **The bump razor.** Any reader-visible change to a family's bytes or semantics is a new format id. Two non-obvious corollaries. A new indexed term family bumps the hot format too, or the live chunk's already-ingested half would silently lack the new terms. A dependency bump that changes RocksDB's on-disk behavior is format-touching, which is why the block-based-table `format_version` is pinned in code. The term-key derivation and blinding are pinned by byte-level golden fixtures, so an unbumped change to them fails CI rather than silently forking a format id.
 
@@ -1069,6 +1079,6 @@ Every durable byte the daemon writes belongs to a storage format, and the policy
 
 ## Related documents
 
-- The transactions design ([gettransaction-full-history-design.md](./gettransaction-full-history-design.md)) — the tx-by-hash subsystem end to end: the hot `txhash` CF, the `.bin`/`.idx` formats, the rolling window index rebuild — its streamhash merge internals and safety argument — the `getTransaction` read path, and the capacity numbers. Canonical for the streamhash `.bin`/`.idx` formats, the index merge internals, and the index-key coverage semantics this doc summarizes.
+- The transactions design ([gettransaction-full-history-design.md](./gettransaction-full-history-design.md)) — the tx-by-hash subsystem end to end: the hot tier, the `.bin`/`.idx` formats, the rolling window index rebuild — its streamhash build internals and safety argument — the `getTransaction` read path, and the capacity numbers. Canonical for the streamhash `.bin`/`.idx` formats, the index build internals, and the index-key coverage semantics this doc summarizes.
 - The events design ([getevents-full-history-design.md](./getevents-full-history-design.md), PR #635) — the cold-segment file formats and the hot events CF schema referenced by the data model.
 - The reader / query-routing design — how reads dispatch between hot DBs and frozen files for in-retention queries.

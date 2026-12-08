@@ -17,18 +17,19 @@ package event
 //   4. MPHF wrapper around github.com/stellar/streamhash —
 //      buildMPHF + openMPHF + Lookup. The writer builds the
 //      index.hash file via buildMPHF; the reader opens it via
-//      openMPHF and routes term-key queries through LookupBatch.
+//      openMPHF and routes term-key queries through Lookup.
 //
-// Writer-side code (ColdWriter, WriteColdIndex) lives in
+// Writer-side code (ColdWriter, ColdIndexBuilder) lives in
 // cold_writer.go + cold_index.go; the reader lives in cold_reader.go.
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"iter"
 	"math"
-	"os"
 	"sort"
 
 	"github.com/stellar/streamhash"
@@ -50,7 +51,7 @@ import (
 // Layout: {events_root}/{bucketID:05d}/{chunkID:08d}-events.pack and
 // {events_index_root}/{bucketID:05d}/{chunkID:08d}-index.pack (and
 // -index.hash). The two roots are distinct, so a chunk's three files
-// are not in one directory. ColdDirs carries the pair.
+// are not in one directory. ColdDirs carries the directories.
 //
 // Bucket path composition is the orchestrator's job — this package
 // takes bucket directories and composes the per-chunk filename via
@@ -66,6 +67,12 @@ func IndexPackName(chunkID chunk.ID) string {
 	return chunkID.String() + "-index.pack"
 }
 
+// IndexRunsDirName returns the name of the directory ColdIndexBuilder spills
+// chunkID's runs into while it builds the index.
+func IndexRunsDirName(chunkID chunk.ID) string {
+	return chunkID.String() + "-index.runs"
+}
+
 // IndexHashName returns the index.hash filename for chunkID.
 func IndexHashName(chunkID chunk.ID) string {
 	return chunkID.String() + "-index.hash"
@@ -78,8 +85,8 @@ const (
 	// records. The Format value identifies the on-disk codec; readers
 	// dispatch on it to select a matching RecordDecoder.
 	eventsPackFormat packfile.Format = 0xFE1E000C // "Fellow Events 0xC" (zstd)
-	// Bumped from 0xFE1E000B when the record fingerprint moved to the routed
-	// key, so an older index.pack is rejected instead of missing every lookup.
+	// Bumped from 0xFE1E000B when the record fingerprint changed, so an older
+	// index.pack is rejected instead of missing every lookup.
 	indexPackFormat packfile.Format = 0xFE1E000D // "Fellow Events 0xD"
 )
 
@@ -114,8 +121,9 @@ const IndexRecordFingerprintLen = 4
 //	0       1     version (0x01)
 //	1       2     term schema version (uint16 BE)
 //	3       8     indexed-field bitmask (uint64 BE)
-//	11      4     slab count C (uint32 BE)
-//	15      8×D   one row per split term, ascending by slot:
+//	11      16    secret the terms are keyed with
+//	27      4     slab count C (uint32 BE)
+//	31      8×D   one row per split term, ascending by slot:
 //	              slot (uint32 BE) ‖ fingerprint[4]
 //
 // The stamp records which term-derivation scheme and field set the
@@ -124,12 +132,13 @@ const IndexRecordFingerprintLen = 4
 // simply matched nothing. Freeze and walk write identical app data: the
 // schema and mask are compile-time constants, and whether a term splits
 // depends on its bitmap alone. The blob has an exact length, so any
-// growth is a version bump.
+// growth is a version bump. The secret is the chunk's, and the reader
+// refuses one that is not index.hash's.
 // ──────────────────────────────────────────────────────────────────
 
 const (
 	indexStampVersion byte = 0x01
-	indexStampLen          = 1 + 2 + 8
+	indexStampLen          = 1 + 2 + 8 + stores.SecretLen
 	indexAppDataLen        = indexStampLen + 4
 	indexRowLen            = 4 + IndexRecordFingerprintLen
 )
@@ -138,13 +147,15 @@ const (
 // fixed by the format, unlike slabShift, which tests shrink.
 const indexSlabShift = 16
 
+const maxIndexSlabs = 1 << (32 - indexSlabShift)
+
 // indexSplitBytes is the serialized size past which a term is split.
 const indexSplitBytes = 64 << 10
 
 const (
-	// slabEntryMaxBytes is the largest slab entry: one 8 KiB bitmap container
-	// in roaring's portable format, which adds a 16-byte header.
-	slabEntryMaxBytes = 8<<10 + 16
+	// slabEntryMaxBytes is the largest slab entry, roaring's bound on a serialized
+	// slab: BoundSerializedSizeInBytes(1<<indexSlabShift, 1<<indexSlabShift).
+	slabEntryMaxBytes = 8240
 	// indexPackMaxRecordBytes closes index.pack's records, with no item limit.
 	// Two of the largest slab entries fit, so a dense split term's slabs pair up.
 	indexPackMaxRecordBytes = 2 * slabEntryMaxBytes
@@ -225,33 +236,34 @@ func (l indexLayout) slabsIn(window IDRange) (int, int, IDRange) {
 // search relies on the rows being strictly ascending.
 func (l indexLayout) check(path string, keys uint64, count uint32) error {
 	rows := uint64(len(l.rows) / indexRowLen)
-	if rows > 0 && (l.slabs == 0 || l.slabs > 1<<(32-indexSlabShift)) {
-		return fmt.Errorf("%w: events: %s splits %d terms over %d slabs", stores.ErrCorrupt, path, rows, l.slabs)
+	if rows > 0 && (l.slabs == 0 || l.slabs > maxIndexSlabs) {
+		return stores.Corruptf("events: %s splits %d terms over %d slabs", path, rows, l.slabs)
 	}
 	if want := keys + rows*(uint64(l.slabs)-1); uint64(count) != want {
-		return fmt.Errorf(
-			"%w: events: index pair mismatch at %s: index.pack holds %d entries, but index.hash holds %d keys "+
+		return stores.Corruptf(
+			"events: index pair mismatch at %s: index.pack holds %d entries, but index.hash holds %d keys "+
 				"and the app data splits %d terms over %d slabs (mispaired artifacts)",
-			stores.ErrCorrupt, path, count, keys, rows, l.slabs)
+			path, count, keys, rows, l.slabs)
 	}
 	next := uint64(0)
 	for i := range l.rows.count() {
 		slot := uint64(l.rows.slot(i))
 		if slot < next || slot >= keys {
-			return fmt.Errorf("%w: events: %s split row %d names slot %d, want one in [%d, %d)",
-				stores.ErrCorrupt, path, i, slot, next, keys)
+			return stores.Corruptf("events: %s split row %d names slot %d, want one in [%d, %d)",
+				path, i, slot, next, keys)
 		}
 		next = slot + 1
 	}
 	return nil
 }
 
-func encodeIndexAppData(l indexLayout) []byte {
+func encodeIndexAppData(l indexLayout, secret [stores.SecretLen]byte) []byte {
 	buf := make([]byte, indexAppDataLen, indexAppDataLen+len(l.rows))
 	buf[0] = indexStampVersion
 	binary.BigEndian.PutUint16(buf[1:3], TermSchemaVersion)
 	binary.BigEndian.PutUint64(buf[3:11], IndexedFieldMask())
-	binary.BigEndian.PutUint32(buf[11:15], l.slabs)
+	copy(buf[11:27], secret[:])
+	binary.BigEndian.PutUint32(buf[27:31], l.slabs)
 	return append(buf, l.rows...)
 }
 
@@ -259,19 +271,23 @@ func encodeIndexAppData(l indexLayout) []byte {
 // The layout's rows alias data.
 func decodeIndexAppData(data []byte) (uint16, uint64, indexLayout, error) {
 	if err := stores.CheckBlobVersion(data, indexStampVersion); err != nil {
+		if !errors.Is(err, stores.ErrUnsupportedVersion) {
+			return 0, 0, indexLayout{}, stores.Corruptf("events: index.pack build stamp: %w", err)
+		}
 		return 0, 0, indexLayout{}, fmt.Errorf("events: index.pack build stamp: %w", err)
 	}
 	if len(data) < indexAppDataLen || (len(data)-indexAppDataLen)%indexRowLen != 0 {
-		return 0, 0, indexLayout{}, fmt.Errorf("%w: events: index.pack app data is %d bytes, want %d and %d per split term",
-			stores.ErrCorrupt, len(data), indexAppDataLen, indexRowLen)
+		return 0, 0, indexLayout{}, stores.Corruptf(
+			"events: index.pack app data is %d bytes, want %d and %d per split term",
+			len(data), indexAppDataLen, indexRowLen)
 	}
-	layout := indexLayout{slabs: binary.BigEndian.Uint32(data[11:15]), rows: data[indexAppDataLen:]}
+	layout := indexLayout{slabs: binary.BigEndian.Uint32(data[27:31]), rows: data[indexAppDataLen:]}
 	return binary.BigEndian.Uint16(data[1:3]), binary.BigEndian.Uint64(data[3:11]), layout, nil
 }
 
 // loadIndexLayout returns index.pack's layout, refusing a stamp that names a
 // term schema or field set other than this binary's own.
-func loadIndexLayout(indexPackPath string, r *stores.PackReader) (indexLayout, error) {
+func loadIndexLayout(indexPackPath string, r *stores.PackReader, secret [stores.SecretLen]byte) (indexLayout, error) {
 	ad, err := r.AppData()
 	if err != nil {
 		return indexLayout{}, fmt.Errorf("events: read build stamp of %s: %w", indexPackPath, err)
@@ -285,6 +301,10 @@ func loadIndexLayout(indexPackPath string, r *stores.PackReader) (indexLayout, e
 			"events: %s was built under term schema %d with field mask %#x; this binary expects "+
 				"schema %d with mask %#x (rebuilt index required, or a binary matching the artifact)",
 			indexPackPath, schema, mask, TermSchemaVersion, IndexedFieldMask())
+	}
+	if !bytes.Equal(ad[11:27], secret[:]) {
+		return indexLayout{}, stores.Corruptf("events: %s and its index.hash are keyed under different secrets",
+			indexPackPath)
 	}
 	return layout, nil
 }
@@ -418,66 +438,34 @@ func decodeLedgerOffsets(data []byte) (*LedgerOffsets, error) {
 // ──────────────────────────────────────────────────────────────────
 // MPHF wrapper around github.com/stellar/streamhash.
 //
-// The MPHF maps each TermKey (16 bytes of xxh3-128 over
-// `field || value`) to a unique slot in [0, N), where N is the
-// number of unique terms in a Chunk. index.pack holds each slot's
-// bitmap, in slot order. The cold reader looks up a TermKey via
-// LookupBatch, reads the slot's bitmap, and MUST verify the 4-byte
-// fingerprint index.pack stores for the slot before trusting it: an
-// MPHF returns a slot for every input, including keys never added
-// at build time. False positives are screened by the fingerprint
-// check; the bitmap intersection / post-filter logic downstream
-// handles the residual single-event false-positive rate.
+// The MPHF maps each TermKey to a slot in [0, N), and index.pack holds the
+// slots' bitmaps in slot order. An MPHF returns a slot for any input, so a
+// reader must check the slot's 4-byte fingerprint before trusting it.
 //
-// Hash compatibility: streamhash's AddKey/Query do not re-hash the
-// supplied key — they take the first 16 bytes as the routing
-// identity. TermKey is already a uniformly distributed 16-byte
-// xxh3-128 value (produced by ComputeTermKey via
-// streamhash.PreHashInPlace), but xxh3 is unkeyed, so an attacker
-// could grind terms into one streamhash block and abort the build
-// (see stores/blind.go). The wrapper therefore feeds
-// streamhash stores.BlindKey(secret, TermKey) at both build and
-// query, with the deterministic per-chunk secret (ColdIndexSecret)
-// stored in index.hash's user metadata. The 4-byte app fingerprint in index.pack
-// comes from the routed key too; the downstream post-filter stays on the
-// ORIGINAL TermKey bytes.
+// streamhash routes on a key's first 16 bytes without rehashing. The keys are
+// made with the chunk's secret, kept in index.hash's metadata, so no one
+// without it can grind terms into one block and abort the build.
 // ──────────────────────────────────────────────────────────────────
 
 // index.hash user-metadata wire format (streamhash WithMetadata):
 //
 //	offset  size  field
 //	0       1     version (0x01)
-//	1       16    routing secret (SipHash-2-4-128 key)
-const (
-	eventsMetaVersion byte = 0x01
-	eventsMetaLen          = 1 + stores.SecretLen
-)
+//	1       4     chunk ID (uint32 BE)
+//	5       16    routing secret (SipHash-2-4-128 key)
+const eventsMetaVersion byte = 0x01
 
 // errBadIndexMetadata is returned when index.hash carries user
 // metadata this binary cannot parse.
 var errBadIndexMetadata = errors.New("malformed index.hash metadata")
 
-func encodeEventsMeta(secret [stores.SecretLen]byte) []byte {
-	buf := make([]byte, eventsMetaLen)
-	buf[0] = eventsMetaVersion
-	copy(buf[1:], secret[:])
-	return buf
+func encodeEventsMeta(chunkID chunk.ID, secret [stores.SecretLen]byte) []byte {
+	buf := binary.BigEndian.AppendUint32([]byte{eventsMetaVersion}, uint32(chunkID))
+	return append(buf, secret[:]...)
 }
 
-func decodeEventsMeta(data []byte) ([stores.SecretLen]byte, error) {
-	var secret [stores.SecretLen]byte
-	if err := stores.CheckBlobVersion(data, eventsMetaVersion); err != nil {
-		return secret, fmt.Errorf("%w: %w", errBadIndexMetadata, err)
-	}
-	if len(data) != eventsMetaLen {
-		return secret, fmt.Errorf("%w: %d bytes, want %d", errBadIndexMetadata, len(data), eventsMetaLen)
-	}
-	copy(secret[:], data[1:])
-	return secret, nil
-}
-
-// ErrKeyNotFound is returned by Lookup when streamhash decides the
-// supplied key was not in the build set. Vanilla MPHF semantics
+// ErrKeyNotFound is what Lookup reports when streamhash decides
+// the supplied key was not in the build set. Vanilla MPHF semantics
 // return a slot for any input (the design doc assumes this and uses
 // a 4-byte fingerprint in index.pack to screen false positives).
 // streamhash adds a partial fingerprint of its own: routing-stage
@@ -487,73 +475,39 @@ func decodeEventsMeta(data []byte) ([stores.SecretLen]byte, error) {
 // streamhash's check still need the 4-byte fingerprint downstream.
 var ErrKeyNotFound = errors.New("events: key not in build set")
 
-// mphf wraps a streamhash MPHF index, suitable for repeated Lookup
+// mphf wraps a streamhash MPHF index, suitable for repeated lookups
 // against term keys.
 type mphf struct {
 	idx    *streamhash.Index
 	secret [stores.SecretLen]byte
 }
 
-// buildMPHF constructs an MPHF over every TermKey in bitmaps,
-// writes the serialized form to outputPath, and returns an opened
-// handle ready for immediate Lookup. The freeze path needs slot
-// assignments before closing so it can populate index.pack at the
-// correct offsets.
-//
-// len(bitmaps) supplies streamhash's required total-keys count;
-// the map is iterated once to feed keys to the builder. The bitmap
-// values are not consumed — only the TermKey participates in
-// MPHF construction.
-//
-// Memory usage is bounded by streamhash's internal partition buffers,
-// not by the chunk's unique-term count.
-//
-// Duplicate keys are rejected by streamhash.
-//
-// ctx is propagated to streamhash.NewBuilder so a long index build
-// honors caller cancellation. The AddKey/Finish loop also checks
-// ctx between keys so cancellation surfaces promptly on large
-// inputs.
-//
-// secret is the chunk's deterministic routing secret (ColdIndexSecret),
-// stored in metadata so readers route identically. Because it is fixed
-// per chunk, an ErrBlockOverflow is non-retryable: a rebuild routes the
-// same keys to the same blocks.
+// buildMPHF writes the MPHF over total ascending keys to outputPath and opens it.
 //
 //nolint:nonamedreturns // named err carries through to the deferred builder.Close
 func buildMPHF(
-	ctx context.Context, bitmaps Bitmaps, outputPath string, secret [stores.SecretLen]byte,
+	ctx context.Context, keys iter.Seq2[TermKey, error], total uint64, outputPath string,
+	chunkID chunk.ID, secret [stores.SecretLen]byte,
 ) (m *mphf, err error) {
-	total := len(bitmaps)
-
-	tmpDir, terr := os.MkdirTemp("", "eventstore-unsorted-")
-	if terr != nil {
-		return nil, fmt.Errorf("events: create tmp dir for streamhash builder: %w", terr)
-	}
-	defer os.RemoveAll(tmpDir)
-
-	builder, builderErr := streamhash.NewUnsortedBuilder(ctx, outputPath, uint64(total), tmpDir,
-		streamhash.WithMetadata(encodeEventsMeta(secret)))
+	builder, builderErr := streamhash.NewSortedBuilder(ctx, outputPath, total,
+		streamhash.WithMetadata(encodeEventsMeta(chunkID, secret)))
 	if builderErr != nil {
 		return nil, fmt.Errorf("events: create streamhash builder: %w", builderErr)
 	}
-	// streamhash.Builder owns temp partition files and fds. On any
-	// error path below, builder.Close must run to release them.
-	// builder.Finish takes ownership and Close becomes a no-op
-	// on the success path.
+	// builder.Finish takes ownership of the builder's files; Close releases
+	// them on every error path before it and is a no-op after it.
 	defer func() {
 		if err != nil {
 			_ = builder.Close()
 		}
 	}()
 
-	var i int
-	for key := range bitmaps {
-		if err = ctx.Err(); err != nil {
-			return nil, fmt.Errorf("events: build MPHF canceled after %d keys: %w", i, err)
+	var i uint64
+	for key, kerr := range keys {
+		if kerr != nil {
+			return nil, kerr
 		}
-		rk := routedKey(secret, key)
-		if err = builder.AddKey(rk[:], 0); err != nil {
+		if err = builder.AddKey(key[:], 0); err != nil {
 			return nil, fmt.Errorf("events: add key %d: %w", i, err)
 		}
 		i++
@@ -562,7 +516,7 @@ func buildMPHF(
 		return nil, fmt.Errorf("events: finalize build at %s: %w", outputPath, err)
 	}
 
-	return openMPHF(outputPath)
+	return openMPHF(outputPath, chunkID)
 }
 
 // openMPHF loads a previously-built MPHF file (typically
@@ -574,26 +528,40 @@ func buildMPHF(
 // own lifetime, so a per-request open costs a map and unmap plus the pages
 // its lookups touch, not a copy of a file whose size scales with the chunk's
 // term count.
-func openMPHF(path string) (*mphf, error) {
+func openMPHF(path string, chunkID chunk.ID) (*mphf, error) {
 	idx, err := streamhash.Open(path)
 	if err != nil {
+		if stores.IsDamagedIndex(err) {
+			return nil, stores.Corruptf("events: open %s: %w", path, err)
+		}
 		return nil, fmt.Errorf("events: open %s: %w", path, err)
 	}
-	secret, merr := decodeEventsMeta(idx.UserMetadata())
-	if merr != nil {
+	meta := idx.UserMetadata()
+	if err := stores.CheckBlobVersion(meta, eventsMetaVersion); err != nil {
 		_ = idx.Close()
-		return nil, fmt.Errorf("events: parse %s: %w", path, merr)
+		if errors.Is(err, stores.ErrUnsupportedVersion) {
+			return nil, fmt.Errorf("events: parse %s: %w: %w", path, errBadIndexMetadata, err)
+		}
+		return nil, stores.Corruptf("events: parse %s: %w: %w", path, errBadIndexMetadata, err)
 	}
-	return &mphf{idx: idx, secret: secret}, nil
+	enc := encodeEventsMeta(chunkID, [stores.SecretLen]byte{})
+	n := len(enc) - stores.SecretLen
+	if len(meta) != len(enc) || !bytes.Equal(meta[:n], enc[:n]) {
+		_ = idx.Close()
+		return nil, stores.Corruptf("events: %s is not chunk %s's index.hash", path, chunkID)
+	}
+	return &mphf{idx: idx, secret: [stores.SecretLen]byte(meta[n:])}, nil
 }
 
-// routedKey is term blinded under the chunk secret, the key the MPHF uses.
-func routedKey(secret [stores.SecretLen]byte, term TermKey) TermKey {
-	return TermKey(stores.BlindKey(secret, term[:]))
+// slotLookup is one key's answer from Lookup.
+type slotLookup struct {
+	slot uint32
+	fp   [IndexRecordFingerprintLen]byte
+	err  error
 }
 
-// Lookup returns the dense slot in [0, N) that key maps to, and the
-// fingerprint that index.pack must store for that slot.
+// Lookup returns, for each key, the dense slot in [0, N) it maps to
+// and the fingerprint that index.pack must store for that slot.
 //
 // streamhash returns ErrKeyNotFound for keys its routing-stage check
 // can prove were never in the build set; callers should treat this
@@ -602,61 +570,21 @@ func routedKey(secret [stores.SecretLen]byte, term TermKey) TermKey {
 // 4-byte fingerprint index.pack stores for that slot: an MPHF can
 // map an unseen key to a valid build-set slot, and only the
 // fingerprint catches that residual collision.
-func (m *mphf) Lookup(key TermKey) (uint32, [IndexRecordFingerprintLen]byte, error) {
-	rk := routedKey(m.secret, key)
-	slot, err := slotOf(m.idx.QueryRank(rk[:]))
-	return slot, fingerprintOf(rk), err
-}
-
-// slotLookup is one key's answer from LookupBatch, as Lookup returns it.
-type slotLookup struct {
-	slot uint32
-	fp   [IndexRecordFingerprintLen]byte
-	err  error
-}
-
-// LookupBatch is Lookup for every key at once. streamhash requests the keys'
-// index pages together rather than one lookup after another, so on a cold
-// page cache the lookups cost about one round of reads instead of one per
-// key. results[i] answers keys[i].
-func (m *mphf) LookupBatch(keys []TermKey) []slotLookup {
-	routed := make([]TermKey, len(keys))
+//
+// streamhash requests the keys' index pages together rather than one
+// lookup after another, so on a cold page cache the lookups cost about
+// one round of reads instead of one per key. results[i] answers keys[i].
+func (m *mphf) Lookup(keys []TermKey) []slotLookup {
 	queries := make([][]byte, len(keys))
 	results := make([]slotLookup, len(keys))
-	for i, key := range keys {
-		routed[i] = routedKey(m.secret, key)
-		queries[i] = routed[i][:]
-		results[i].fp = fingerprintOf(routed[i])
+	for i := range keys {
+		queries[i] = keys[i][:]
+		results[i].fp = fingerprintOf(keys[i])
 	}
 	for i, r := range m.idx.QueryBatch(queries) {
 		results[i].slot, results[i].err = slotOf(r.Rank, r.Err)
 	}
 	return results
-}
-
-// fingerprintOf is the fingerprint index.pack stores for the term routed to rk.
-func fingerprintOf(rk TermKey) [IndexRecordFingerprintLen]byte {
-	var fp [IndexRecordFingerprintLen]byte
-	v, _ := streamhash.Fingerprint(rk[:]) // rk is 16 bytes, so this cannot fail
-	binary.LittleEndian.PutUint32(fp[:], v)
-	return fp
-}
-
-// slotOf turns a streamhash rank and error into Lookup's slot and error.
-func slotOf(rank uint64, err error) (uint32, error) {
-	if err != nil {
-		if errors.Is(err, streamhash.ErrNotFound) {
-			return 0, ErrKeyNotFound
-		}
-		return 0, fmt.Errorf("events: query: %w", err)
-	}
-	if rank > math.MaxUint32 {
-		// streamhash returns uint64 but slot count is bounded by the
-		// chunk's unique-term count (≪ 2^32). An overflow here would
-		// signal a build-time invariant violation, not a query error.
-		return 0, fmt.Errorf("events: slot %d overflows uint32", rank)
-	}
-	return uint32(rank), nil
 }
 
 // Close unmaps the index file; callers must call it (see openMPHF).
@@ -671,3 +599,37 @@ func (m *mphf) isEmpty() bool { return m.numKeys() == 0 }
 // eventless chunk); the cold reader cross-checks it against index.pack's
 // record count.
 func (m *mphf) numKeys() uint64 { return m.idx.NumKeys() }
+
+// lookupKey is Lookup's answer for one key.
+func (m *mphf) lookupKey(k TermKey) (uint32, [IndexRecordFingerprintLen]byte, error) {
+	slot, err := slotOf(m.idx.QueryRank(k[:]))
+	return slot, fingerprintOf(k), err
+}
+
+// fingerprintOf is the fingerprint index.pack stores for key k.
+func fingerprintOf(k TermKey) [IndexRecordFingerprintLen]byte {
+	var fp [IndexRecordFingerprintLen]byte
+	v, _ := streamhash.Fingerprint(k[:]) // k is 16 bytes, so this cannot fail
+	binary.LittleEndian.PutUint32(fp[:], v)
+	return fp
+}
+
+// slotOf turns a streamhash rank and error into Lookup's slot and error.
+func slotOf(rank uint64, err error) (uint32, error) {
+	if err != nil {
+		if errors.Is(err, streamhash.ErrNotFound) {
+			return 0, ErrKeyNotFound
+		}
+		if stores.IsDamagedIndex(err) {
+			return 0, stores.Corruptf("events: query: %w", err)
+		}
+		return 0, fmt.Errorf("events: query: %w", err)
+	}
+	if rank > math.MaxUint32 {
+		// streamhash returns uint64 but slot count is bounded by the
+		// chunk's unique-term count (≪ 2^32). An overflow here would
+		// signal a build-time invariant violation, not a query error.
+		return 0, fmt.Errorf("events: slot %d overflows uint32", rank)
+	}
+	return uint32(rank), nil
+}

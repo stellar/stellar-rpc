@@ -4,8 +4,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"iter"
-	"os"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -22,6 +22,7 @@ import (
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/chunk"
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/feewindow"
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/geometry"
+	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/ingest"
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/query"
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/rpcv2test"
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/stores/hotchunk"
@@ -205,8 +206,9 @@ func TestOpenHotTier_CreatesBracketAndDir(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, geometry.HotReady, state, "open flips the key ready")
 
-	_, statErr := os.Stat(cat.Layout().HotChunkPath(c))
-	require.NoError(t, statErr, "the dir exists")
+	for _, dir := range cat.Layout().HotChunkDirs(c).All() {
+		require.DirExists(t, dir)
+	}
 
 	assert.Equal(t, c.FirstLedger(), impliedResume(t, db), "an empty resume DB resumes at the chunk's first ledger")
 }
@@ -245,8 +247,8 @@ func TestOpenHotTier_TransientRecreatesFresh(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 // TestRunIngestionLoop_LedgerLandsAcrossAllCFs: polling a short contiguous
-// prefix lands each ledger atomically across the ledgers, txhash, and events
-// CFs — the single committed frontier advances to the last committed seq, and every CF
+// prefix lands each ledger atomically — the single committed frontier advances to the
+// last committed seq, and every CF
 // is readable. The getter then errs (backend crash), which the loop returns.
 func TestRunIngestionLoop_LedgerLandsAcrossAllCFs(t *testing.T) {
 	cat, _ := testCatalog(t)
@@ -264,7 +266,7 @@ func TestRunIngestionLoop_LedgerLandsAcrossAllCFs(t *testing.T) {
 	require.Error(t, err, "stream ran past the prefix and errored")
 
 	// Reopen the (loop-closed) DB and assert every CF advanced together.
-	reopened, err := hotchunk.Open(cat.Layout().HotChunkPath(c), c, silentLogger())
+	reopened, err := hotchunk.Open(cat.Layout().HotChunkDirs(c), c, cat, silentLogger())
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = reopened.Close() })
 
@@ -328,6 +330,12 @@ func TestRunIngestionLoop_LedgerLinesThrottleUnderReplay(t *testing.T) {
 	assert.Less(t, len(lines), 4, "four ledgers within a second are not four lines")
 	assert.EqualValues(t, first, lines[0].Data["ledger"])
 	assert.EqualValues(t, 1, lines[0].Data["ledger_in_chunk"])
+	// The item counts of the logged ledger, under the data_type label values.
+	// The test ledgers have no transactions, so both counts are 0.
+	require.Contains(t, lines[0].Data, "txhash")
+	require.Contains(t, lines[0].Data, "events")
+	assert.EqualValues(t, 0, lines[0].Data["txhash"])
+	assert.EqualValues(t, 0, lines[0].Data["events"])
 }
 
 // TestRunIngestionLoop_AdvancesLatestLedger: when a registry is wired, the loop
@@ -345,9 +353,13 @@ func TestRunIngestionLoop_AdvancesLatestLedger(t *testing.T) {
 	cfg, _ := loopConfig(t, stream, cat, first)
 	registry := query.NewRegistry(cat, geometry.NewRetention(0, 0))
 	cfg.Registry = registry
+	rec := newRecordingMetrics()
+	cfg.Metrics = rec
 
 	require.Error(t, runIngestionLoop(context.Background(), cfg))
 
+	assert.Equal(t, []int64{int64(first) * 7, int64(first+1) * 7, int64(first+2) * 7}, rec.closeTimeSeq(),
+		"the loop sets the close-time gauge per committed ledger")
 	assert.Equal(t, first+2, registry.LatestLedger(), "the latest ledger advanced to the last committed one")
 	view, err := registry.NewReadView()
 	require.NoError(t, err)
@@ -379,6 +391,8 @@ func TestRunIngestionLoop_BoundaryNotifiesCompletedChunk(t *testing.T) {
 		c1.FirstLedger(): rpcv2test.ZeroTxLCMBytes(t, c1.FirstLedger()), // a ledger in chunk 1
 	}, endErr: errors.New("end")}
 	cfg, rec := loopConfig(t, stream, cat, resume)
+	metrics := newRecordingMetrics()
+	cfg.Metrics = metrics
 
 	done := make(chan error, 1)
 	go func() {
@@ -393,6 +407,9 @@ func TestRunIngestionLoop_BoundaryNotifiesCompletedChunk(t *testing.T) {
 	}
 
 	assert.Equal(t, 1, rec.count(), "one boundary wake was published")
+	// No lifecycle runs here, so the boundary is the only writer: the completed
+	// chunk's DB and the next chunk's DB are both on disk.
+	assert.Equal(t, []int{2}, metrics.liveHotChunksSeq(), "the boundary counts the hot chunks")
 	lastComplete, err := cat.LastCompleteChunk()
 	require.NoError(t, err)
 	assert.Equal(t, int64(c), lastComplete, "the derivable frontier names the completed chunk")
@@ -466,7 +483,7 @@ func (p *fencePublisher) Publish() {
 	c := chunk.ID(lastComplete)
 	// (1) The closed chunk's write handle must be released: OpenExisting is read-write
 	// and takes the LOCK, so it succeeds only if the loop already closed the handle.
-	db, err := hotchunk.OpenExisting(p.cat.Layout().HotChunkPath(c), c, silentLogger())
+	db, err := hotchunk.OpenExisting(p.cat.Layout().HotChunkDirs(c), c, p.cat, silentLogger())
 	released := err == nil
 	if db != nil {
 		_ = db.Close()
@@ -628,6 +645,61 @@ func TestRunIngestionLoop_StreamErrorReturnsError(t *testing.T) {
 	require.ErrorIs(t, err, boom)
 }
 
+// gateHeld reports whether g is held: Wait on a done context errs only then.
+func gateHeld(ctx context.Context, g *ingest.Gate) bool {
+	done, cancel := context.WithCancel(ctx)
+	cancel()
+	return g.Wait(done) != nil
+}
+
+// gateProbe is the loop's stream and registry. It records whether the gate is
+// held at each ledger's publish and each time the loop comes back for the
+// next ledger.
+type gateProbe struct {
+	closingSink
+
+	inner ledgerbackend.LedgerStream
+	gate  *ingest.Gate
+	held  []bool
+}
+
+func (p *gateProbe) RawLedgers(
+	ctx context.Context, r ledgerbackend.Range, opts ...ledgerbackend.StreamOption,
+) iter.Seq2[[]byte, error] {
+	return func(yield func([]byte, error) bool) {
+		for raw, err := range p.inner.RawLedgers(ctx, r, opts...) {
+			if !yield(raw, err) {
+				return
+			}
+			p.held = append(p.held, gateHeld(ctx, p.gate))
+		}
+	}
+}
+
+func (p *gateProbe) SetLatestLedger(uint32, query.CloseTime) {
+	p.held = append(p.held, gateHeld(context.Background(), p.gate))
+}
+
+// TestRunIngestionLoop_HoldsTheGatePerLedger: the gate is held through each
+// ledger's publish, released while the loop waits for the next ledger, and
+// released when the loop fails inside a ledger.
+func TestRunIngestionLoop_HoldsTheGatePerLedger(t *testing.T) {
+	cat, _ := testCatalog(t)
+	first := chunk.ID(0).FirstLedger()
+
+	inner := streamForSeqs(t, first, first+1)
+	inner.frames[first+2] = bytes.Repeat([]byte{0xff}, 16)
+	probe := &gateProbe{inner: inner, gate: new(ingest.Gate)}
+	cfg, _ := loopConfig(t, probe, cat, first)
+	cfg.Registry = probe
+	cfg.Gate = probe.gate
+
+	err := runIngestionLoop(context.Background(), cfg)
+	require.ErrorContains(t, err, fmt.Sprintf("ingest ledger %d", first+2))
+	assert.Equal(t, []bool{true, false, true, false}, probe.held)
+	assert.False(t, gateHeld(context.Background(), probe.gate), "the loop's exit releases the gate")
+}
+
 // ---------------------------------------------------------------------------
 // runIngestionLoop — restart resumes idempotently from the derived last-committed.
 // ---------------------------------------------------------------------------
@@ -667,7 +739,7 @@ func TestRunIngestionLoop_RestartResumesFromLastCommitted(t *testing.T) {
 	require.Error(t, err)
 	assert.Equal(t, first+3, stream2.firstSeen.Load(), "second run resumed at last-committed+1")
 
-	reopened, err := hotchunk.Open(cat.Layout().HotChunkPath(c), c, silentLogger())
+	reopened, err := hotchunk.Open(cat.Layout().HotChunkDirs(c), c, cat, silentLogger())
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = reopened.Close() })
 	maxSeq, ok, err := reopened.MaxCommittedSeq()

@@ -4,6 +4,10 @@ import (
 	"bytes"
 	"context"
 	"math"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/linxGnu/grocksdb"
@@ -12,13 +16,13 @@ import (
 	"github.com/stretchr/testify/require"
 
 	sdkingest "github.com/stellar/go-stellar-sdk/ingest"
-	"github.com/stellar/go-stellar-sdk/ingest/ledgerbackend"
 	"github.com/stellar/go-stellar-sdk/keypair"
 	"github.com/stellar/go-stellar-sdk/network"
 	supportlog "github.com/stellar/go-stellar-sdk/support/log"
 	"github.com/stellar/go-stellar-sdk/xdr"
 
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/chunk"
+	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/geometry"
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/rocksdb"
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/stores"
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/stores/event"
@@ -30,6 +34,15 @@ import (
 var termWindow = event.IDRange{End: math.MaxUint32}
 
 const testPassphrase = "Public Global Stellar Network ; September 2015"
+
+// testSecrets is the secret source test hot DBs open with.
+type testSecrets struct{}
+
+func (testSecrets) Secret() [32]byte { return [32]byte(bytes.Repeat([]byte{0xA5}, 32)) }
+
+func (testSecrets) TxHashIndexLayout() geometry.TxHashIndexLayout {
+	return geometry.NewLayout("").TxHashIndex()
+}
 
 func silentLogger() *supportlog.Entry {
 	log := supportlog.New()
@@ -44,13 +57,14 @@ func ingestRaw(t *testing.T, db *DB, seq uint32, raw []byte) (LedgerReport, erro
 	t.Helper()
 	txParts, err := sdkingest.ExtractLedgerTxParts(xdr.LedgerCloseMetaView(raw))
 	require.NoError(t, err)
-	return db.IngestLedger(seq, xdr.LedgerCloseMetaView(raw), txParts)
+	view := xdr.LedgerCloseMetaView(raw)
+	return db.IngestLedger(seq, view, txParts, db.StartCompress(seq, view))
 }
 
 // openTestDB opens a fresh hot DB bound to chunk 0 (every test uses chunk 0).
 func openTestDB(t *testing.T) *DB {
 	t.Helper()
-	db, err := Open(t.TempDir(), chunk.ID(0), silentLogger())
+	db, err := Open(tempDirs(t), chunk.ID(0), testSecrets{}, silentLogger())
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = db.Close() })
 	return db
@@ -73,37 +87,68 @@ func assertWriteItems(t *testing.T, rep LedgerReport, txhash int) {
 // at the config-construction seam because grocksdb options can't be read back
 // off a live DB.
 func TestConfig_PerCFOptionRouting(t *testing.T) {
-	perCF := config(t.TempDir(), silentLogger(), false, false).PerCFOptions
+	perCF := config(tempDirs(t), silentLogger(), false, false).PerCFOptions
 
-	txCF := txhash.CFNames()[0]
-	assert.Equal(t, 12, perCF[txCF].BloomFilterBitsPerKey, "txhash CF keeps its bloom")
-	assert.Equal(t, 64, perCF[txCF].WriteBufferMB, "txhash CF keeps its write buffer")
-	assert.True(t, perCF[txCF].DisableAutoCompactions, "txhash CF keeps compaction off")
+	txhashCF := txhash.CFNames()[0]
+	assert.Equal(t, 12, perCF[txhashCF].BloomFilterBitsPerKey, "txhash CF keeps its bloom")
+	assert.True(t, perCF[txhashCF].CacheIndexAndFilterBlocks,
+		"txhash CF keeps its files' index blocks in the block cache")
+	assert.True(t, perCF[txhashCF].DisableAutoCompactions, "txhash CF keeps compaction off")
+	assert.True(t, perCF[txhashCF].RibbonFilter, "txhash CF builds Ribbon filters")
 
 	ledgerCF := ledger.CFNames()[0]
 	assert.Zero(t, perCF[ledgerCF].BloomFilterBitsPerKey, "ledger CF gets no bloom")
 	assert.Zero(t, perCF[ledgerCF].WriteBufferMB, "ledger CF rides on RocksDB defaults")
 	assert.False(t, perCF[ledgerCF].DisableAutoCompactions, "ledger CF keeps auto-compaction")
+	assert.True(t, perCF[ledgerCF].NoBlockCache, "ledger CF bypasses the block cache")
 
 	assert.Equal(t, grocksdb.ZSTDCompression, perCF[event.DataCF].Compression,
 		"events data CF keeps its ZSTD override")
 	assert.NotZero(t, perCF[event.DataCF].BlockSize, "events data CF keeps its block-size override")
 	assert.Zero(t, perCF[event.DataCF].BloomFilterBitsPerKey, "events data CF gets no bloom")
+
+	assert.True(t, perCF[event.IndexCF].CacheIndexAndFilterBlocks,
+		"events index CF keeps its files' index blocks in the block cache")
+	assert.True(t, perCF[event.IndexCF].DisableAutoCompactions, "events index CF keeps compaction off")
+	assert.Equal(t, 10, perCF[event.IndexCF].BloomFilterBitsPerKey, "events index CF keeps its bloom")
+	assert.True(t, perCF[event.IndexCF].RibbonFilter, "events index CF builds Ribbon filters")
 }
 
 func TestConfig_DBWideTuningStaysShared(t *testing.T) {
-	tuning := config(t.TempDir(), silentLogger(), false, false).Tuning
+	tuning := config(tempDirs(t), silentLogger(), false, false).Tuning
 	assert.Equal(t, 512, tuning.BlockCacheMB)
 	assert.Equal(t, 1024, tuning.MaxTotalWalSizeMB)
 	assert.Equal(t, 8, tuning.MaxBackgroundJobs)
 	assert.Equal(t, 10_000, tuning.MaxOpenFiles)
+	assert.Equal(t, 1, tuning.BytesPerSyncMB)
+	assert.Equal(t, 1, tuning.WALBytesPerSyncMB)
+}
+
+func TestOpen_SetsBottommostFileCompactionDelayOnEveryCF(t *testing.T) {
+	dirs := tempDirs(t)
+	db, err := Open(dirs, chunk.ID(0), testSecrets{}, silentLogger())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+
+	// RocksDB writes an OPTIONS file after each change; the newest holds them all.
+	files, err := filepath.Glob(filepath.Join(dirs.DB, "OPTIONS-*"))
+	require.NoError(t, err)
+	require.NotEmpty(t, files)
+	options, err := os.ReadFile(slices.Max(files))
+	require.NoError(t, err)
+	cfs := strings.Count(string(options), "[CFOptions ")
+	require.GreaterOrEqual(t, cfs, len(ColumnFamilies()))
+	assert.Equal(t, cfs, strings.Count(string(options), "bottommost_file_compaction_delay=4294967295"))
 }
 
 func TestOpen_ValidatesInputs(t *testing.T) {
-	_, err := Open("", chunk.ID(0), silentLogger())
+	_, err := Open(geometry.HotDirs{}, chunk.ID(0), testSecrets{}, silentLogger())
 	require.ErrorIs(t, err, stores.ErrInvalidConfig)
 
-	_, err = Open(t.TempDir(), chunk.ID(0), nil)
+	_, err = Open(geometry.HotDirs{DB: t.TempDir()}, chunk.ID(0), testSecrets{}, silentLogger())
+	require.ErrorIs(t, err, stores.ErrInvalidConfig)
+
+	_, err = Open(tempDirs(t), chunk.ID(0), testSecrets{}, nil)
 	require.ErrorIs(t, err, stores.ErrInvalidConfig)
 }
 
@@ -154,7 +199,7 @@ func TestIngestLedger_AllCFsAdvanceTogether(t *testing.T) {
 	gotA, err := readLedgerRaw(db.Ledgers(), first)
 	require.NoError(t, err)
 	assert.Equal(t, rawA, gotA)
-	// txhash CFs.
+	// txhash.
 	seqA, err := db.Txhash().Get(hashA)
 	require.NoError(t, err)
 	assert.Equal(t, first, seqA)
@@ -162,7 +207,7 @@ func TestIngestLedger_AllCFsAdvanceTogether(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, first+1, seqB)
 	// events CFs.
-	bms, _, err := db.Events().LookupKeys(context.Background(), []event.TermKey{termA}, termWindow)
+	bms, _, err := db.Events().LookupTerms(context.Background(), []event.Term{termA}, termWindow)
 	require.NoError(t, err)
 	require.NotNil(t, bms[0])
 	assert.Equal(t, uint64(2), bms[0].GetCardinality(), "both ledgers share the event term")
@@ -177,8 +222,8 @@ func TestIngestLedger_AllCFsAdvanceTogether(t *testing.T) {
 
 // TestIngestLedger_RejectedLedgerPersistsNothingAcrossAnyCF is the atomicity
 // guarantee for decision (a): a ledger the events facade rejects (here an
-// out-of-range seq) must leave EVERY CF untouched — the ledgers and txhash CFs
-// included — because the whole ledger is one batch and the events facade's
+// out-of-range seq) must leave EVERY CF untouched, the ledgers CF and the txhash
+// index included, because the whole ledger is one batch and the events facade's
 // validation aborts that batch before commit. The single committed frontier must not
 // advance.
 func TestIngestLedger_RejectedLedgerPersistsNothingAcrossAnyCF(t *testing.T) {
@@ -198,13 +243,13 @@ func TestIngestLedger_RejectedLedgerPersistsNothingAcrossAnyCF(t *testing.T) {
 	// ledgers CF — no row at badSeq.
 	_, gerr := readLedgerRaw(db.Ledgers(), badSeq)
 	require.ErrorIs(t, gerr, stores.ErrNotFound)
-	// txhash CFs — the hash is absent.
+	// txhash: the hash is absent.
 	_, gerr = db.Txhash().Get(hash)
 	require.ErrorIs(t, gerr, stores.ErrNotFound)
-	// events CFs — no term indexed, no event committed (clean miss = nil bitmap).
-	bms, _, lerr := db.Events().LookupKeys(context.Background(), []event.TermKey{term}, termWindow)
+	// events CFs — no term indexed, no event committed (clean miss = empty bitmap).
+	bms, _, lerr := db.Events().LookupTerms(context.Background(), []event.Term{term}, termWindow)
 	require.NoError(t, lerr)
-	require.Nil(t, bms[0])
+	require.True(t, bms[0].IsEmpty())
 	assert.Equal(t, uint32(0), eventCount(t, db.Events()))
 
 	// The single committed frontier is still empty — nothing committed.
@@ -220,9 +265,9 @@ func TestIngestLedger_RejectedLedgerPersistsNothingAcrossAnyCF(t *testing.T) {
 func TestIngestLedger_MidBatchCommitFailurePersistsNothing(t *testing.T) {
 	chunkID := chunk.ID(0)
 	first := chunkID.FirstLedger()
-	dir := t.TempDir()
+	dirs := tempDirs(t)
 
-	db, err := Open(dir, chunkID, silentLogger())
+	db, err := Open(dirs, chunkID, testSecrets{}, silentLogger())
 	require.NoError(t, err)
 
 	// Commit one good ledger so there is a known last committed seq, then close the DB.
@@ -232,7 +277,7 @@ func TestIngestLedger_MidBatchCommitFailurePersistsNothing(t *testing.T) {
 	require.NoError(t, db.Close())
 
 	// Reopen and confirm the last committed seq survived (sync=true durability).
-	db2, err := Open(dir, chunkID, silentLogger())
+	db2, err := Open(dirs, chunkID, testSecrets{}, silentLogger())
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = db2.Close() })
 
@@ -250,7 +295,7 @@ func TestIngestLedger_MidBatchCommitFailurePersistsNothing(t *testing.T) {
 
 	// Reopen a third time: the failed ledger left NO trace in any CF, and the
 	// last committed seq is still the last good seq.
-	db3, err := Open(dir, chunkID, silentLogger())
+	db3, err := Open(dirs, chunkID, testSecrets{}, silentLogger())
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = db3.Close() })
 
@@ -266,7 +311,7 @@ func TestIngestLedger_MidBatchCommitFailurePersistsNothing(t *testing.T) {
 		"the failed ledger's event must not be committed to the events CFs")
 
 	// The good ledger's data is intact; the failed ledger's is wholly absent
-	// across the ledgers and txhash CFs.
+	// from the ledgers CF and the txhash index.
 	_, gerr := readLedgerRaw(db3.Ledgers(), first+1)
 	require.ErrorIs(t, gerr, stores.ErrNotFound)
 	_, gerr = db3.Txhash().Get(hashNext)
@@ -287,13 +332,12 @@ func TestIngestLedger_MidBatchCommitFailurePersistsNothing(t *testing.T) {
 func TestSharedBatch_DirectRocksAbortAcrossCFs(t *testing.T) {
 	db := openTestDB(t)
 
-	var hash [32]byte
-	hash[0] = 0xa0
+	txhashCF := txhash.CFNames()[0]
 	sentinelErr := assert.AnError
 
 	err := storeOf(db).Batch(func(b *rocksdb.BatchWriter) error {
 		b.Put(ledger.LedgersCF, rocksdb.EncodeUint32(2), []byte("ledger-row"))
-		b.Put(txhash.CFNames()[0], hash[:], rocksdb.EncodeUint32(2))
+		b.Put(txhashCF, rocksdb.EncodeUint32(2), []byte("txhash-row"))
 		b.Put(event.DataCF, []byte{0, 0, 0, 0}, []byte("event-row"))
 		return sentinelErr // abort: nothing should commit
 	})
@@ -302,8 +346,9 @@ func TestSharedBatch_DirectRocksAbortAcrossCFs(t *testing.T) {
 	// None of the three CFs received the aborted writes.
 	_, gerr := readLedgerRaw(db.Ledgers(), 2)
 	require.ErrorIs(t, gerr, stores.ErrNotFound)
-	_, gerr = db.Txhash().Get(hash)
-	require.ErrorIs(t, gerr, stores.ErrNotFound)
+	_, found, gerr := storeOf(db).Get(txhashCF, rocksdb.EncodeUint32(2))
+	require.NoError(t, gerr)
+	require.False(t, found)
 	_, ok, derr := db.MaxCommittedSeq()
 	require.NoError(t, derr)
 	require.False(t, ok)
@@ -312,56 +357,6 @@ func TestSharedBatch_DirectRocksAbortAcrossCFs(t *testing.T) {
 // storeOf exposes the shared store for the direct-batch atomicity test (same
 // package, so no production accessor is needed).
 func storeOf(db *DB) *rocksdb.Store { return db.store }
-
-// TestSource_SelfBoundsUnboundedRange confirms the freeze source (hotLedgerStream)
-// yields the store's committed ledgers in order and self-bounds an UNBOUNDED range
-// at the committed frontier (mirroring packStream), so drain can pass
-// UnboundedRange(from) rather than a pre-computed bound.
-func TestSource_SelfBoundsUnboundedRange(t *testing.T) {
-	db := openTestDB(t)
-	first := chunk.ID(0).FirstLedger()
-	for i := range uint32(3) {
-		_, err := ingestRaw(t, db, first+i, zeroTxLCM(t, first+i))
-		require.NoError(t, err)
-	}
-
-	var got []uint32
-	for raw, err := range db.Source().RawLedgers(context.Background(), ledgerbackend.UnboundedRange(first)) {
-		require.NoError(t, err)
-		seq, serr := xdr.LedgerCloseMetaView(raw).LedgerSequence()
-		require.NoError(t, serr)
-		got = append(got, seq)
-	}
-	require.Equal(t, []uint32{first, first + 1, first + 2}, got, "self-bounds at the frontier, in order")
-}
-
-// TestSource_RejectsGap pins the source-side in-order guard that replaced the
-// shared cursor: a gap in the hot store's keyspace (the sole writer of recent
-// history) is a real defect and must surface as an error, not a silent skip.
-func TestSource_RejectsGap(t *testing.T) {
-	db := openTestDB(t)
-	first := chunk.ID(0).FirstLedger()
-	// Seed the ledgers CF directly with a GAP (first, first+2), bypassing
-	// IngestLedger's contiguity so the source-level guard is what's exercised.
-	require.NoError(t, storeOf(db).Batch(func(b *rocksdb.BatchWriter) error {
-		for _, s := range []uint32{first, first + 2} {
-			if err := db.Ledgers().AddLedgerToBatch(b, ledger.Entry{Seq: s, Bytes: []byte("x")}); err != nil {
-				return err
-			}
-		}
-		return nil
-	}))
-
-	var lastErr error
-	for _, err := range db.Source().RawLedgers(context.Background(), ledgerbackend.BoundedRange(first, first+2)) {
-		if err != nil {
-			lastErr = err
-			break
-		}
-	}
-	require.Error(t, lastErr)
-	require.Contains(t, lastErr.Error(), "gap")
-}
 
 // TestIngestLedger_WritesEveryHotType confirms the hot tier always writes all
 // three hot data types; per-type disabling is not a supported hot DB mode.
@@ -382,7 +377,7 @@ func TestIngestLedger_WritesEveryHotType(t *testing.T) {
 	seq, err := db.Txhash().Get(hash)
 	require.NoError(t, err)
 	assert.Equal(t, first, seq)
-	bms, _, err := db.Events().LookupKeys(context.Background(), []event.TermKey{term}, termWindow)
+	bms, _, err := db.Events().LookupTerms(context.Background(), []event.Term{term}, termWindow)
 	require.NoError(t, err)
 	require.NotNil(t, bms[0])
 	assert.Equal(t, uint64(1), bms[0].GetCardinality())
@@ -426,25 +421,73 @@ func TestIngestLedger_EventlessTxStillIndexesHash(t *testing.T) {
 	assert.Equal(t, uint32(1), eventCount(t, db.Events()))
 }
 
-// TestReopen_RecoversEventsMirror confirms the events facade's warmup runs over
-// the shared store on reopen (the mirror/offsets are reconstructed from the
+// TestReopen_RecoversEventsState confirms the events facade's warmup runs over
+// the shared store on reopen (the index/offsets are reconstructed from the
 // events CFs), so a reopened DB assigns event IDs continuing from disk.
-func TestReopen_RecoversEventsMirror(t *testing.T) {
+func TestReopen_RecoversEventsState(t *testing.T) {
 	chunkID := chunk.ID(0)
 	first := chunkID.FirstLedger()
-	dir := t.TempDir()
+	dirs := tempDirs(t)
 
-	db, err := Open(dir, chunkID, silentLogger())
+	db, err := Open(dirs, chunkID, testSecrets{}, silentLogger())
 	require.NoError(t, err)
 	raw, _, _ := lcmWithEvent(t, first)
 	_, err = ingestRaw(t, db, first, raw)
 	require.NoError(t, err)
 	require.NoError(t, db.Close())
 
-	db2, err := Open(dir, chunkID, silentLogger())
+	db2, err := Open(dirs, chunkID, testSecrets{}, silentLogger())
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = db2.Close() })
 	assert.Equal(t, uint32(1), eventCount(t, db2.Events()), "warmup recovered the events offsets")
+}
+
+// lcmWithEvents returns the bytes of a ledger whose one transaction carries n
+// contract events.
+func lcmWithEvents(t *testing.T, seq uint32, n int) []byte {
+	t.Helper()
+	events := make([]xdr.ContractEvent, n)
+	for i := range events {
+		events[i] = buildContractEvent("x")
+	}
+	meta := xdr.TransactionMeta{
+		V:  4,
+		V4: &xdr.TransactionMetaV4{Operations: []xdr.OperationMetaV2{{Events: events}}},
+	}
+	lcm, _ := buildLCMWithTx(t, seq, meta)
+	raw, err := lcm.MarshalBinary()
+	require.NoError(t, err)
+	return raw
+}
+
+// A ledger whose apply fails is committed, and the report says which phase
+// failed and what landed.
+func TestIngestLedger_FailedApplyIsCommitted(t *testing.T) {
+	chunkID := chunk.ID(0)
+	first := chunkID.FirstLedger()
+	dirs := tempDirs(t)
+	db, err := Open(dirs, chunkID, testSecrets{}, silentLogger())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	// A file where the events index wants its load directory makes every
+	// seal fail.
+	require.NoError(t, os.WriteFile(filepath.Join(dirs.DB, "loading"), nil, 0o600))
+
+	// The first ledger fills index slab 0, whose seal fails; the second
+	// reaches the next slab boundary and learns of it.
+	_, err = ingestRaw(t, db, first, lcmWithEvents(t, first, 1<<16+1))
+	require.NoError(t, err)
+	rep, err := ingestRaw(t, db, first+1, lcmWithEvents(t, first+1, 1<<16))
+	require.ErrorContains(t, err, "seal index slab 0")
+	assert.Equal(t, PhaseApply, rep.Failed)
+	assert.Equal(t, 1, rep.Phases[PhaseLedgers].Items)
+	assert.Equal(t, 1, rep.Phases[PhaseTxhash].Items)
+	assert.Equal(t, 1<<16, rep.Phases[PhaseEvents].Items)
+
+	seq, ok, err := db.MaxCommittedSeq()
+	require.NoError(t, err)
+	require.True(t, ok)
+	assert.Equal(t, first+1, seq, "the ledger is committed")
 }
 
 // TestOpenReadOnly_ReadsCommittedAndRejectsWrites pins the freeze source's
@@ -454,10 +497,10 @@ func TestReopen_RecoversEventsMirror(t *testing.T) {
 func TestOpenReadOnly_ReadsCommittedAndRejectsWrites(t *testing.T) {
 	chunkID := chunk.ID(0)
 	first := chunkID.FirstLedger()
-	dir := t.TempDir()
+	dirs := tempDirs(t)
 
 	// Writer: ingest two ledgers, then close (flushes the WAL into SST).
-	db, err := Open(dir, chunkID, silentLogger())
+	db, err := Open(dirs, chunkID, testSecrets{}, silentLogger())
 	require.NoError(t, err)
 	for _, seq := range []uint32{first, first + 1} {
 		_, ierr := ingestRaw(t, db, seq, zeroTxLCM(t, seq))
@@ -466,7 +509,7 @@ func TestOpenReadOnly_ReadsCommittedAndRejectsWrites(t *testing.T) {
 	require.NoError(t, db.Close())
 
 	// Reader: a read-only open sees the committed frontier; Close must not flush.
-	ro, err := OpenReadOnly(dir, chunkID, silentLogger())
+	ro, err := OpenReadOnly(dirs, chunkID, testSecrets{}, silentLogger())
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, ro.Close()) })
 
@@ -481,18 +524,18 @@ func TestOpenReadOnly_ReadsCommittedAndRejectsWrites(t *testing.T) {
 }
 
 // TestOpenReadOnly_SkipsEventsWarmup pins #834: a read-only (freeze/probe) open is
-// a ledgers-only view that never runs the event store's index-CF warmup scan, while a
+// a ledgers-only view that never runs the event store's warmup, while a
 // read-WRITE open still warms. The proof is a poisoned events-index row that
 // warmup's key-length check rejects: the write open fails on it (warmup ran), the
 // read-only open ignores it (warmup skipped) and still serves the ledgers-only
-// surface — MaxCommittedSeq and Source() byte-for-byte — that freeze/probe use.
+// surface that freeze/probe use: MaxCommittedSeq and the ledgers, byte-for-byte.
 func TestOpenReadOnly_SkipsEventsWarmup(t *testing.T) {
 	chunkID := chunk.ID(0)
 	first := chunkID.FirstLedger()
-	dir := t.TempDir()
+	dirs := tempDirs(t)
 
 	// Writer: ingest two ledgers, capture the exact wire bytes, then close.
-	db, err := Open(dir, chunkID, silentLogger())
+	db, err := Open(dirs, chunkID, testSecrets{}, silentLogger())
 	require.NoError(t, err)
 	want := map[uint32][]byte{}
 	for _, seq := range []uint32{first, first + 1} {
@@ -504,20 +547,21 @@ func TestOpenReadOnly_SkipsEventsWarmup(t *testing.T) {
 	require.NoError(t, db.Close())
 
 	// Poison the events index with a malformed row (wrong key length). warmup's
-	// index scan rejects it; a scan-skipping open never sees it. Written through a
-	// bare read-write open of the same multi-CF DB, closed to free the LOCK.
-	raw, err := rocksdb.New(config(dir, silentLogger(), false, true))
+	// read of the index's last key rejects it; a read-only open never looks.
+	// Written through a bare read-write open of the same multi-CF DB, closed
+	// to free the LOCK.
+	raw, err := rocksdb.New(config(dirs, silentLogger(), false, true))
 	require.NoError(t, err)
 	require.NoError(t, raw.Put(event.IndexCF, []byte("bad"), nil))
 	require.NoError(t, raw.Close())
 
 	// Read-WRITE open warms → the poisoned index row fails the scan.
-	_, werr := OpenExisting(dir, chunkID, silentLogger())
+	_, werr := OpenExisting(dirs, chunkID, testSecrets{}, silentLogger())
 	require.ErrorContains(t, werr, "events_index key length",
 		"a read-write open must run the events warmup scan and reject the poison")
 
 	// Read-only open skips the warmup → opens clean despite the poison.
-	ro, err := OpenReadOnly(dir, chunkID, silentLogger())
+	ro, err := OpenReadOnly(dirs, chunkID, testSecrets{}, silentLogger())
 	require.NoError(t, err, "read-only open must skip the events warmup and ignore the poison")
 	t.Cleanup(func() { require.NoError(t, ro.Close()) })
 
@@ -527,18 +571,17 @@ func TestOpenReadOnly_SkipsEventsWarmup(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, first+1, seq)
 
-	// Freeze surface: Source() yields the committed ledgers byte-for-byte.
+	// Freeze surface: the ledger facade yields the committed ledgers byte-for-byte.
 	got := map[uint32][]byte{}
-	for b, err := range ro.Source().RawLedgers(context.Background(), ledgerbackend.UnboundedRange(first)) {
+	for e, err := range ro.Ledgers().IterateLedgers(first, seq) {
 		require.NoError(t, err)
-		s, serr := xdr.LedgerCloseMetaView(b).LedgerSequence()
-		require.NoError(t, serr)
-		got[s] = append([]byte(nil), b...) // b is borrowed; clone before the next step
+		got[e.Seq] = append([]byte(nil), e.Bytes...) // e.Bytes is borrowed; clone before the next step
 	}
 	assert.Equal(t, want, got, "freeze reads are byte-identical through the warmup-skipped open")
 
-	// Structural safety: the ledgers-only view has no events facade to hand out.
+	// Structural safety: the ledgers-only view has no index facade to hand out.
 	assert.Panics(t, func() { ro.Events() }, "Events() on a ledgers-only view must fail loudly")
+	assert.Panics(t, func() { ro.Txhash() }, "Txhash() on a ledgers-only view must fail loudly")
 }
 
 // TestIngestLedger_ClosedDBFails confirms a closed shared DB rejects ingest. The
@@ -547,7 +590,7 @@ func TestOpenReadOnly_SkipsEventsWarmup(t *testing.T) {
 // rocksdb.ErrStoreClosed.
 func TestIngestLedger_ClosedDBFails(t *testing.T) {
 	chunkID := chunk.ID(0)
-	db, err := Open(t.TempDir(), chunkID, silentLogger())
+	db, err := Open(tempDirs(t), chunkID, testSecrets{}, silentLogger())
 	require.NoError(t, err)
 	require.NoError(t, db.Close())
 
@@ -560,8 +603,8 @@ func TestIngestLedger_ClosedDBFails(t *testing.T) {
 
 // lcmWithEvent builds a V2 LCM with one transaction carrying one contract event
 // (topic="hotchunk_test"). Returns the wire bytes, the tx hash, and the event's
-// term key.
-func lcmWithEvent(t *testing.T, seq uint32) ([]byte, [32]byte, event.TermKey) {
+// first term.
+func lcmWithEvent(t *testing.T, seq uint32) ([]byte, [32]byte, event.Term) {
 	t.Helper()
 	ev := buildContractEvent("hotchunk_test")
 	meta := xdr.TransactionMeta{
@@ -574,10 +617,10 @@ func lcmWithEvent(t *testing.T, seq uint32) ([]byte, [32]byte, event.TermKey) {
 
 	evBytes, err := ev.MarshalBinary()
 	require.NoError(t, err)
-	keys, err := event.TermsForBytes(evBytes)
+	terms, err := event.TermsForBytes(evBytes)
 	require.NoError(t, err)
-	require.NotEmpty(t, keys)
-	return raw, hash, keys[0]
+	require.NotEmpty(t, terms)
+	return raw, hash, terms[0]
 }
 
 func zeroTxLCM(t *testing.T, seq uint32) []byte {
@@ -704,4 +747,91 @@ func readLedgerRaw(r interface {
 		return nil
 	})
 	return out, err
+}
+
+// The phase names are metric label values: a rename breaks dashboards and
+// alerts, so the names are pinned here in run order.
+func TestPhaseString_MetricLabels(t *testing.T) {
+	want := [NumPhases]string{"extract", "ledgers", "txhash", "events", "commit", "apply"}
+	for p := range NumPhases {
+		assert.Equal(t, want[p], p.String(), "phase %d", p)
+	}
+	assert.Equal(t, "unknown", NumPhases.String())
+}
+
+func TestReopen_RebuildsTheTxhashWindowFromTheLedgers(t *testing.T) {
+	chunkID := chunk.ID(0)
+	first := chunkID.FirstLedger()
+	dirs := tempDirs(t)
+
+	db, err := Open(dirs, chunkID, testSecrets{}, silentLogger())
+	require.NoError(t, err)
+	const ledgers = 300 // one sealed window and 44 ledgers after it
+	hashes := make([][32]byte, ledgers)
+	for i := range uint32(ledgers) {
+		var raw []byte
+		raw, hashes[i], _ = lcmWithEvent(t, first+i)
+		_, err = ingestRaw(t, db, first+i, raw)
+		require.NoError(t, err)
+	}
+	require.NoError(t, db.Close())
+
+	db2, err := Open(dirs, chunkID, testSecrets{}, silentLogger())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db2.Close() })
+	for i, hash := range hashes {
+		seq, err := db2.Txhash().Get(hash)
+		require.NoError(t, err)
+		require.Equal(t, first+uint32(i), seq)
+	}
+}
+
+// The freeze refuses a .bin secret other than the one the hot keys are
+// blinded with.
+func TestFreezeTxhashCold_RefusesAnotherSecret(t *testing.T) {
+	db := openTestDB(t)
+	_, err := db.FreezeTxhashCold(context.Background(), filepath.Join(t.TempDir(), "x.bin"), [16]byte{1},
+		chunk.ID(0).FirstLedger(), 0)
+	require.ErrorContains(t, err, "secret")
+}
+
+// TestOpen_RebuildsUnsealedEventsFromLedgers reopens a chunk whose newest
+// events were never sealed and reads every event back as it was ingested.
+func TestOpen_RebuildsUnsealedEventsFromLedgers(t *testing.T) {
+	chunkID := chunk.ID(0)
+	dirs := tempDirs(t)
+	db, err := Open(dirs, chunkID, testSecrets{}, silentLogger())
+	require.NoError(t, err)
+	const ledgers = 300 // past one data window of 256 ledgers
+	for i := range uint32(ledgers) {
+		_, err := ingestRaw(t, db, chunkID.FirstLedger()+i, lcmWithEvents(t, chunkID.FirstLedger()+i, 2))
+		require.NoError(t, err)
+	}
+	all := func(db *DB) []event.Payload {
+		var out []event.Payload
+		for p, err := range db.Events().All(context.Background()) {
+			require.NoError(t, err)
+			p.ContractEventBytes = bytes.Clone(p.ContractEventBytes)
+			out = append(out, p)
+		}
+		return out
+	}
+	want := all(db)
+	require.Len(t, want, 2*ledgers)
+	require.NoError(t, db.Close())
+
+	db, err = Open(dirs, chunkID, testSecrets{}, silentLogger())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	last, sealed, err := storeOf(db).LastKey(event.DataCF)
+	require.NoError(t, err)
+	require.True(t, sealed, "one data window is sealed")
+	require.Less(t, int(rocksdb.DecodeUint32(last)), len(want)-1, "the newest events are not")
+	require.Equal(t, want, all(db))
+}
+
+// tempDirs are a fresh hot DB's two directories.
+func tempDirs(t *testing.T) geometry.HotDirs {
+	t.Helper()
+	return geometry.NewLayout(t.TempDir()).HotChunkDirs(0)
 }

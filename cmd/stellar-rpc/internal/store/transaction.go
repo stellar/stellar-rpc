@@ -13,17 +13,21 @@ var ErrNoTransaction = errors.New("no transaction with this hash exists")
 
 type Transaction struct {
 	TransactionHash  string
-	Result           []byte   // XDR encoded xdr.TransactionResult
-	Meta             []byte   // XDR encoded xdr.TransactionMeta
-	Envelope         []byte   // XDR encoded xdr.TransactionEnvelope
-	Events           [][]byte // XDR encoded xdr.DiagnosticEvent
+	Result           []byte // XDR encoded xdr.TransactionResult
+	Meta             []byte // XDR encoded xdr.TransactionMeta
+	Envelope         []byte // XDR encoded xdr.TransactionEnvelope
+	Events           []xdr.DiagnosticEventView
 	FeeBump          bool
 	ApplicationOrder int32
 	Successful       bool
 	Ledger           LedgerInfo
 
-	TransactionEvents [][]byte   // XDR encoded xdr.TransactionEvent
-	ContractEvents    [][][]byte // XDR encoded xdr.ContractEvent
+	// InnerTransactionHash is the hex inner hash of a fee-bump, or "" when the
+	// result has no inner result pair.
+	InnerTransactionHash string
+
+	TransactionEvents []xdr.TransactionEventView
+	ContractEvents    [][]xdr.ContractEventView
 }
 
 // TransactionReader provides all the public ways to read transactions from the backend.
@@ -34,7 +38,7 @@ type TransactionReader interface {
 // ParseTransactionView reshapes an SDK transaction view into a Transaction; the
 // byte fields alias the view's buffer.
 func ParseTransactionView(txView ingest.LedgerTransactionView) Transaction {
-	return Transaction{
+	tx := Transaction{
 		TransactionHash:  hex.EncodeToString(txView.Hash[:]),
 		Result:           txView.Result,
 		Meta:             txView.Meta,
@@ -50,4 +54,8 @@ func ParseTransactionView(txView ingest.LedgerTransactionView) Transaction {
 		TransactionEvents: txView.TransactionEvents,
 		ContractEvents:    txView.ContractEvents,
 	}
+	if txView.InnerHash != ([32]byte{}) {
+		tx.InnerTransactionHash = hex.EncodeToString(txView.InnerHash[:])
+	}
+	return tx
 }

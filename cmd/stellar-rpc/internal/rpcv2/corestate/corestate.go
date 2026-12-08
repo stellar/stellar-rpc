@@ -34,23 +34,23 @@ import (
 )
 
 // Config is what New needs to build a Daemon. Every field comes from the
-// daemon's [ingestion] config section except Registry and Logger.
+// daemon's [captive_core] config section except Registry and Logger.
 type Config struct {
 	// CoreURL is the base URL of core's admin HTTP server, where transactions
-	// are submitted ([ingestion].core_url). Required.
+	// are submitted ([captive_core].url). Required.
 	CoreURL string
 
-	// QueryPort is the port of core's query server ([ingestion].core_http_query_port).
+	// QueryPort is the port of core's query server ([captive_core].http_query_port).
 	// Required. A bare port, not a URL: that server is always the local
 	// captive-core process this daemon launched.
 	QueryPort uint
 
 	// RequestTimeout bounds every request to either server
-	// ([ingestion].core_request_timeout). Required: zero would mean no timeout.
+	// ([captive_core].timeout). Required: zero would mean no timeout.
 	RequestTimeout time.Duration
 
 	// StellarCoreBinaryPath is the resolved stellar-core binary — an explicit
-	// [ingestion].stellar_core_binary_path, or the one found on PATH. New runs
+	// [captive_core].binary_path, or the one found on PATH. New runs
 	// `stellar-core version` against it once. Empty ⇒ CoreVersion reports "".
 	StellarCoreBinaryPath string
 
@@ -82,7 +82,7 @@ type Daemon struct {
 // bounds that lookup and nothing else; the Daemon does not retain it.
 func New(ctx context.Context, cfg Config) (*Daemon, error) {
 	if cfg.CoreURL == "" {
-		return nil, errors.New("corestate: CoreURL is required (default http://localhost:{core_http_port})")
+		return nil, errors.New("corestate: CoreURL is required (default http://localhost:{http_port})")
 	}
 	if cfg.QueryPort == 0 {
 		return nil, errors.New("corestate: QueryPort is required")

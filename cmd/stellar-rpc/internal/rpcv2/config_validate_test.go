@@ -2,19 +2,24 @@ package rpcv2
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/stellar/go-stellar-sdk/network"
 	protocol "github.com/stellar/go-stellar-sdk/protocols/rpc"
 
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/limits"
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/catalog"
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/chunk"
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/config"
+	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/geometry"
 )
 
 // wantNanosecondHint is the fragment every sub-millisecond-duration rejection
@@ -26,10 +31,10 @@ const wantNanosecondHint = "nanoseconds"
 // post-WithDefaults config — every [service] pointer non-nil).
 func validCfg(workers, maxRetries int, earliest string) config.Config {
 	return config.Config{
-		Storage:   config.StorageConfig{DefaultDataDir: "/data"},
-		Retention: config.RetentionConfig{EarliestLedger: earliest},
-		Backfill:  config.BackfillConfig{Workers: &workers, MaxRetries: &maxRetries},
-		Ingestion: config.IngestionConfig{CaptiveCoreConfig: "/cc"},
+		Storage:     config.StorageConfig{DataPath: "/data"},
+		History:     config.HistoryConfig{EarliestLedger: config.EarliestLedger(earliest)},
+		Backfill:    config.BackfillConfig{WorkerCount: &workers, RetryLimit: &maxRetries},
+		CaptiveCore: config.CaptiveCoreConfig{ConfigPath: "/cc"},
 	}.WithDefaults()
 }
 
@@ -102,15 +107,17 @@ func TestValidateConfig_AcceptsNumericFirstStart(t *testing.T) {
 
 func TestValidateConfig_AcceptsMinWorkersAndZeroRetries(t *testing.T) {
 	cat, _ := testCatalog(t)
-	_, err := callValidate(t, validCfg(1, 0, "genesis"), cat, downTip())
+	cfg := validCfg(1, 0, "genesis")
+	cfg.Backfill.TxhashIndexWorkerCount = new(1)
+	_, err := callValidate(t, cfg, cat, downTip())
 	require.NoError(t, err)
 }
 
 func TestValidateConfig_AcceptsTheMinimumSimulationMemoryLimit(t *testing.T) {
 	cat, _ := testCatalog(t)
 	cfg := validCfg(4, 3, "genesis")
-	minimum := uint(limits.MinSimulationMemoryLimit)
-	cfg.Service.Preflight.SimulationMemoryLimit = &minimum
+	minimum := config.ByteSize(limits.MinSimulationMemoryLimit)
+	cfg.Service.Methods.SimulateTransaction.MemoryLimit = &minimum
 	_, err := callValidate(t, cfg, cat, downTip())
 	require.NoError(t, err)
 }
@@ -120,17 +127,23 @@ func TestValidateConfig_AcceptsTheMinimumSimulationMemoryLimit(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestValidateConfig_RejectsMalformed(t *testing.T) {
+	indexWorkers := func(n int) config.Config {
+		cfg := validCfg(4, 3, "genesis")
+		cfg.Backfill.TxhashIndexWorkerCount = &n
+		return cfg
+	}
 	tests := []struct {
 		name string
 		cfg  config.Config
 		want string
 	}{
-		{"zero workers", validCfg(0, 3, "genesis"), "workers"},
-		{"negative workers", validCfg(-1, 3, "genesis"), "workers"},
-		{"negative max_retries", validCfg(4, -1, "genesis"), "max_retries"},
+		{"zero workers", validCfg(0, 3, "genesis"), "worker_count"},
+		{"negative workers", validCfg(-1, 3, "genesis"), "worker_count"},
+		{"zero txhash_index_worker_count", indexWorkers(0), "txhash_index_worker_count"},
+		{"negative txhash_index_worker_count", indexWorkers(-1), "txhash_index_worker_count"},
+		{"negative retry_limit", validCfg(4, -1, "genesis"), "retry_limit"},
 		{"bogus earliest string", validCfg(4, 3, "yesterday"), "earliest_ledger"},
 		{"sub-genesis numeric floor", validCfg(4, 3, "1"), "earliest_ledger"},
-		{"misaligned numeric floor", validCfg(4, 3, "12345"), "earliest_ledger"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -158,9 +171,9 @@ func TestValidateConfig_RejectsMalformedService(t *testing.T) {
 		want   string
 	}{
 		{
-			"zero max_concurrent_requests",
-			func(c *config.Config) { c.Service.MaxConcurrentRequests = uintPtr(0) },
-			"max_concurrent_requests",
+			"zero request_backlog_global_queue_limit",
+			func(c *config.Config) { c.Service.RequestBacklogGlobalQueueLimit = uintPtr(0) },
+			"request_backlog_global_queue_limit",
 		},
 		{
 			"zero max_request_batch_size",
@@ -169,13 +182,13 @@ func TestValidateConfig_RejectsMalformedService(t *testing.T) {
 		},
 		{
 			"zero max_json_conversion_bytes",
-			func(c *config.Config) { c.Service.MaxJSONConversionBytes = uintPtr(0) },
+			func(c *config.Config) { c.Service.MaxJSONConversionBytes = new(config.ByteSize(0)) },
 			"max_json_conversion_bytes",
 		},
 		{
 			"max_total_response_bytes under max_json_conversion_bytes",
 			func(c *config.Config) {
-				c.Service.MaxTotalResponseBytes = uintPtr(*c.Service.MaxJSONConversionBytes - 1)
+				c.Service.MaxTotalResponseBytes = new(*c.Service.MaxJSONConversionBytes - 1)
 			},
 			"max_total_response_bytes",
 		},
@@ -203,15 +216,15 @@ func TestValidateConfig_RejectsMalformedService(t *testing.T) {
 		{
 			"default items above max",
 			func(c *config.Config) {
-				c.Service.Methods.GetLedgers.MaxItemsPerResponse = uintPtr(10)
-				c.Service.Methods.GetLedgers.DefaultItemsPerResponse = uintPtr(11)
+				c.Service.Methods.GetLedgers.MaxLimit = uintPtr(10)
+				c.Service.Methods.GetLedgers.DefaultLimit = uintPtr(11)
 			},
-			"default_items_per_response",
+			"default_limit",
 		},
 		{
 			"zero default items",
-			func(c *config.Config) { c.Service.Methods.GetEvents.DefaultItemsPerResponse = uintPtr(0) },
-			"default_items_per_response",
+			func(c *config.Config) { c.Service.Methods.GetEvents.DefaultLimit = uintPtr(0) },
+			"default_limit",
 		},
 		{
 			"zero term_budget",
@@ -220,13 +233,13 @@ func TestValidateConfig_RejectsMalformedService(t *testing.T) {
 		},
 		{
 			"fee window above the cap",
-			func(c *config.Config) { c.Service.FeeStats.ClassicFeeWindowLedgers = uint32Ptr(1001) },
-			"classic_fee_window_ledgers",
+			func(c *config.Config) { c.Service.Methods.GetFeeStats.ClassicRetentionWindow = uint32Ptr(1001) },
+			"classic_retention_window",
 		},
 		{
 			"zero fee window",
-			func(c *config.Config) { c.Service.FeeStats.SorobanInclusionFeeWindowLedgers = uint32Ptr(0) },
-			"soroban_inclusion_fee_window_ledgers",
+			func(c *config.Config) { c.Service.Methods.GetFeeStats.SorobanRetentionWindow = uint32Ptr(0) },
+			"soroban_retention_window",
 		},
 		{
 			"zero sendTransaction queue_limit",
@@ -249,94 +262,35 @@ func TestValidateConfig_RejectsMalformedService(t *testing.T) {
 			"[service.methods.queryEvents].queue_limit",
 		},
 		{
-			"zero queryEvents max_items_per_response",
-			func(c *config.Config) { c.Service.Methods.QueryEvents.MaxItemsPerResponse = uintPtr(0) },
-			"[service.methods.queryEvents].max_items_per_response",
+			"zero queryEvents max_limit",
+			func(c *config.Config) { c.Service.Methods.QueryEvents.MaxLimit = uintPtr(0) },
+			"[service.methods.queryEvents].max_limit",
 		},
 		{
 			// The spec fixes the largest limit a client may ask for, so an
 			// operator can only lower this cap.
-			"queryEvents max_items_per_response above the spec's cap",
+			"queryEvents max_limit above the spec's cap",
 			func(c *config.Config) {
-				c.Service.Methods.QueryEvents.MaxItemsPerResponse = uintPtr(protocol.QueryEventsMaxLimit + 1)
+				c.Service.Methods.QueryEvents.MaxLimit = uintPtr(protocol.QueryEventsMaxLimit + 1)
 			},
 			"cannot exceed 1000",
 		},
 		{
 			"zero preflight worker_count",
-			func(c *config.Config) { c.Service.Preflight.WorkerCount = uintPtr(0) },
-			"[service.preflight].worker_count",
+			func(c *config.Config) { c.Service.Methods.SimulateTransaction.WorkerCount = uintPtr(0) },
+			"[service.methods.simulateTransaction].worker_count",
 		},
 		{
 			"zero preflight worker_queue_size",
-			func(c *config.Config) { c.Service.Preflight.WorkerQueueSize = uintPtr(0) },
-			"[service.preflight].worker_queue_size",
+			func(c *config.Config) { c.Service.Methods.SimulateTransaction.WorkerQueueSize = uintPtr(0) },
+			"[service.methods.simulateTransaction].worker_queue_size",
 		},
 		{
-			"preflight simulation_memory_limit below the minimum",
+			"memory_limit below the minimum",
 			func(c *config.Config) {
-				c.Service.Preflight.SimulationMemoryLimit = uintPtr(limits.MinSimulationMemoryLimit - 1)
+				c.Service.Methods.SimulateTransaction.MemoryLimit = new(config.ByteSize(limits.MinSimulationMemoryLimit - 1))
 			},
-			"[service.preflight].simulation_memory_limit must be 0 or at least 16000000 bytes",
-		},
-	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			cat, _ := testCatalog(t)
-			cfg := validCfg(4, 3, "genesis")
-			tc.mutate(&cfg)
-			_, err := callValidate(t, cfg, cat, downTip())
-			require.Error(t, err)
-			assert.Contains(t, err.Error(), tc.want)
-		})
-	}
-}
-
-func TestValidateConfig_RejectsMalformedBSB(t *testing.T) {
-	uint32Ptr := func(v uint32) *uint32 { return &v }
-	int64Ptr := func(v int64) *int64 { return &v }
-	durPtr := func(v time.Duration) *time.Duration { return &v }
-
-	tests := []struct {
-		name   string
-		mutate func(*config.Config)
-		want   string
-	}{
-		{
-			"zero buffer_size",
-			func(c *config.Config) { c.Backfill.BSB.BufferSize = uint32Ptr(0) },
-			"[backfill.bsb].buffer_size",
-		},
-		{
-			"zero num_workers",
-			func(c *config.Config) { c.Backfill.BSB.NumWorkers = uint32Ptr(0) },
-			"[backfill.bsb].num_workers",
-		},
-		{
-			// The nanosecond trap again: retry_wait = 10 decodes as 10ns.
-			"sub-millisecond retry_wait",
-			func(c *config.Config) { c.Backfill.BSB.RetryWait = durPtr(10) },
-			wantNanosecondHint,
-		},
-		{
-			"num_workers above buffer_size",
-			func(c *config.Config) {
-				c.Backfill.BSB.BufferSize = uint32Ptr(10)
-				c.Backfill.BSB.NumWorkers = uint32Ptr(50)
-			},
-			"num_workers",
-		},
-		{
-			"negative buffer_bytes",
-			func(c *config.Config) { c.Backfill.BSB.BufferBytes = int64Ptr(-1) },
-			"[backfill.bsb].buffer_bytes",
-		},
-		{
-			// There is no off switch; zero would silently mean "cap off" at the
-			// SDK, which is the configuration that caused #895.
-			"zero buffer_bytes",
-			func(c *config.Config) { c.Backfill.BSB.BufferBytes = int64Ptr(0) },
-			"[backfill.bsb].buffer_bytes",
+			"[service.methods.simulateTransaction].memory_limit must be 0 or at least 16000000 bytes",
 		},
 	}
 	for _, tc := range tests {
@@ -362,38 +316,38 @@ func TestValidateConfig_RejectsMalformedCoreHTTP(t *testing.T) {
 	}{
 		{
 			// v1 read 0 as "don't run core's HTTP server".
-			"zero core_http_port",
-			func(c *config.Config) { c.Ingestion.CoreHTTPPort = uintPtr(0) },
-			"[ingestion]." + keyCoreHTTPPort,
+			"zero http_port",
+			func(c *config.Config) { c.CaptiveCore.HTTPPort = uintPtr(0) },
+			"[captive_core]." + keyCoreHTTPPort,
 		},
 		{
 			// The captive-core toml carries these as uint16.
-			"core_http_query_port above 65535",
-			func(c *config.Config) { c.Ingestion.CoreHTTPQueryPort = uintPtr(70000) },
-			"[ingestion]." + keyCoreHTTPQueryPort,
+			"http_query_port above 65535",
+			func(c *config.Config) { c.CaptiveCore.HTTPQueryPort = uintPtr(70000) },
+			"[captive_core]." + keyCoreHTTPQueryPort,
 		},
 		{
 			"thread pool above 65535",
-			func(c *config.Config) { c.Ingestion.CoreHTTPQueryThreadPoolSize = uintPtr(65536) },
+			func(c *config.Config) { c.CaptiveCore.HTTPQueryThreadPoolSize = uintPtr(65536) },
 			keyCoreQueryThreadPoolSize,
 		},
 		{
 			"zero snapshot ledgers",
-			func(c *config.Config) { c.Ingestion.CoreHTTPQuerySnapshotLedgers = uintPtr(0) },
+			func(c *config.Config) { c.CaptiveCore.HTTPQuerySnapshotLedgers = uintPtr(0) },
 			keyCoreQuerySnapshotLedgers,
 		},
 		{
 			"both servers on one port",
 			func(c *config.Config) {
-				c.Ingestion.CoreHTTPPort = uintPtr(11626)
-				c.Ingestion.CoreHTTPQueryPort = uintPtr(11626)
+				c.CaptiveCore.HTTPPort = uintPtr(11626)
+				c.CaptiveCore.HTTPQueryPort = uintPtr(11626)
 			},
 			"cannot bind one port twice",
 		},
 		{
-			// The nanosecond trap once more: core_request_timeout = 2 is 2ns.
-			"sub-millisecond core_request_timeout",
-			func(c *config.Config) { c.Ingestion.CoreRequestTimeout = durPtr(2) },
+			// The nanosecond trap once more: [captive_core].timeout = 2 is 2ns.
+			"sub-millisecond [captive_core].timeout",
+			func(c *config.Config) { c.CaptiveCore.Timeout = durPtr(2) },
 			wantNanosecondHint,
 		},
 	}
@@ -409,7 +363,7 @@ func TestValidateConfig_RejectsMalformedCoreHTTP(t *testing.T) {
 	}
 }
 
-// A bad core_url otherwise fails per request, not at startup.
+// A bad [captive_core].url otherwise fails per request, not at startup.
 func TestValidateConfig_RejectsMisroutableCoreURLs(t *testing.T) {
 	tests := []struct {
 		name string
@@ -429,15 +383,15 @@ func TestValidateConfig_RejectsMisroutableCoreURLs(t *testing.T) {
 		{
 			"not a URL at all",
 			"http://[::1",
-			"core_url",
+			"[captive_core].url",
 		},
 		{
-			"this host but not core_http_port",
+			"this host but not http_port",
 			"http://localhost:21626",
 			"points at this host but not at " + keyCoreHTTPPort,
 		},
 		{
-			"a loopback address but not core_http_port",
+			"a loopback address but not http_port",
 			"http://127.0.0.1:8080",
 			"points at this host but not at " + keyCoreHTTPPort,
 		},
@@ -447,12 +401,12 @@ func TestValidateConfig_RejectsMisroutableCoreURLs(t *testing.T) {
 			"points at this host but not at " + keyCoreHTTPPort,
 		},
 		{
-			"this host in uppercase but not core_http_port",
+			"this host in uppercase but not http_port",
 			"http://LOCALHOST:21626",
 			"points at this host but not at " + keyCoreHTTPPort,
 		},
 		{
-			"this host with a trailing dot but not core_http_port",
+			"this host with a trailing dot but not http_port",
 			"http://localhost.:21626",
 			"points at this host but not at " + keyCoreHTTPPort,
 		},
@@ -472,7 +426,7 @@ func TestValidateConfig_RejectsMisroutableCoreURLs(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			cat, _ := testCatalog(t)
 			cfg := validCfg(4, 3, "genesis")
-			cfg.Ingestion.CoreURL = tc.url
+			cfg.CaptiveCore.URL = tc.url
 			_, err := callValidate(t, cfg, cat, downTip())
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), tc.want)
@@ -495,20 +449,11 @@ func TestValidateConfig_AcceptsCoreURLsThatCannotMisroute(t *testing.T) {
 		t.Run(u, func(t *testing.T) {
 			cat, _ := testCatalog(t)
 			cfg := validCfg(4, 3, "genesis")
-			cfg.Ingestion.CoreURL = u
+			cfg.CaptiveCore.URL = u
 			_, err := callValidate(t, cfg, cat, downTip())
 			require.NoError(t, err)
 		})
 	}
-}
-
-func TestValidateConfig_AcceptsZeroBSBMaxRetries(t *testing.T) {
-	uint32Ptr := func(v uint32) *uint32 { return &v }
-	cat, _ := testCatalog(t)
-	cfg := validCfg(4, 3, "genesis")
-	cfg.Backfill.BSB.MaxRetries = uint32Ptr(0)
-	_, err := callValidate(t, cfg, cat, downTip())
-	require.NoError(t, err)
 }
 
 // ---------------------------------------------------------------------------
@@ -528,6 +473,37 @@ func TestValidateConfig_FirstStartPinsEarliest(t *testing.T) {
 	el, ok, _ := cat.EarliestLedger()
 	require.True(t, ok)
 	assert.Equal(t, uint32(chunk.FirstLedgerSeq), el)
+}
+
+// A first start beside an earlier start's data is what an unmounted catalog
+// volume looks like, so it refuses. Files that aren't RPC's don't count.
+func TestValidateConfig_FirstStartRefusesEarlierData(t *testing.T) {
+	for name, path := range map[string]func(geometry.Layout) string{
+		"ledger pack":  func(layout geometry.Layout) string { return layout.LedgerPackPath(5) },
+		"hot DB":       func(layout geometry.Layout) string { return layout.HotChunkDirs(5).DB },
+		"hot DB's WAL": func(layout geometry.Layout) string { return layout.HotChunkDirs(5).WAL },
+	} {
+		t.Run(name, func(t *testing.T) {
+			cat, _ := testCatalog(t)
+			existing := path(cat.Layout())
+			require.NoError(t, os.MkdirAll(filepath.Dir(existing), 0o755))
+			require.NoError(t, os.WriteFile(existing, nil, 0o600))
+			_, err := callValidate(t, validCfg(4, 3, "genesis"), cat, downTip())
+			require.ErrorContains(t, err, "mount the catalog's volume")
+			_, pinned, err := cat.EarliestLedger()
+			require.NoError(t, err)
+			require.False(t, pinned)
+		})
+	}
+	t.Run("other files", func(t *testing.T) {
+		cat, _ := testCatalog(t)
+		roots := cat.Layout().Roots()
+		for _, root := range []string{roots.Ledgers, roots.Hot, roots.HotWAL} {
+			require.NoError(t, os.MkdirAll(filepath.Join(root, "lost+found"), 0o755))
+		}
+		_, err := callValidate(t, validCfg(4, 3, "genesis"), cat, downTip())
+		require.NoError(t, err)
+	})
 }
 
 // ---------------------------------------------------------------------------
@@ -651,8 +627,82 @@ func TestValidateConfig_AllowsGetEventsV1CapAboveTheV2Ceiling(t *testing.T) {
 	cat, _ := testCatalog(t)
 	cfg := validCfg(4, 3, "genesis")
 	above := uint(protocol.QueryEventsMaxLimit + 1)
-	cfg.Service.Methods.GetEvents.MaxItemsPerResponse = &above
+	cfg.Service.Methods.GetEvents.MaxLimit = &above
 
 	_, err := callValidate(t, cfg, cat, readyTip(chunk.ID(10).FirstLedger()))
 	require.NoError(t, err)
+}
+
+func TestValidateConfig_UnalignedEarliestRoundsDownAndSurvivesRestart(t *testing.T) {
+	cat, _ := testCatalog(t)
+	asked := chunk.ID(3).FirstLedger() + 4321 // inside chunk 3
+	tip := readyTip(chunk.ID(50).FirstLedger())
+
+	earliest, err := callValidate(t, validCfg(4, 3, itoa(asked)), cat, tip)
+	require.NoError(t, err)
+	assert.Equal(t, chunk.ID(3).FirstLedger(), earliest, "rounded down to its chunk start")
+	requireEarliestPin(t, cat, chunk.ID(3).FirstLedger())
+
+	// Restarting with the same unaligned number is not a change.
+	_, err = callValidate(t, validCfg(4, 3, itoa(asked)), cat, tip)
+	require.NoError(t, err)
+
+	// A number in another chunk is.
+	_, err = callValidate(t, validCfg(4, 3, itoa(chunk.ID(4).FirstLedger()+1)), cat, tip)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "earliest_ledger changed")
+}
+
+func TestValidateConfig_RejectsOversizedRetentionWindow(t *testing.T) {
+	cat, _ := testCatalog(t)
+	cfg := validCfg(4, 3, "genesis")
+	w := config.MaxRetentionWindow + 1
+	cfg.History.RetentionWindow = &w
+	_, err := callValidate(t, cfg, cat, downTip())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "retention_window")
+
+	w = config.MaxRetentionWindow
+	_, err = callValidate(t, cfg, cat, downTip())
+	require.NoError(t, err, "the maximum itself is fine")
+}
+
+func TestValidateConfig_RejectsUnknownNetwork(t *testing.T) {
+	cat, _ := testCatalog(t)
+	cfg := validCfg(4, 3, "genesis")
+	cfg.CaptiveCore.Network = "devnet"
+	_, err := callValidate(t, cfg, cat, downTip())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "[captive_core].network must be")
+}
+
+func TestValidateConfig_NetworkConflictsWithOtherArchives(t *testing.T) {
+	cat, _ := testCatalog(t)
+	cfg := validCfg(4, 3, "genesis")
+	cfg.CaptiveCore.Network = config.NetworkTestnet
+	cfg.CaptiveCore.HistoryArchiveURLs = []string{"https://archive.example"}
+	_, err := callValidate(t, cfg, cat, downTip())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "sets the history archives")
+
+	cfg.CaptiveCore.HistoryArchiveURLs = network.TestNetworkhistoryArchiveURLs
+	_, err = callValidate(t, cfg, cat, downTip())
+	require.NoError(t, err, "the preset's own URLs are not a conflict")
+
+	cfg.CaptiveCore.HistoryArchiveURLs = nil
+	for _, u := range network.TestNetworkhistoryArchiveURLs {
+		cfg.CaptiveCore.HistoryArchiveURLs = append(cfg.CaptiveCore.HistoryArchiveURLs, strings.TrimSuffix(u, "/")+"/")
+	}
+	_, err = callValidate(t, cfg, cat, downTip())
+	require.NoError(t, err, "a trailing slash on every URL is not a conflict")
+	for i, u := range cfg.CaptiveCore.HistoryArchiveURLs {
+		cfg.CaptiveCore.HistoryArchiveURLs[i] = strings.TrimSuffix(u, "/")
+	}
+	_, err = callValidate(t, cfg, cat, downTip())
+	require.NoError(t, err, "no trailing slash on any URL is not a conflict")
+
+	cfg.CaptiveCore.Network = config.NetworkStandalone
+	cfg.CaptiveCore.HistoryArchiveURLs = []string{"https://archive.example"}
+	_, err = callValidate(t, cfg, cat, downTip())
+	require.NoError(t, err, "standalone has no preset archives to conflict with")
 }

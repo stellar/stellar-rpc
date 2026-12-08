@@ -9,6 +9,7 @@ import (
 	"time"
 
 	supportlog "github.com/stellar/go-stellar-sdk/support/log"
+	"github.com/stellar/streamhash"
 
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/catalog"
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/chunk"
@@ -29,9 +30,15 @@ type IndexBuild struct {
 type BuildConfig struct {
 	Catalog *catalog.Catalog
 	Logger  *supportlog.Entry
-
-	// Metrics meters the eager post-build sweep (Prune); nil ⇒ Nop via MetricsOrNop.
+	// Metrics gets the time of each index build that commits; nil ⇒ no-op.
 	Metrics observability.Metrics
+
+	// Workers is each index build's worker count; 0 takes BuildColdIndex's
+	// default.
+	Workers int
+
+	// Yield is each index build's streamhash.WithYield; nil never yields.
+	Yield func(ctx context.Context) error
 }
 
 func (cfg BuildConfig) validate() error {
@@ -46,7 +53,7 @@ func (cfg BuildConfig) validate() error {
 
 // buildTxhashIndex rebuilds window w's index at [lo, hi] from scratch (rule 3 /
 // gettransaction §7.2) via the one-write protocol: skip if already frozen; require
-// every .bin frozen; merge into the .idx and fsync; commit. It never deletes a
+// every .bin frozen; build the .idx from them and fsync; commit. It never deletes a
 // file — that's the sweeps' job. A crash before the commit leaves "freezing"
 // debris; after, the demoted keys become "pruning" sweep work.
 func buildTxhashIndex(ctx context.Context, w geometry.TxHashIndexID, lo, hi chunk.ID, cfg BuildConfig) error {
@@ -58,6 +65,7 @@ func buildTxhashIndex(ctx context.Context, w geometry.TxHashIndexID, lo, hi chun
 	}
 	cat := cfg.Catalog
 	layout := cat.Layout()
+	start := time.Now()
 
 	// Skip first, before the precondition: a finalized window's .bin inputs are
 	// already swept, so demanding them frozen would wrongly fail a re-schedule.
@@ -90,13 +98,16 @@ func buildTxhashIndex(ctx context.Context, w geometry.TxHashIndexID, lo, hi chun
 
 	// one-write:create — write from scratch (BuildColdIndex truncates any crashed
 	// partial). MkdirAll is idempotent, so the index dir is created on demand.
-	indexDir := layout.TxHashIndexDir(w)
+	indexDir := layout.TxHashIndexDir(cov)
 	if mkErr := os.MkdirAll(indexDir, 0o755); mkErr != nil {
 		return fmt.Errorf("buildTxhashIndex mkdir %s: %w", indexDir, mkErr)
 	}
-	if berr := txhash.BuildColdIndex(
-		ctx, inputs, idxPath, lo.FirstLedger(), hi.LastLedger(),
-	); berr != nil {
+	opts := []streamhash.BuildOption{streamhash.WithYield(cfg.Yield)}
+	if cfg.Workers > 0 {
+		opts = append(opts, streamhash.WithWorkers(cfg.Workers))
+	}
+	meta := cat.TxHashIndexLayout().ColdMetadata(cat.Secret(), cov)
+	if berr := txhash.BuildColdIndex(ctx, inputs, idxPath, meta, opts...); berr != nil {
 		return fmt.Errorf("buildTxhashIndex build window %s coverage [%s,%s]: %w", w, lo, hi, berr)
 	}
 
@@ -111,6 +122,9 @@ func buildTxhashIndex(ctx context.Context, w geometry.TxHashIndexID, lo, hi chun
 	if cerr := cat.CommitTxHashIndex(cov); cerr != nil {
 		return fmt.Errorf("buildTxhashIndex commit window %s coverage [%s,%s]: %w", w, lo, hi, cerr)
 	}
+	// Only a build that commits reports a time: a retry that skips the build
+	// and repeats the sweep must not replace it.
+	observability.MetricsOrNop(cfg.Metrics).Rebuild(time.Since(start))
 	return nil
 }
 
@@ -136,7 +150,6 @@ func buildThenSweep(ctx context.Context, b IndexBuild, cfg BuildConfig) error {
 
 	// Eager sweep: reclaim the demoted .bin inputs the fresh terminal .idx
 	// supersedes.
-	sweepStart := time.Now()
 	demoted, err := demotedTxhashRefs(cat, b.Index)
 	if err != nil {
 		return err
@@ -144,17 +157,16 @@ func buildThenSweep(ctx context.Context, b IndexBuild, cfg BuildConfig) error {
 	if serr := cat.SweepChunkArtifacts(demoted); serr != nil {
 		return fmt.Errorf("buildThenSweep sweep demoted inputs window %s: %w", b.Index, serr)
 	}
-
-	// Meter the sweep on the success path only — a mid-sweep failure aborts the plan.
-	observability.MetricsOrNop(cfg.Metrics).Prune(len(demoted), time.Since(sweepStart))
 	return nil
 }
 
-// txhashBinInputs returns the .bin paths for chunks [lo, hi], requiring every
+// txhashBinInputs returns the .bin files of chunks [lo, hi], requiring every
 // chunk's txhash key be "frozen". Errors on the first that isn't, with no partial result.
-func txhashBinInputs(cat *catalog.Catalog, w geometry.TxHashIndexID, lo, hi chunk.ID) ([]string, error) {
+func txhashBinInputs(
+	cat *catalog.Catalog, w geometry.TxHashIndexID, lo, hi chunk.ID,
+) ([]txhash.ColdBinInput, error) {
 	layout := cat.Layout()
-	inputs := make([]string, 0, uint32(hi)-uint32(lo)+1)
+	inputs := make([]txhash.ColdBinInput, 0, uint32(hi)-uint32(lo)+1)
 	for cs, err := range txHashStates(cat, lo, hi) {
 		if err != nil {
 			return nil, err
@@ -164,7 +176,7 @@ func txhashBinInputs(cat *catalog.Catalog, w geometry.TxHashIndexID, lo, hi chun
 				"buildTxhashIndex precondition violated: window %s chunk %s txhash is %q, want %q",
 				w, cs.Chunk, cs.State, geometry.StateFrozen)
 		}
-		inputs = append(inputs, layout.TxHashBinPath(cs.Chunk))
+		inputs = append(inputs, txhash.ColdBinInput{Path: layout.TxHashBinPath(cs.Chunk), Chunk: cs.Chunk})
 	}
 	return inputs, nil
 }

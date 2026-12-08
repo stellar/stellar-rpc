@@ -34,10 +34,7 @@ import (
 // read-back assertions (closed via t.Cleanup).
 func openCatalogAt(t *testing.T, dataDir string) *catalog.Catalog {
 	t.Helper()
-	txLayout, err := geometry.NewTxHashIndexLayout(geometry.ChunksPerTxhashIndex)
-	require.NoError(t, err)
-	cat, err := catalog.Open(
-		filepath.Join(dataDir, "catalog", "rocksdb"), geometry.NewLayout(dataDir), txLayout, silentLogger())
+	cat, err := catalog.Open(filepath.Join(dataDir, "catalog", "rocksdb"), geometry.NewLayout(dataDir), silentLogger())
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = cat.Close() })
 	return cat
@@ -51,15 +48,15 @@ func writeTempConfig(t *testing.T, extra string) (string, string) {
 	configPath := filepath.Join(t.TempDir(), "daemon.toml")
 	body := fmt.Sprintf(`
 [storage]
-default_data_dir = %q
+data_path = %q
 
-[retention]
+[history]
 earliest_ledger = "genesis"
 
-[ingestion]
-captive_core_config = "/dev/null"
+[captive_core]
+config_path = "/dev/null"
 
-[logging]
+[log]
 level = "debug"
 format = "text"
 %s
@@ -118,8 +115,8 @@ func TestRunDaemon_LoadValidateWireStartCleanShutdown(t *testing.T) {
 	assert.Equal(t, uint32(chunk.FirstLedgerSeq), earliest)
 }
 
-// someTxGen generates mostly zero-tx ledgers with a sparse few carrying one tx:
-// an all-zero-tx chunk can't build a txhash index ("zero keys"), so it needs some.
+// someTxGen generates mostly zero-tx ledgers with a sparse few carrying one tx,
+// so the txhash index build has keys to index.
 func someTxGen(t *testing.T) func(*testing.T, uint32) []byte {
 	t.Helper()
 	src := xdr.MustMuxedAddress(keypair.MustRandom().Address())
@@ -207,7 +204,7 @@ func oneTxLCMBytes(t *testing.T, seq uint32, src xdr.MuxedAccount) ([]byte, [32]
 // index-waits-on-its-chunk path. cpi=1000 ⇒ window 0 spans [0,999], so one complete
 // chunk yields a non-terminal rolling coverage [0,0] that keeps its .bin inputs.
 func TestRunDaemon_BackfillMaterializesAllColdTypesAndIndex(t *testing.T) {
-	configPath, dataDir := writeTempConfig(t, "[backfill]\nworkers = 1\n")
+	configPath, dataDir := writeTempConfig(t, "[backfill]\nworker_count = 1\n")
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -267,7 +264,7 @@ func TestRunDaemon_BackfillMaterializesAllColdTypesAndIndex(t *testing.T) {
 	assert.FileExists(t, layout.TxHashIndexFilePath(cov))
 
 	// (3) Non-terminal build keeps its inputs: chunk 0's txhash key stays frozen,
-	// .bin retained for a future merge (terminal demote+sweep is in txindex_test).
+	// .bin retained for the next rebuild (terminal demote+sweep is in txindex_test).
 	ts, err := cat.State(0, geometry.KindTxHash)
 	require.NoError(t, err)
 	assert.Equal(t, geometry.StateFrozen, ts, "chunk 0 txhash key retained (non-terminal rolling index)")
@@ -280,6 +277,8 @@ func TestRunDaemon_StoragePathOverridesHonored(t *testing.T) {
 	dataDir := t.TempDir()
 	overrideRoot := t.TempDir() // a distinct mount, e.g. /mnt/nvme
 	hotOverride := filepath.Join(overrideRoot, "hot")
+	hotWALOverride := filepath.Join(overrideRoot, "hotwal")
+	scratchOverride := filepath.Join(overrideRoot, "scratch")
 	ledgersOverride := filepath.Join(overrideRoot, "ledgers")
 	eventsOverride := filepath.Join(overrideRoot, "events")
 	eventsIndexOverride := filepath.Join(overrideRoot, "eventsidx")
@@ -289,14 +288,16 @@ func TestRunDaemon_StoragePathOverridesHonored(t *testing.T) {
 
 	cfg := config.Config{
 		Storage: config.StorageConfig{
-			DefaultDataDir: dataDir,
-			Catalog:        catalogOverride,
-			Ledgers:        ledgersOverride,
-			Events:         eventsOverride,
-			EventsIndex:    eventsIndexOverride,
-			TxhashRaw:      txhashRawOverride,
-			TxhashIndex:    txhashIndexOverride,
-			Hot:            hotOverride,
+			DataPath:    dataDir,
+			Catalog:     catalogOverride,
+			Ledgers:     ledgersOverride,
+			Events:      eventsOverride,
+			EventsIndex: eventsIndexOverride,
+			Txhashes:    txhashRawOverride,
+			TxhashIndex: txhashIndexOverride,
+			Hot:         hotOverride,
+			HotWAL:      hotWALOverride,
+			Scratch:     scratchOverride,
 		},
 	}.WithDefaults()
 
@@ -307,7 +308,11 @@ func TestRunDaemon_StoragePathOverridesHonored(t *testing.T) {
 	const cid = chunk.ID(5350)
 	assert.Equal(t, catalogOverride, layout.CatalogPath())
 	assert.Equal(t, hotOverride, layout.HotRoot())
-	assert.Equal(t, filepath.Join(hotOverride, cid.String()), layout.HotChunkPath(cid))
+	assert.Equal(t, hotWALOverride, layout.HotWALRoot())
+	assert.Equal(t, geometry.HotDirs{
+		DB: filepath.Join(hotOverride, cid.String()), WAL: filepath.Join(hotWALOverride, cid.String()),
+	}, layout.HotChunkDirs(cid))
+	assert.Equal(t, scratchOverride, layout.ScratchRoot())
 	assert.Equal(t, filepath.Join(ledgersOverride, cid.BucketID(), cid.String()+".pack"),
 		layout.LedgerPackPath(cid))
 	assert.Equal(t, ledgersOverride, layout.LedgersRoot())
@@ -329,7 +334,9 @@ func TestRunDaemon_StoragePathOverridesHonored(t *testing.T) {
 		assert.False(t, filepathHasPrefix(p, eventsOverride), "events index %q must not sit under the data root", p)
 	}
 	// Nothing resolves under {DataDir}/hot or {DataDir}/ledgers.
-	assert.NotEqual(t, filepath.Join(dataDir, "hot", cid.String()), layout.HotChunkPath(cid))
+	for _, dir := range layout.HotChunkDirs(cid).All() {
+		assert.False(t, filepathHasPrefix(dir, dataDir), "hot dir %q under the data dir", dir)
+	}
 }
 
 // filepathHasPrefix reports whether path lives under prefix, comparing cleaned
@@ -370,7 +377,7 @@ func TestRunDaemon_NowFloorRequiresTip(t *testing.T) {
 	err := runDaemonWith(context.Background(), configPath, daemonOptions{
 		// A never-ready bulk source (sub-genesis tip ⇒ fast permanent failure) means
 		// the network tip can't resolve "now". Core injected: the opener now resolves
-		// up front and the stub captive_core_config would otherwise error first.
+		// up front and the stub [captive_core].config_path would otherwise error first.
 		Backend: &fakeBackend{tip: 0},
 		Core:    &fakeCore{},
 		Logger:  silentLogger(),
@@ -385,28 +392,28 @@ func writeTempConfigNow(t *testing.T) (string, string) {
 	configPath := filepath.Join(t.TempDir(), "daemon.toml")
 	body := fmt.Sprintf(`
 [storage]
-default_data_dir = %q
-[retention]
+data_path = %q
+[history]
 earliest_ledger = "now"
-[ingestion]
-captive_core_config = "/dev/null"
+[captive_core]
+config_path = "/dev/null"
 `, dataDir)
 	require.NoError(t, os.WriteFile(configPath, []byte(body), 0o644))
 	return configPath, dataDir
 }
 
-// A missing default_data_dir is rejected before any store opens.
+// A missing data_path is rejected before any store opens.
 func TestRunDaemon_RequiresDataDir(t *testing.T) {
 	configPath := filepath.Join(t.TempDir(), "daemon.toml")
 	require.NoError(t, os.WriteFile(configPath, []byte(`
-[retention]
+[history]
 earliest_ledger = "genesis"
-[ingestion]
-captive_core_config = "/dev/null"
+[captive_core]
+config_path = "/dev/null"
 `), 0o644))
 	err := runDaemonWith(context.Background(), configPath, daemonOptions{Logger: silentLogger()})
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "default_data_dir")
+	assert.Contains(t, err.Error(), "data_path")
 }
 
 // A nonexistent config path errors at load.
@@ -485,25 +492,25 @@ ADDRESS = "core-testnet1.stellar.org"
 	return path
 }
 
-// coreFileIngestion is a defaulted [ingestion] section pointed at corePath. The
+// coreFileCaptiveCore is a defaulted [captive_core] section pointed at corePath. The
 // binary path does not exist, keeping these tests off whatever stellar-core is
 // on PATH; nothing execs it (the SDK's version probe ignores a failed lookup).
-func coreFileIngestion(t *testing.T, corePath string) config.IngestionConfig {
+func coreFileCaptiveCore(t *testing.T, corePath string) config.CaptiveCoreConfig {
 	t.Helper()
-	return config.Config{Ingestion: config.IngestionConfig{
-		CaptiveCoreConfig:     corePath,
-		HistoryArchiveURLs:    []string{"https://archive.example"},
-		StellarCoreBinaryPath: filepath.Join(t.TempDir(), "stellar-core"),
-	}}.WithDefaults().Ingestion
+	return config.Config{CaptiveCore: config.CaptiveCoreConfig{
+		ConfigPath:         corePath,
+		HistoryArchiveURLs: []string{"https://archive.example"},
+		BinaryPath:         filepath.Join(t.TempDir(), "stellar-core"),
+	}}.WithDefaults().CaptiveCore
 }
 
 func TestNewCaptiveCoreOpeners_PortsOnLiveCoreOnly(t *testing.T) {
 	uintPtr := func(v uint) *uint { return &v }
-	ing := coreFileIngestion(t, writeCaptiveCoreFile(t, ""))
-	ing.CoreHTTPPort = uintPtr(21626)
-	ing.CoreHTTPQueryPort = uintPtr(21628)
-	ing.CoreHTTPQueryThreadPoolSize = uintPtr(7)
-	ing.CoreHTTPQuerySnapshotLedgers = uintPtr(9)
+	ing := coreFileCaptiveCore(t, writeCaptiveCoreFile(t, ""))
+	ing.HTTPPort = uintPtr(21626)
+	ing.HTTPQueryPort = uintPtr(21628)
+	ing.HTTPQueryThreadPoolSize = uintPtr(7)
+	ing.HTTPQuerySnapshotLedgers = uintPtr(9)
 
 	core, err := newCaptiveCoreOpeners(ing, t.TempDir(), silentLogger())
 	require.NoError(t, err)
@@ -532,16 +539,16 @@ func TestNewCaptiveCoreOpeners_PortsOnLiveCoreOnly(t *testing.T) {
 
 	// Both openers describe the same core.
 	assert.Equal(t, network.TestNetworkPassphrase, core.networkPassphrase)
-	assert.Equal(t, ing.StellarCoreBinaryPath, core.binaryPath)
+	assert.Equal(t, ing.BinaryPath, core.binaryPath)
 	assert.Equal(t, live.config.NetworkPassphrase, backfill.config.NetworkPassphrase)
 	assert.Equal(t, live.config.StoragePath, backfill.config.StoragePath)
 }
 
 func TestNewCaptiveCoreOpeners_BackfillPortlessEvenWhenCoreFileDeclaresPorts(t *testing.T) {
 	extra := "HTTP_PORT = 11626\nHTTP_QUERY_PORT = 11628\nQUERY_THREAD_POOL_SIZE = 2\n"
-	ing := coreFileIngestion(t, writeCaptiveCoreFile(t, extra))
+	ing := coreFileCaptiveCore(t, writeCaptiveCoreFile(t, extra))
 	poolSize := uint(2)
-	ing.CoreHTTPQueryThreadPoolSize = &poolSize
+	ing.HTTPQueryThreadPoolSize = &poolSize
 
 	core, err := newCaptiveCoreOpeners(ing, t.TempDir(), silentLogger())
 	require.NoError(t, err)
@@ -597,7 +604,7 @@ func TestNewCaptiveCoreOpeners_OverridesCoreFileHTTPSettings(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			logger, logs := capturingLogger()
-			ing := coreFileIngestion(t, writeCaptiveCoreFile(t, tc.extra))
+			ing := coreFileCaptiveCore(t, writeCaptiveCoreFile(t, tc.extra))
 
 			core, err := newCaptiveCoreOpeners(ing, t.TempDir(), logger)
 			require.NoError(t, err)
@@ -612,7 +619,7 @@ func TestNewCaptiveCoreOpeners_OverridesCoreFileHTTPSettings(t *testing.T) {
 
 func TestNewCaptiveCoreOpeners_OverridesCoreFileThreadPoolSize(t *testing.T) {
 	logger, logs := capturingLogger()
-	ing := coreFileIngestion(t, writeCaptiveCoreFile(t, "QUERY_THREAD_POOL_SIZE = 999\n"))
+	ing := coreFileCaptiveCore(t, writeCaptiveCoreFile(t, "QUERY_THREAD_POOL_SIZE = 999\n"))
 
 	core, err := newCaptiveCoreOpeners(ing, t.TempDir(), logger)
 	require.NoError(t, err)
@@ -627,7 +634,7 @@ func TestNewCaptiveCoreOpeners_OverridesCoreFileThreadPoolSize(t *testing.T) {
 func TestNewCaptiveCoreOpeners_SilentWhenCoreFileAgrees(t *testing.T) {
 	logger, logs := capturingLogger()
 	extra := fmt.Sprintf("HTTP_PORT = %d\n", config.DefaultCoreHTTPPort)
-	ing := coreFileIngestion(t, writeCaptiveCoreFile(t, extra))
+	ing := coreFileCaptiveCore(t, writeCaptiveCoreFile(t, extra))
 
 	_, err := newCaptiveCoreOpeners(ing, t.TempDir(), logger)
 	require.NoError(t, err)
@@ -781,16 +788,16 @@ func TestRunDaemon_NoLakeBackfillsThroughCaptiveCore(t *testing.T) {
 	configPath := filepath.Join(t.TempDir(), "daemon.toml")
 	body := fmt.Sprintf(`
 [storage]
-default_data_dir = %q
+data_path = %q
 
-[retention]
+[history]
 earliest_ledger = "genesis"
 
 [backfill]
-workers = 1
+worker_count = 1
 
-[ingestion]
-captive_core_config = "/dev/null"
+[captive_core]
+config_path = "/dev/null"
 history_archive_urls = [%q]
 `, dataDir, archiveURL)
 	require.NoError(t, os.WriteFile(configPath, []byte(body), 0o644))
@@ -840,10 +847,81 @@ history_archive_urls = [%q]
 }
 
 func TestNewLogger(t *testing.T) {
-	l, err := newLogger(config.LoggingConfig{Level: "warn", Format: "json"})
+	l, err := newLogger(config.LogConfig{Level: "warn", Format: "json"})
 	require.NoError(t, err)
 	require.NotNil(t, l)
 
-	_, err = newLogger(config.LoggingConfig{Level: "bogus", Format: "text"})
+	_, err = newLogger(config.LogConfig{Level: "bogus", Format: "text"})
 	require.Error(t, err)
+}
+
+func TestRetentionRounding(t *testing.T) {
+	window := func(w uint32) *uint32 { return &w }
+
+	notes := retentionRounding(config.HistoryConfig{RetentionWindow: window(120960), EarliestLedger: "15000"},
+		10002, 130000)
+	require.Len(t, notes, 2)
+	assert.Contains(t, notes[0], "retention_window = 120960 was rounded up to 130000")
+	assert.Contains(t, notes[1], "earliest_ledger = 15000 was rounded down to 10002")
+
+	assert.Empty(t, retentionRounding(config.HistoryConfig{RetentionWindow: window(130000), EarliestLedger: "10002"},
+		10002, 130000), "aligned values are not rounded")
+	assert.Empty(t, retentionRounding(config.HistoryConfig{RetentionWindow: window(0), EarliestLedger: "genesis"},
+		2, 0), "full history and genesis are not rounded")
+}
+
+// networkCaptiveCore is a defaulted [captive_core] section that names a
+// network and nothing else, so the preset must supply the rest.
+func networkCaptiveCore(t *testing.T, name string) config.CaptiveCoreConfig {
+	t.Helper()
+	return config.Config{CaptiveCore: config.CaptiveCoreConfig{
+		Network:    name,
+		BinaryPath: filepath.Join(t.TempDir(), "stellar-core"),
+	}}.WithDefaults().CaptiveCore
+}
+
+func TestNewCaptiveCoreOpeners_NetworkAloneIsEnough(t *testing.T) {
+	for name, want := range map[string]struct {
+		passphrase string
+		archives   []string
+	}{
+		config.NetworkMainnet:   {network.PublicNetworkPassphrase, network.PublicNetworkhistoryArchiveURLs},
+		config.NetworkPubnet:    {network.PublicNetworkPassphrase, network.PublicNetworkhistoryArchiveURLs},
+		config.NetworkTestnet:   {network.TestNetworkPassphrase, network.TestNetworkhistoryArchiveURLs},
+		config.NetworkFuturenet: {network.FutureNetworkPassphrase, network.FutureNetworkhistoryArchiveURLs},
+	} {
+		t.Run(name, func(t *testing.T) {
+			core, err := newCaptiveCoreOpeners(networkCaptiveCore(t, name), t.TempDir(), silentLogger())
+			require.NoError(t, err)
+			assert.Equal(t, want.passphrase, core.networkPassphrase)
+			assert.Equal(t, want.archives, core.archiveURLs)
+			live, ok := core.live.(*captiveCoreOpener)
+			require.True(t, ok)
+			assert.Equal(t, want.archives, live.config.HistoryArchiveURLs)
+		})
+	}
+}
+
+func TestNewCaptiveCoreOpeners_NetworkMustMatchTheFile(t *testing.T) {
+	ing := coreFileCaptiveCore(t, writeCaptiveCoreFile(t, "")) // a testnet file
+	ing.Network = config.NetworkMainnet
+	_, err := newCaptiveCoreOpeners(ing, t.TempDir(), silentLogger())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `[captive_core].network = "mainnet"`)
+
+	ing.Network = config.NetworkTestnet
+	_, err = newCaptiveCoreOpeners(ing, t.TempDir(), silentLogger())
+	require.NoError(t, err, "a file on the named network is fine")
+}
+
+func TestNewCaptiveCoreOpeners_StandaloneNeedsFileAndArchives(t *testing.T) {
+	_, err := newCaptiveCoreOpeners(networkCaptiveCore(t, config.NetworkStandalone), t.TempDir(), silentLogger())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "history_archive_urls is required")
+
+	ing := networkCaptiveCore(t, config.NetworkStandalone)
+	ing.HistoryArchiveURLs = []string{"https://archive.example"}
+	_, err = newCaptiveCoreOpeners(ing, t.TempDir(), silentLogger())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "config_path is required")
 }

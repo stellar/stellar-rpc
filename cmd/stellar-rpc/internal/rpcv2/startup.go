@@ -18,10 +18,12 @@ import (
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/chunk"
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/feewindow"
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/geometry"
+	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/ingest"
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/lifecycle"
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/observability"
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/query"
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/stores/hotchunk"
+	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/stores/ledger"
 )
 
 // run is the daemon's startup, in two steps: (1) BACKFILL to the tip, then
@@ -64,7 +66,6 @@ func run(ctx context.Context, cfg StartConfig) error {
 
 	metrics := observability.MetricsOrNop(cfg.Exec.Metrics)
 	metrics.LastCommitted(lastCommitted)
-	metrics.RetentionFloor(retentionFloorLedger(cfg.Retention, lastCommitted))
 	logger.WithField("last_committed", lastCommitted).
 		WithField("earliest", earliest).
 		WithField("pinned", true).
@@ -99,17 +100,25 @@ func run(ctx context.Context, cfg StartConfig) error {
 		}
 	}()
 	cfg.Exec.Process.HotHandle = registry.Handle
+	// The lifecycle's freezes run beside queries; the catch-up above ran before them.
+	cfg.Exec.Process.FreezeCopyLimit = ledger.NewFreezeCopyLimit()
 	// Runs after g.Wait joins the loops below; Registry.Close owns the
 	// double-close story.
 	defer registry.Close()
 
 	// Seed the hot-chunk gauge after the resume open, which may have created
-	// the live chunk's key. The lifecycle tick keeps it current from here.
-	hotKeys, err := cat.HotChunkKeys()
-	if err != nil {
+	// the live chunk's key. Each chunk boundary and each lifecycle run keep it
+	// current from here.
+	if err := cat.PublishHotChunkCount(metrics.LiveHotChunks); err != nil {
 		return fmt.Errorf("startup read hot chunk keys: %w", err)
 	}
-	metrics.LiveHotChunks(len(hotKeys))
+
+	// Seed the close-time gauge from the stored tip, so the node's lag shows
+	// from the moment it serves rather than from the first live ledger. An
+	// empty store has no tip and leaves the gauge unset.
+	if closeTime, ok := registry.LatestCloseTime(); ok {
+		metrics.LastCommittedCloseTime(closeTime)
+	}
 
 	// The live ingestion stream. It owns the captive-core process (started on the
 	// loop's first pull, torn down when the loop exits), so there is no eager
@@ -122,10 +131,13 @@ func run(ctx context.Context, cfg StartConfig) error {
 		return fmt.Errorf("startup open ingestion stream: %w", err)
 	}
 
-	// The lifecycle goroutine runs one tick per boundary signal; ingestion Publishes
-	// the just-completed chunk id into a latest-cell. It shares NO in-memory state
-	// with ingestion — all derived from durable keys.
+	// The lifecycle goroutine runs one tick per boundary signal, which ingestion
+	// sends at each chunk boundary, and its index builds wait at the gate while
+	// ingestion ingests a ledger. Neither carries data: the lifecycle derives its
+	// state from durable keys.
 	boundary := lifecycle.NewBoundarySignal()
+	gate := new(ingest.Gate)
+	cfg.Exec.Build.Yield = gate.Wait
 
 	// Seed the first tick so it fires at once; the tick derives its anchor from
 	// the catalog and no-ops on a young network where no chunk is complete. This
@@ -187,6 +199,7 @@ func run(ctx context.Context, cfg StartConfig) error {
 			Sink:       cfg.Exec.Process.Sink,
 			Registry:   registry,
 			FeeWindows: cfg.FeeWindows,
+			Gate:       gate,
 		})
 		if err == nil {
 			// WithContext cancels gctx (unblocking the lifecycle sibling in g.Wait)
@@ -298,8 +311,7 @@ func backfillToTip(ctx context.Context, cfg StartConfig, lastCommitted uint32) (
 			return 0, err
 		}
 
-		// Time the whole pass, tip sample included; passes that break early record
-		// nothing (the metrics calls are below the break).
+		// Time the whole pass, tip sample included.
 		passStart := time.Now()
 		// The backend owns its frontier (the lake for bsbSource, the archives for
 		// captiveSource). A tip still unavailable after the bounded retry errors the
@@ -340,15 +352,17 @@ func backfillToTip(ctx context.Context, cfg StartConfig, lastCommitted uint32) (
 		lastCommitted = max(lastCommitted, rangeEnd.LastLedger())
 		backfilledThrough = target
 
-		metrics.BackfillPass(passDuration)
 		metrics.LastCommitted(lastCommitted)
-		metrics.RetentionFloor(rangeStart.FirstLedger()) // the floor this pass built to
 		logger.WithField("range_lo", rangeStart.String()).
 			WithField("range_hi", rangeEnd.String()).
 			WithField("last_committed", lastCommitted).
 			WithField("duration", passDuration.String()).
 			Info("backfill pass complete")
 	}
+	// A start with nothing to build makes no plan, so nothing else sets these:
+	// zero remaining work is the true value when the backfill ends.
+	metrics.ChunksRemaining(0)
+	metrics.TxHashIndexesRemaining(0)
 	return lastCommitted, nil
 }
 
@@ -365,13 +379,6 @@ func passTarget(tip, lastCommitted uint32) int64 {
 		target = chunk.LastCompleteChunkAt(lastCommitted)
 	}
 	return target
-}
-
-// retentionFloorLedger is the retention_floor_ledger gauge value for the highest
-// committed ledger. FloorAt maps the -1 "nothing complete yet" frontier to the
-// earliest chunk, so no young-store branch is needed here.
-func retentionFloorLedger(ret geometry.Retention, committed uint32) uint32 {
-	return ret.FloorAt(chunk.LastCompleteChunkAt(committed)).FirstLedger()
 }
 
 // withinOneChunkOfTip reports whether the last-committed sits within one chunk of the
@@ -440,7 +447,7 @@ type StartConfig struct {
 	// for minutes.
 	lifecycleGrace time.Duration
 
-	// FeeWindows is the daemon-owned getFeeStats state ([service.fee_stats]
+	// FeeWindows is the daemon-owned getFeeStats state ([service.methods.getFeeStats]
 	// sizes) the ingestion loop feeds per committed ledger. The daemon builds it
 	// once, before the daemon body; nil (tests without a fee consumer)
 	// means the loop never computes fees.

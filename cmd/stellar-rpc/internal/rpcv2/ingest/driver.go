@@ -18,11 +18,10 @@ import (
 // chunk on a local sequence counter, then verifies the full [first,last] range
 // was consumed — this runs before finalize, so a short stream never finalizes a
 // truncated artifact. The in-order contract is enforced at the SOURCE
-// (packStream reads positionally by key; hotLedgerStream key-checks its own
-// keyspace; the SDK backends validate their own output), so drain trusts the
-// counter rather than re-parsing every view's sequence. Cancellation is the
-// iterator's job (RawLedgers errors on a canceled ctx), so there is no ctx poll
-// here.
+// (packStream reads positionally by key; the SDK backends validate their own
+// output), so drain trusts the counter rather than re-parsing every view's
+// sequence. Cancellation is the iterator's job (RawLedgers errors on a
+// canceled ctx), so there is no ctx poll here.
 func drain(ledgers iter.Seq2[[]byte, error], chunkID chunk.ID, cc *coldChunk) error {
 	first, last := chunkID.FirstLedger(), chunkID.LastLedger()
 	seq := first
@@ -51,11 +50,14 @@ func drain(ledgers iter.Seq2[[]byte, error], chunkID chunk.ID, cc *coldChunk) er
 // caller from geometry.Layout so the ingesters write exactly where the freeze
 // barrier and the sweeps resolve — the path formula lives in Layout alone, never
 // re-derived here. LedgerPack and TxhashBin are the chunk's full file paths;
-// Events is its pair of events bucket dirs. An empty field for an enabled type is a
+// Events is its events directories. An empty field for an enabled type is a
 // config error.
 type ColdDirs struct {
 	LedgerPack string
 	TxhashBin  string
+	// TxhashRuns is the directory the txhash writer spills sorted runs into
+	// and removes.
+	TxhashRuns string
 	Events     event.ColdDirs
 }
 
@@ -69,11 +71,9 @@ type ColdDirs struct {
 // attempt is abandoned — leftover files are inert scratch (see the package doc's
 // artifact model) and a retry's overwrite is the cleanup.
 //
-// Source resolution (pack-stat, coverage wait) runs in the caller BEFORE this, so
-// a pack-missing or coverage-timeout failure never becomes a ColdChunkTotal
-// attempt here; it reaches only the scheduler's retry counter and its retry and
-// failure logs. The only pre-open failures metered here are a canceled ctx and a
-// cold-writer open failure.
+// A failed attempt reports no ColdChunkTotal and no ColdIngest. It reaches only
+// the scheduler's logs and its retry counter, which counts an attempt when its
+// retry is scheduled: the last failed attempt gets no count.
 func WriteColdChunk(
 	ctx context.Context,
 	logger *supportlog.Entry,
@@ -83,19 +83,25 @@ func WriteColdChunk(
 	sink MetricSink,
 	cfg Config,
 ) (err error) {
-	if verr := cfg.validate(); verr != nil {
+	if verr := cfg.validate(dirs); verr != nil {
 		return verr
 	}
 	sink = orNop(sink)
 
-	// One deferred emit covers every return below exactly once — the invariant
-	// "exactly one ColdChunkTotal per chunk attempt, including pre-open
-	// failures" is a property of the control flow, not a runtime latch. It sits
-	// after validate, so a config error still emits nothing. The window is
-	// deliberately the whole attempt — open, the drain of the source stream,
-	// every ingest, finalize, and the deferred close (see coldBuckets).
+	// The window is the whole attempt: open, the drain of the source stream,
+	// every ingest, finalize, and the deferred close (see coldBuckets). Only a
+	// successful attempt reports. This defer runs after the deferred close
+	// below, so a close failure reports nothing either.
+	//
+	// Both defers test finalized, not err == nil alone: err is still nil while
+	// a panic unwinds.
 	start := time.Now()
-	defer func() { sink.ColdChunkTotal(time.Since(start)) }()
+	finalized := false
+	defer func() {
+		if finalized && err == nil {
+			sink.ColdChunkTotal(time.Since(start))
+		}
+	}()
 
 	if cerr := ctx.Err(); cerr != nil {
 		return cerr
@@ -104,7 +110,21 @@ func WriteColdChunk(
 	if oerr != nil {
 		return oerr
 	}
-	defer func() { err = errors.Join(err, cc.close()) }()
+	defer func() {
+		err = errors.Join(err, cc.close())
+		if err != nil || !finalized {
+			return
+		}
+		cc.report()
+		// Logged after close, so it never reports a file write that then fails;
+		// the caller's fsync barrier and catalog flip can still fail the chunk.
+		// The line carries what a metric cannot: the chunk ID and its exact
+		// item counts.
+		logger.WithFields(cc.itemFields()).WithFields(supportlog.F{
+			"chunk":    chunkID.String(),
+			"duration": time.Since(start).Round(time.Millisecond).String(),
+		}).Info("cold chunk written")
+	}()
 	logger.Debugf("cold ingest chunk %d [%d, %d]", uint32(chunkID), chunkID.FirstLedger(), chunkID.LastLedger())
 
 	if derr := drain(raw, chunkID, cc); derr != nil {
@@ -112,5 +132,9 @@ func WriteColdChunk(
 	}
 	// drain verified the full range was consumed, so finalize never commits a
 	// truncated artifact.
-	return cc.finalize(ctx)
+	if ferr := cc.finalize(ctx); ferr != nil {
+		return ferr
+	}
+	finalized = true
+	return nil
 }

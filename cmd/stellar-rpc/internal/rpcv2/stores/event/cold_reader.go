@@ -1,7 +1,7 @@
 package event
 
 // cold_reader.go is the read side of a frozen Chunk. It opens the
-// three cold artifacts produced by ColdWriter + WriteColdIndex
+// three cold artifacts produced by ColdWriter + ColdIndexBuilder
 // (events.pack, index.pack, index.hash), decodes the embedded
 // LedgerOffsets app-data block, and serves the Reader
 // interface against them.
@@ -17,7 +17,7 @@ package event
 // same chunk's files concurrently — the pack handle is safe for
 // concurrent reads and the MPHF is read-only once open.
 //
-// Concurrency contract: read methods (LookupKeys,
+// Concurrency contract: read methods (LookupTerms,
 // FetchEvents, All) are safe to call concurrently with each other
 // on the same ColdReader. They are NOT safe to call concurrently
 // with Close — the caller is responsible for draining all in-flight
@@ -29,7 +29,7 @@ package event
 //
 // Close semantics by method:
 //
-//   - LookupKeys, FetchEvents, All, EventCount, Offsets:
+//   - LookupTerms, FetchEvents, All, EventCount, Offsets:
 //     return / yield stores.ErrStoreClosed after Close.
 //   - ChunkID: is the constructor-supplied chunk ID; never reads
 //     from disk and is unaffected by Close. Callers can use it for
@@ -44,6 +44,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"iter"
 	"math"
 	"path/filepath"
@@ -53,10 +54,44 @@ import (
 
 	"github.com/RoaringBitmap/roaring/v2"
 
+	supportlog "github.com/stellar/go-stellar-sdk/support/log"
+
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/chunk"
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/packfile"
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/stores"
 )
+
+// missingFileOpens counts cold event files (events.pack, index.pack,
+// index.hash) that were gone when a reader opened them. Routing only opens the
+// files of a chunk the catalog snapshot holds as frozen, so each count is a
+// file deleted underneath a reader that outlived the deletion grace period —
+// or a freeze/metadata bug.
+//
+//nolint:gochecknoglobals // one tally across all readers; read-only outside this file
+var missingFileOpens atomic.Uint64
+
+// MissingFileOpens returns the process-wide count of cold event file opens
+// that found no file.
+func MissingFileOpens() uint64 { return missingFileOpens.Load() }
+
+// coldPayloadErr turns a payload decode failure into a counted corruption
+// error: the record passed its checksum, so the file holds bad content. An
+// unknown version is an upgrade problem and stays as it is.
+func coldPayloadErr(err error) error {
+	if err == nil || errors.Is(err, ErrUnknownPayloadVersion) {
+		return err
+	}
+	return stores.Corruptf("%w", err)
+}
+
+// countIfMissing tallies err when it is a missing file. One reader counts each
+// of its files once: the events.pack and index.pack sites sit behind a
+// sync.OnceValues, and the index.hash site runs once, when the reader opens.
+func countIfMissing(err error) {
+	if errors.Is(err, fs.ErrNotExist) {
+		missingFileOpens.Add(1)
+	}
+}
 
 // ColdReader is the read side of a frozen Chunk. Implements
 // Reader.
@@ -67,7 +102,7 @@ import (
 // (TotalItems + AppData + offsets decode + chunkID cross-check) is
 // decoded on first metadata access via a sync.OnceValues-cached
 // loader. The MPHF kicks off in a background goroutine at Open and
-// is awaited on the first LookupKeys call via a second
+// is awaited on the first LookupTerms call via a second
 // sync.OnceValues. This makes opening N chunks for a query
 // non-blocking — each reader returns immediately and the three I/O
 // units fan out concurrently across all opened readers.
@@ -115,6 +150,7 @@ type ColdReaderOptions struct {
 	// set this explicitly to a value > 1. Negative values are
 	// rejected by the packfile reader at first use.
 	Concurrency int
+	Logger      *supportlog.Entry
 }
 
 // OpenColdReader prepares a ColdReader for chunkID over dirs.
@@ -122,7 +158,7 @@ type ColdReaderOptions struct {
 // in a background goroutine (holding its fd once open), the
 // events.pack metadata decode is sync.OnceValues-deferred, and the
 // MPHF loader runs in a background goroutine awaited via
-// sync.OnceValues on first LookupKeys. Validation errors that depend
+// sync.OnceValues on first LookupTerms. Validation errors that depend
 // on file contents (chunkID cross-check, format, AppData layout,
 // MPHF parse) surface from the first method that needs the data, not
 // from Open itself.
@@ -145,10 +181,12 @@ func OpenColdReader(chunkID chunk.ID, dirs ColdDirs, opts ColdReaderOptions) (*C
 		events: stores.OpenPack(eventsPath, packfile.ReaderOptions{
 			RecordDecoder: eventsPackDecoder,
 			Concurrency:   opts.Concurrency,
+			Logger:        opts.Logger,
 		}),
 		index: stores.OpenPack(indexPackPath, packfile.ReaderOptions{
 			Concurrency: opts.Concurrency,
 			FirstRead:   indexPackFirstRead,
+			Logger:      opts.Logger,
 		}),
 	}
 
@@ -160,9 +198,16 @@ func OpenColdReader(chunkID chunk.ID, dirs ColdDirs, opts ColdReaderOptions) (*C
 	}
 	ch := make(chan mphfResult, 1)
 	go func() {
+		// A panic in the load fails the lookups that wait on it, not the process.
+		defer func() {
+			if p := recover(); p != nil {
+				ch <- mphfResult{err: packfile.NewPanicError(opts.Logger, "events: load index.hash", p)}
+			}
+		}()
 		// openMPHF already wraps its errors with the path; pass them
 		// through so the path isn't printed twice.
-		m, err := openMPHF(indexHashPath)
+		m, err := openMPHF(indexHashPath, chunkID)
+		countIfMissing(err)
 		ch <- mphfResult{idx: m, err: err}
 	}()
 	c.waitMPHF = sync.OnceValues(func() (*mphf, error) {
@@ -181,10 +226,11 @@ func OpenColdReader(chunkID chunk.ID, dirs ColdDirs, opts ColdReaderOptions) (*C
 		// consult the index pair and stay valid against events.pack's own checks.
 		tr, terr := c.index.Trailer()
 		if terr != nil {
+			countIfMissing(terr)
 			return indexLayout{}, fmt.Errorf("events: open %s: %w", indexPackPath, terr)
 		}
 		if tr.Format != indexPackFormat {
-			return indexLayout{}, fmt.Errorf("events: %s: expected format %#x, got %#x (mis-pointed or foreign pack)",
+			return indexLayout{}, stores.Corruptf("events: %s: expected format %#x, got %#x (mis-pointed or foreign pack)",
 				indexPackPath, indexPackFormat, tr.Format)
 		}
 		// Serving an index whose bitmaps are unchecked is the silent-wrong-answer
@@ -192,10 +238,9 @@ func OpenColdReader(chunkID chunk.ID, dirs ColdDirs, opts ColdReaderOptions) (*C
 		// stores.ErrCorrupt for the same reason a failed checksum is: the artifact
 		// cannot answer queries and has to be rebuilt.
 		if !tr.HasRecordChecksum {
-			return indexLayout{}, fmt.Errorf("%w: %s: built without a record checksum (stale build)",
-				stores.ErrCorrupt, indexPackPath)
+			return indexLayout{}, stores.Corruptf("%s: built without a record checksum (stale build)", indexPackPath)
 		}
-		layout, err := loadIndexLayout(indexPackPath, c.index)
+		layout, err := loadIndexLayout(indexPackPath, c.index, idx.secret)
 		if err != nil {
 			return indexLayout{}, err
 		}
@@ -208,16 +253,13 @@ func OpenColdReader(chunkID chunk.ID, dirs ColdDirs, opts ColdReaderOptions) (*C
 				return indexLayout{}, fmt.Errorf("events: validate empty index for chunk %s: %w", c.chunkID, merr)
 			}
 			if m.count != 0 {
-				return indexLayout{}, fmt.Errorf(
+				return indexLayout{}, stores.Corruptf(
 					"events: %s holds zero terms but events.pack holds %d events for chunk %s (torn or mispaired index)",
 					indexHashPath, m.count, c.chunkID)
 			}
 			return layout, nil
 		}
-		// Non-empty index: bind the pair to this chunk before serving from
-		// it — index.pack/index.hash carry no chunk ID of their own, so a
-		// mispaired index would silently return an incomplete subset of
-		// matches. Two cheap checks beyond the shared format, checksum, and
+		// Non-empty index: two cheap checks beyond the shared format, checksum, and
 		// stamp gates above: the layout addresses exactly index.pack's
 		// entries from index.hash's keys (halves of one build), and
 		// non-empty index ⇒ non-empty events.pack (converse of the
@@ -230,7 +272,7 @@ func OpenColdReader(chunkID chunk.ID, dirs ColdDirs, opts ColdReaderOptions) (*C
 			return indexLayout{}, fmt.Errorf("events: validate index for chunk %s: %w", c.chunkID, merr)
 		}
 		if m.count == 0 {
-			return indexLayout{}, fmt.Errorf(
+			return indexLayout{}, stores.Corruptf(
 				"events: %s holds %d terms but events.pack is eventless for chunk %s (mispaired index)",
 				indexHashPath, idx.numKeys(), c.chunkID)
 		}
@@ -250,7 +292,7 @@ func OpenColdReader(chunkID chunk.ID, dirs ColdDirs, opts ColdReaderOptions) (*C
 // the MPHF background goroutine before tearing down so an
 // in-flight load doesn't write to a half-closed handle.
 //
-// Must not be called concurrently with LookupKeys, FetchEvents, or
+// Must not be called concurrently with LookupTerms, FetchEvents, or
 // All on the same ColdReader. See the type-level concurrency
 // contract for the rationale.
 func (c *ColdReader) Close() error {
@@ -332,15 +374,14 @@ type entryRead struct {
 // outlives the ReadItems callback.
 func decodeWholeEntry(entry []byte, rd entryRead) (*roaring.Bitmap, error) {
 	if len(entry) < IndexRecordFingerprintLen {
-		return nil, fmt.Errorf("%w: events: index.pack entry %d truncated (%d bytes)",
-			stores.ErrCorrupt, rd.pos, len(entry))
+		return nil, stores.Corruptf("events: index.pack entry %d truncated (%d bytes)", rd.pos, len(entry))
 	}
 	if !bytes.Equal(entry[:IndexRecordFingerprintLen], rd.fp[:]) {
 		return nil, nil //nolint:nilnil // not-found signaled by nil bitmap, no error
 	}
 	bm := roaring.New()
 	if err := bm.UnmarshalBinary(entry[IndexRecordFingerprintLen:]); err != nil {
-		return nil, fmt.Errorf("%w: events: unmarshal index.pack entry %d: %w", stores.ErrCorrupt, rd.pos, err)
+		return nil, stores.Corruptf("events: unmarshal index.pack entry %d: %w", rd.pos, err)
 	}
 	return bm, nil
 }
@@ -354,20 +395,20 @@ func decodeSlabEntry(entry []byte, rd entryRead) (*roaring.Bitmap, error) {
 	}
 	bm := roaring.New()
 	if err := bm.UnmarshalBinary(entry); err != nil {
-		return nil, fmt.Errorf("%w: events: unmarshal index.pack entry %d: %w", stores.ErrCorrupt, rd.pos, err)
+		return nil, stores.Corruptf("events: unmarshal index.pack entry %d: %w", rd.pos, err)
 	}
 	// Stats before Minimum: UnmarshalBinary accepts a run container with no
 	// runs, which Minimum would index.
 	if st := bm.Stats(); st.Containers != 1 || st.Cardinality == 0 || int(bm.Minimum()>>indexSlabShift) != rd.slab {
-		return nil, fmt.Errorf("%w: events: index.pack entry %d is not one container of slab %d's ids",
-			stores.ErrCorrupt, rd.pos, rd.slab)
+		return nil, stores.Corruptf("events: index.pack entry %d is not one container of slab %d's ids",
+			rd.pos, rd.slab)
 	}
 	return bm, nil
 }
 
-// LookupKeys returns bitmaps for each key, aligned positionally with
-// the input slice (result[i] corresponds to keys[i]), and where they are
-// exact. See Reader.LookupKeys for the semantics.
+// LookupTerms returns bitmaps for each term, aligned positionally with
+// the input slice (result[i] corresponds to terms[i]), and where they are
+// exact. See Reader.LookupTerms for the semantics.
 //
 // A split term is read only in the slabs the window reaches. Every split
 // term shares the chunk's slabs, so the lookup covers their span, up to the
@@ -376,8 +417,8 @@ func decodeSlabEntry(entry []byte, rd entryRead) (*roaring.Bitmap, error) {
 // id space. Every term but a present split one is marked whole.
 //
 //nolint:cyclop // resolve, read and assemble in one pass
-func (c *ColdReader) LookupKeys(
-	ctx context.Context, keys []TermKey, window IDRange,
+func (c *ColdReader) LookupTerms(
+	ctx context.Context, terms []Term, window IDRange,
 ) ([]*roaring.Bitmap, Coverage, error) {
 	if c.closed.Load() {
 		return nil, Coverage{}, stores.ErrStoreClosed
@@ -388,7 +429,7 @@ func (c *ColdReader) LookupKeys(
 	if err := window.check(); err != nil {
 		return nil, Coverage{}, err
 	}
-	if len(keys) == 0 {
+	if len(terms) == 0 {
 		return nil, Coverage{IDRange: IDRange{End: math.MaxUint32}}, nil
 	}
 
@@ -403,17 +444,17 @@ func (c *ColdReader) LookupKeys(
 
 	lo, hi, splitCovered := layout.slabsIn(window)
 
-	results := make([]*roaring.Bitmap, len(keys))
-	whole := make([]bool, len(keys))
-	reads := make([]entryRead, 0, len(keys))
+	results := make([]*roaring.Bitmap, len(terms))
+	whole := make([]bool, len(terms))
+	reads := make([]entryRead, 0, len(terms))
 	covered := IDRange{End: math.MaxUint32}
-	for i, hit := range mphf.LookupBatch(keys) {
+	for i, hit := range mphf.Lookup(keysUnder(mphf.secret, terms)) {
 		whole[i] = true
 		if hit.err != nil {
 			if errors.Is(hit.err, ErrKeyNotFound) {
 				continue // result[i] stays nil
 			}
-			return nil, Coverage{}, fmt.Errorf("events: LookupKeys MPHF for chunk %s: %w", c.chunkID, hit.err)
+			return nil, Coverage{}, fmt.Errorf("events: LookupTerms MPHF for chunk %s: %w", c.chunkID, hit.err)
 		}
 		pos, rowFP, split := layout.locate(hit.slot)
 		if !split {
@@ -433,7 +474,7 @@ func (c *ColdReader) LookupKeys(
 	}
 
 	if err := readIndexEntries(ctx, c.index, reads); err != nil {
-		return nil, Coverage{}, fmt.Errorf("events: LookupKeys read for chunk %s: %w", c.chunkID, err)
+		return nil, Coverage{}, fmt.Errorf("events: LookupTerms read for chunk %s: %w", c.chunkID, err)
 	}
 	// reads is in position order, so each Or appends a split term's next
 	// slab; with copy-on-write on both sides it takes over the slab's
@@ -530,7 +571,7 @@ func (c *ColdReader) FetchEvents(ctx context.Context, eventIDs []uint32) ([]Payl
 		// the duration of fn (see Reader.ReadItems docstring). FetchEvents
 		// returns the Payloads in a slice that outlives fn, so clone before
 		// Unmarshal aliases the bytes into ContractEventBytes.
-		return results[idx].Unmarshal(bytes.Clone(data))
+		return coldPayloadErr(results[idx].Unmarshal(bytes.Clone(data)))
 	}); err != nil {
 		// packfile.ReadItems also validates sorted positions as defense in
 		// depth; translate its sentinel to ours so callers can errors.Is
@@ -593,7 +634,7 @@ func (c *ColdReader) FetchRange(ctx context.Context, start, count uint32) iter.S
 			// Reader.ReadRange); Unmarshal aliases it into
 			// ContractEventBytes, so the yielded Payload is borrowed (see
 			// the FetchRange doc). A retaining consumer clones.
-			if err := p.Unmarshal(raw); err != nil {
+			if err := coldPayloadErr(p.Unmarshal(raw)); err != nil {
 				yield(Payload{}, fmt.Errorf("events: decode event from chunk %s: %w", c.chunkID, err))
 				return
 			}
@@ -636,13 +677,14 @@ func (c *ColdReader) All(ctx context.Context) iter.Seq2[Payload, error] {
 func (c *ColdReader) loadMeta(eventsPath string) (coldMeta, error) {
 	tr, err := c.events.Trailer()
 	if err != nil {
+		countIfMissing(err)
 		return coldMeta{}, fmt.Errorf("events: open %s: %w", eventsPath, err)
 	}
 	// Check the trailer's Format before touching any record: a
 	// mis-pointed pack fails at open, not mid-query with an opaque
 	// zstd error (the ledger store does the same).
 	if tr.Format != eventsPackFormat {
-		return coldMeta{}, fmt.Errorf("events: %s: expected format %#x, got %#x (mis-pointed or foreign pack)",
+		return coldMeta{}, stores.Corruptf("events: %s: expected format %#x, got %#x (mis-pointed or foreign pack)",
 			eventsPath, eventsPackFormat, tr.Format)
 	}
 	total := tr.TotalItems
@@ -652,7 +694,10 @@ func (c *ColdReader) loadMeta(eventsPath string) (coldMeta, error) {
 	}
 	offsets, err := decodeLedgerOffsets(appData)
 	if err != nil {
-		return coldMeta{}, fmt.Errorf("events: decode offsets from %s: %w", eventsPath, err)
+		if errors.Is(err, stores.ErrUnsupportedVersion) {
+			return coldMeta{}, fmt.Errorf("events: decode offsets from %s: %w", eventsPath, err)
+		}
+		return coldMeta{}, stores.Corruptf("events: decode offsets from %s: %w", eventsPath, err)
 	}
 	// Cross-check that the file's contents agree with the chunkID
 	// composed into its path. A mismatch means the orchestrator
@@ -660,14 +705,15 @@ func (c *ColdReader) loadMeta(eventsPath string) (coldMeta, error) {
 	// bucket-rename gone wrong) — without this guard we'd silently
 	// serve another chunk's data under this chunk's identity.
 	if got := chunk.IDFromLedger(offsets.StartLedger()); got != c.chunkID {
-		return coldMeta{}, fmt.Errorf("events: chunk-ID mismatch in %s: path says %s, contents start at ledger %d (chunk %s)",
+		return coldMeta{}, stores.Corruptf(
+			"events: chunk-ID mismatch in %s: path says %s, contents start at ledger %d (chunk %s)",
 			eventsPath, c.chunkID, offsets.StartLedger(), got)
 	}
 	// The offsets blob's cumulative total must equal the pack's item
 	// count — a mispaired blob (right chunk ID, wrong build) silently
 	// clips tail events off every per-ledger range.
 	if offsets.TotalEvents() != total {
-		return coldMeta{}, fmt.Errorf(
+		return coldMeta{}, stores.Corruptf(
 			"events: %s: offsets blob sums to %d events but the pack holds %d (mispaired offsets)",
 			eventsPath, offsets.TotalEvents(), total)
 	}

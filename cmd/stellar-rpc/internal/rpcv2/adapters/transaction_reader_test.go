@@ -43,7 +43,8 @@ func TestGetTransaction_HotHit(t *testing.T) {
 	assert.Equal(t, mustMarshal(t, &txs[0].meta), got.Meta)
 	require.Len(t, got.ContractEvents, 1, "one operation")
 	require.Len(t, got.ContractEvents[0], 1, "one event in the operation")
-	assert.Equal(t, mustMarshal(t, &txs[0].meta.V4.Operations[0].Events[0]), got.ContractEvents[0][0])
+	wantEvent := mustMarshal(t, &txs[0].meta.V4.Operations[0].Events[0])
+	assert.Equal(t, xdr.ContractEventView(wantEvent), got.ContractEvents[0][0])
 	assert.Empty(t, got.TransactionEvents)
 	assert.Empty(t, got.Events, "no diagnostic events in the fixture")
 }
@@ -152,12 +153,9 @@ func TestGetTransaction_ColdIndexHit(t *testing.T) {
 	assert.True(t, got.Successful)
 }
 
-func TestGetTransaction_ColdFingerprintFalsePositiveIsCleanMiss(t *testing.T) {
+func TestGetTransaction_ColdAbsentHashIsCleanMiss(t *testing.T) {
 	ctx, reader, txs, _ := coldFixture(t)
 
-	// The cold index keys on the hash's first 16 bytes, so mutating a tail byte
-	// still hits the real transaction's entry; only ledger verification can
-	// reject the candidate.
 	mutated := txs[0].hash
 	mutated[20] ^= 0xff
 	_, err := reader.GetTransaction(ctx, mutated)
@@ -233,6 +231,7 @@ func TestGetTransaction_FeeBumpByEitherHash(t *testing.T) {
 		assert.True(t, got.FeeBump)
 		assert.Equal(t, outerHash.HexString(), got.TransactionHash,
 			"an inner-hash lookup still reports the outer (result-pair) hash, matching v1")
+		assert.Equal(t, innerHash.HexString(), got.InnerTransactionHash)
 	}
 }
 

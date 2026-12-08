@@ -7,10 +7,12 @@ import (
 	"time"
 
 	sdkingest "github.com/stellar/go-stellar-sdk/ingest"
+	supportlog "github.com/stellar/go-stellar-sdk/support/log"
 	"github.com/stellar/go-stellar-sdk/xdr"
 
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/chunk"
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/stores"
+	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/stores/txhash"
 )
 
 // coldChunk is one chunk's set of cold writers — one concrete field per data
@@ -27,7 +29,7 @@ import (
 // Contract: finalize must NOT be called after a failed ingest — once any ingest
 // errors, the chunk is abandoned via close and retried from scratch. A writer
 // may have committed partial per-ledger state before the error (the events
-// writer's mirror/pack run ahead of its offsets commit point), so a
+// writer's index/pack run ahead of its offsets commit point), so a
 // post-failure finalize could publish an inconsistent artifact; eventsCold
 // latches the failure and refuses.
 type coldChunk struct {
@@ -37,19 +39,14 @@ type coldChunk struct {
 	sink    MetricSink
 }
 
-// openColdChunk opens one cold writer per enabled type at its resolved path —
-// the single definition site of the canonical ledgers→txhash→events order and
-// the build rollback. An enabled type with an empty ColdDirs path is a config
-// error. On any failure the already-opened writers are closed; they never
-// ingested or finalized, and close emits no per-writer ColdIngest sample, so a
-// rolled-back build produces no phantom-success sample.
+// openColdChunk opens one cold writer per enabled type at its resolved path,
+// in the canonical ledgers→txhash→events order, and owns the build rollback:
+// on any failure the already-opened writers are closed. Nothing is reported to
+// the sink for them (see report).
 func openColdChunk(dirs ColdDirs, chunkID chunk.ID, sink MetricSink, cfg Config) (*coldChunk, error) {
 	cc := &coldChunk{sink: sink}
 	fail := func(err error) (*coldChunk, error) { return nil, errors.Join(err, cc.close()) }
 	if cfg.Ledgers {
-		if dirs.LedgerPack == "" {
-			return fail(errors.New("ingest: ledgers enabled but its ColdDirs path is empty"))
-		}
 		w, err := newLedgerCold(dirs.LedgerPack, chunkID, sink)
 		if err != nil {
 			return fail(fmt.Errorf("open ledgers cold writer: %w", err))
@@ -57,24 +54,19 @@ func openColdChunk(dirs ColdDirs, chunkID chunk.ID, sink MetricSink, cfg Config)
 		cc.ledgers = w
 	}
 	if cfg.Txhash {
-		if dirs.TxhashBin == "" {
-			return fail(errors.New("ingest: txhash enabled but its ColdDirs path is empty"))
-		}
 		if len(cfg.TxhashSecret) != stores.SecretLen {
 			return fail(errors.New("ingest: txhash cold writer requires a per-index secret"))
 		}
-		var secret [stores.SecretLen]byte
-		copy(secret[:], cfg.TxhashSecret)
-		w, err := newTxhashCold(dirs.TxhashBin, chunkID, sink, secret)
+		bin := txhash.ColdBin{
+			Secret: [stores.SecretLen]byte(cfg.TxhashSecret), Base: cfg.TxhashPayloadBase, Chunk: chunkID,
+		}
+		w, err := newTxhashCold(dirs.TxhashBin, dirs.TxhashRuns, sink, bin)
 		if err != nil {
 			return fail(fmt.Errorf("open txhash cold writer: %w", err))
 		}
 		cc.txhash = w
 	}
 	if cfg.Events {
-		if dirs.Events.Data == "" || dirs.Events.Index == "" {
-			return fail(errors.New("ingest: events enabled but its ColdDirs path is empty"))
-		}
 		if len(cfg.EventsSecret) != stores.SecretLen {
 			return fail(errors.New("ingest: events cold writer requires a per-index secret"))
 		}
@@ -98,13 +90,12 @@ func openColdChunk(dirs ColdDirs, chunkID chunk.ID, sink MetricSink, cfg Config)
 // ExtractLedgerTxParts, mirroring the hot path's IngestLedger) and both read the
 // result — halving cold per-ledger extraction (issue #836). The walk-or-not
 // decision is structural: no consumer of the walk → no walk, so a ledgers-only
-// chunk never pays it and an enabled events writer can never miss it. The same
-// goes per product: fees are never computed here because backfill serves no
-// getFeeStats — no consumer → no FeesFromTxParts call — and the events product
-// is read inside the events writer's shaping (PayloadsFromLedgerEvents), so it
-// runs only when that writer is enabled and its cost lands in the writer's own
-// ColdIngest total. The walk itself is metered as the ledger-scoped
-// ColdExtract signal. The first error aborts the ledger.
+// chunk never pays it and an enabled events writer can never miss it. Fees are
+// never computed here because backfill serves no getFeeStats. The walk also
+// collects each transaction's events, so a txhash-only chunk pays for them too.
+// The whole walk is metered as the ledger-scoped ColdExtract signal, and the
+// events writer only shapes the events (PayloadsFromLedgerEvents). The first
+// error aborts the ledger.
 func (c *coldChunk) ingest(seq uint32, lcmView xdr.LedgerCloseMetaView) error {
 	if c.ledgers != nil {
 		if err := c.ledgers.write(seq, []byte(lcmView)); err != nil {
@@ -115,20 +106,20 @@ func (c *coldChunk) ingest(seq uint32, lcmView xdr.LedgerCloseMetaView) error {
 		return nil
 	}
 	// A walk failure aborts the ledger before any writer runs, so no per-writer
-	// signal fires for it — the error-carrying ColdExtract (with the partial
-	// walk's duration) is its one metric, mirroring hot's PhaseExtract failure.
+	// signal fires for it — the ColdExtract with the partial walk's duration
+	// is its one metric, mirroring hot's PhaseExtract failure.
 	start := time.Now()
 	txParts, err := sdkingest.ExtractLedgerTxParts(lcmView)
 	if err != nil {
-		c.sink.ColdExtract(time.Since(start), 0, err)
+		c.sink.ColdExtract(time.Since(start), 0)
 		return fmt.Errorf("extract ledger tx parts seq %d: %w", seq, err)
 	}
 	closedAt, err := lcmView.LedgerCloseTime()
 	if err != nil {
-		c.sink.ColdExtract(time.Since(start), 0, err)
+		c.sink.ColdExtract(time.Since(start), 0)
 		return fmt.Errorf("ledger close time seq %d: %w", seq, err)
 	}
-	c.sink.ColdExtract(time.Since(start), len(txParts), nil)
+	c.sink.ColdExtract(time.Since(start), len(txParts))
 	if c.txhash != nil {
 		if err := c.txhash.write(seq, txParts); err != nil {
 			return err
@@ -168,11 +159,41 @@ func (c *coldChunk) finalize(ctx context.Context) error {
 	return nil
 }
 
+// itemFields returns the item count of each enabled writer for the chunk's
+// completion log: totals for the whole chunk, keyed by the data_type label
+// values.
+func (c *coldChunk) itemFields() supportlog.F {
+	f := supportlog.F{}
+	if c.ledgers != nil {
+		f["ledgers"] = c.ledgers.metrics.items
+	}
+	if c.txhash != nil {
+		f["txhash"] = c.txhash.metrics.items
+	}
+	if c.events != nil {
+		f["events"] = c.events.metrics.items
+	}
+	return f
+}
+
+// report sends one ColdIngest signal for each enabled writer, in canonical
+// order. WriteColdChunk calls it once, after every writer finalized and closed;
+// a failed attempt reports nothing.
+func (c *coldChunk) report() {
+	if c.ledgers != nil {
+		c.ledgers.metrics.report()
+	}
+	if c.txhash != nil {
+		c.txhash.metrics.report()
+	}
+	if c.events != nil {
+		c.events.metrics.report()
+	}
+}
+
 // close closes every opened writer, joining each close error. Idempotent: on
 // the failure path a writer's close drops its partial file; after a successful
-// finalize it is a no-op. A per-writer ColdIngest is emitted only from a
-// TERMINAL step (a failed write, via coldMetrics.observe, or finalize) — never
-// from close, so a writer rolled back before any work produces no sample.
+// finalize it is a no-op.
 func (c *coldChunk) close() error {
 	var err error
 	if c.ledgers != nil {
@@ -193,8 +214,8 @@ func (c *coldChunk) close() error {
 	return err
 }
 
-// Cold writers run ONLY on the batch freeze/backfill path — WriteColdChunk is
-// their sole production caller — so they opt into the packfile writer's batch
+// Cold writers run ONLY on the batch freeze/backfill path — WriteColdChunk and
+// FreezeColdChunk are their production callers — so they opt into the packfile writer's batch
 // tuning rather than the serial zero-value defaults (issue #836): parallel zstd
 // encoding plus background dirty-page writeback that smooths the final fsync.
 const (

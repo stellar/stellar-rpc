@@ -91,8 +91,7 @@ func readCSV(t *testing.T, path string) map[string]map[string]int64 {
 // index .idx (both chunks inside one window, as every test range here is).
 func txhashIndexPath(t *testing.T, layout geometry.Layout, lo, hi chunk.ID) string {
 	t.Helper()
-	txLayout, err := geometry.NewTxHashIndexLayout(geometry.ChunksPerTxhashIndex)
-	require.NoError(t, err)
+	txLayout := layout.TxHashIndex()
 	w := txLayout.TxHashIndexID(lo)
 	require.Equal(t, w, txLayout.TxHashIndexID(hi), "test range must stay inside one index window")
 	return layout.TxHashIndexFilePath(geometry.TxHashIndexCoverage{Index: w, Lo: lo, Hi: hi})
@@ -319,9 +318,8 @@ func TestRunHotFromPack(t *testing.T) {
 	require.Contains(t, hot, "apply")
 
 	// The loop pulls the stream itself, so run_wall is the only row the driver
-	// times directly; ingest_total is reconstructed inside the sink from each
-	// ledger's HotPhase burst — one sample per ledger (items=1), giving the
-	// per-ledger end-to-end latency the per-phase rows can't be summed into.
+	// times directly; ingest_total comes from each ledger's HotLedger call —
+	// one sample per ledger (items=1), giving the per-ledger end-to-end latency the per-phase rows can't be summed into.
 	// Every sample includes the fsync'd commit, so none is sub-tick: n counts
 	// all numLedgers. (read_blocked was a bench-loop artifact and stays gone.)
 	driver := readCSV(t, filepath.Join(csvDir, "driver.csv"))

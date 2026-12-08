@@ -32,7 +32,7 @@ type FeeWindows struct {
 	sorobanInclusion *feeWindow
 }
 
-// NewFeeWindows sizes the two windows in ledgers ([service.fee_stats],
+// NewFeeWindows sizes the two windows in ledgers ([service.methods.getFeeStats],
 // validated 1..1000 at startup).
 func NewFeeWindows(classicRetention, sorobanInclusionRetention uint32) *FeeWindows {
 	return &FeeWindows{

@@ -8,8 +8,6 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/stellar/go-stellar-sdk/ingest/ledgerbackend"
-
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/catalog"
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/chunk"
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/geometry"
@@ -46,15 +44,15 @@ func TestPendingDeletions_ColdArtifactDeferred(t *testing.T) {
 	assert.NoFileExists(t, cat.Layout().LedgerPackPath(c), "file destroyed at end of run")
 }
 
-// tickMetricsRecorder counts the two gauges the lifecycle tick could touch, to pin
-// which one it owns. Embeds NopMetrics for every other signal (Discard/Prune/etc.).
+// tickMetricsRecorder records the gauges a lifecycle run sets, and counts the
+// one it must not. Embeds NopMetrics for every other signal.
 type tickMetricsRecorder struct {
 	observability.NopMetrics
 
-	mu             sync.Mutex
-	lastCommitted  int
-	retentionFloor int
-	liveHotChunks  []int // every value set, in order
+	mu              sync.Mutex
+	lastCommitted   int
+	liveHotChunks   []int // every value set, in order
+	failedDeletions []int // every value set, in order
 }
 
 func (r *tickMetricsRecorder) LiveHotChunks(n int) {
@@ -69,15 +67,15 @@ func (r *tickMetricsRecorder) LastCommitted(uint32) {
 	r.lastCommitted++
 }
 
-func (r *tickMetricsRecorder) RetentionFloor(uint32) {
+func (r *tickMetricsRecorder) FailedDeletions(n int) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.retentionFloor++
+	r.failedDeletions = append(r.failedDeletions, n)
 }
 
-// TestRunLifecycleTick_DoesNotReEmitLastCommitted: the lifecycle tick owns the
-// retention-floor gauge but must NOT re-emit last-committed — its chunk-aligned value
-// would regress the ingestion loop's mid-chunk last-committed on every tick.
+// TestRunLifecycleTick_DoesNotReEmitLastCommitted: the lifecycle tick must NOT
+// re-emit last-committed — its chunk-aligned value would regress the ingestion
+// loop's mid-chunk last-committed on every tick.
 func TestRunLifecycleTick_DoesNotReEmitLastCommitted(t *testing.T) {
 	cat, _ := smallTxHashIndexCatalog(t, 1)
 	cfg := lifecycleTestConfig(t, cat, 0)
@@ -95,7 +93,6 @@ func TestRunLifecycleTick_DoesNotReEmitLastCommitted(t *testing.T) {
 
 	require.NoError(t, runLifecycle(context.Background(), cfg, cat, chunk.ID(0)))
 
-	assert.Positive(t, rec.retentionFloor, "the tick owns and emits the retention-floor gauge")
 	assert.Zero(t, rec.lastCommitted, "the tick must NOT re-emit last-committed (ingestion owns it)")
 }
 
@@ -120,6 +117,7 @@ func TestRunLifecycleTick_LiveHotChunksCountsAfterDestroy(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, has, "chunk 0's hot key is gone after the tick")
 	assert.Equal(t, []int{1}, rec.liveHotChunks, "only the live chunk remains, set once")
+	assert.Equal(t, []int{0}, rec.failedDeletions, "every destroy of the run succeeded")
 }
 
 // TestRunLifecycleTick_LiveHotChunksKeepsBusyHandle: a demoted chunk whose destroy
@@ -135,7 +133,7 @@ func TestRunLifecycleTick_LiveHotChunksKeepsBusyHandle(t *testing.T) {
 	const c chunk.ID = 0
 	freezeKinds(t, cat, c, geometry.KindLedgers, geometry.KindEvents, geometry.KindTxHash)
 	freezeCoverage(t, cat, cat.TxHashIndexLayout().TxHashIndexID(c), c, c)
-	db, err := hotchunk.Open(cat.Layout().HotChunkPath(c), c, silentLogger())
+	db, err := hotchunk.Open(cat.Layout().HotChunkDirs(c), c, cat, silentLogger())
 	require.NoError(t, err)
 	rpcv2test.IngestLedger(t, db, c.FirstLedger(), rpcv2test.ZeroTxLCMBytes(t, c.FirstLedger()))
 	require.NoError(t, cat.FlipHotReady(c))
@@ -148,9 +146,7 @@ func TestRunLifecycleTick_LiveHotChunksKeepsBusyHandle(t *testing.T) {
 	go func() {
 		defer close(done)
 		first := true
-		for _, ierr := range db.Source().RawLedgers(
-			context.Background(), ledgerbackend.BoundedRange(c.FirstLedger(), c.FirstLedger()),
-		) {
+		for _, ierr := range db.Ledgers().IterateLedgers(c.FirstLedger(), c.FirstLedger()) {
 			if ierr != nil {
 				return
 			}
@@ -170,6 +166,7 @@ func TestRunLifecycleTick_LiveHotChunksKeepsBusyHandle(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, geometry.HotTransient, hs, "the demoted key survives the busy destroy")
 	assert.Equal(t, []int{2}, rec.liveHotChunks, "the transient chunk is still on disk and counts")
+	assert.Equal(t, []int{1}, rec.failedDeletions, "the busy destroy is the run's one failed deletion")
 }
 
 // ---------------------------------------------------------------------------
@@ -232,6 +229,7 @@ func TestRunLifecycleTick_BoundaryFreezesRebuildsDiscards(t *testing.T) {
 	// Quiescence: re-running the tick produces no work. The fixture pins the
 	// frontier: chunk 0 durable, live chunk 1 empty ⇒ through = chunk 0's last ledger.
 	assertQuiescent(t, cfg, cat, chunk.ID(0).LastLedger())
+	rpcv2test.RequireDiskMatchesCatalog(t, cat)
 }
 
 // TestRunLifecycleTick_DiscardGatedOnIndexCoverage: a complete chunk whose cold
@@ -416,7 +414,7 @@ func TestDeferredDeletion_BusyHandleRetriedAcrossRuns(t *testing.T) {
 	const c chunk.ID = 0
 	freezeKinds(t, cat, c, geometry.KindLedgers, geometry.KindEvents, geometry.KindTxHash)
 	freezeCoverage(t, cat, cat.TxHashIndexLayout().TxHashIndexID(c), c, c)
-	db, err := hotchunk.Open(cat.Layout().HotChunkPath(c), c, silentLogger())
+	db, err := hotchunk.Open(cat.Layout().HotChunkDirs(c), c, cat, silentLogger())
 	require.NoError(t, err)
 	rpcv2test.IngestLedger(t, db, c.FirstLedger(), rpcv2test.ZeroTxLCMBytes(t, c.FirstLedger()))
 	require.NoError(t, cat.FlipHotReady(c))
@@ -432,9 +430,7 @@ func TestDeferredDeletion_BusyHandleRetriedAcrossRuns(t *testing.T) {
 	go func() {
 		defer close(done)
 		first := true
-		for _, ierr := range db.Source().RawLedgers(
-			context.Background(), ledgerbackend.BoundedRange(c.FirstLedger(), c.FirstLedger()),
-		) {
+		for _, ierr := range db.Ledgers().IterateLedgers(c.FirstLedger(), c.FirstLedger()) {
 			if ierr != nil {
 				return
 			}
@@ -455,7 +451,9 @@ func TestDeferredDeletion_BusyHandleRetriedAcrossRuns(t *testing.T) {
 	hs, err := cat.HotState(c)
 	require.NoError(t, err)
 	require.Equal(t, geometry.HotTransient, hs, "the demoted key survives the busy destroy")
-	require.DirExists(t, cat.Layout().HotChunkPath(c), "the dir survives the busy destroy")
+	for _, dir := range cat.Layout().HotChunkDirs(c).All() {
+		require.DirExists(t, dir, "the dir survives the busy destroy")
+	}
 
 	// The reader drains; run 2's scan re-collects the transient key and its
 	// destroy closes the retained handle and finishes the removal.
@@ -474,5 +472,7 @@ func TestDeferredDeletion_BusyHandleRetriedAcrossRuns(t *testing.T) {
 	has, err := hotKeyExists(cat, c)
 	require.NoError(t, err)
 	assert.False(t, has, "the key is gone")
-	require.NoDirExists(t, cat.Layout().HotChunkPath(c), "the dir is gone")
+	for _, dir := range cat.Layout().HotChunkDirs(c).All() {
+		require.NoDirExists(t, dir, "the dir is gone")
+	}
 }

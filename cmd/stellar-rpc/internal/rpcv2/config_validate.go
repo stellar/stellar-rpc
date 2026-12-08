@@ -4,8 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -16,6 +19,7 @@ import (
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/catalog"
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/chunk"
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/config"
+	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/geometry"
 )
 
 // validateConfig is the config gate run before the daemon's run loop: (1) form-validate,
@@ -45,14 +49,17 @@ func validateConfig(
 
 	if earliestPinned {
 		// --- 2. Restart: confirm earliest_ledger unchanged. ---
-		if err := confirmEarliestUnchanged(cfg.Retention.EarliestLedger, earliestStored); err != nil {
+		if err := confirmEarliestUnchanged(string(cfg.History.EarliestLedger), earliestStored); err != nil {
 			return 0, err
 		}
 		return earliestStored, nil
 	}
 
 	// --- 3. First start: resolve, then pin earliest_ledger. ---
-	earliest, err := resolveEarliestFirstStart(ctx, cfg.Retention.EarliestLedger, tip)
+	if err := refuseDataWithoutCatalog(cat.Layout()); err != nil {
+		return 0, err
+	}
+	earliest, err := resolveEarliestFirstStart(ctx, string(cfg.History.EarliestLedger), tip)
 	if err != nil {
 		return 0, err
 	}
@@ -62,54 +69,88 @@ func validateConfig(
 	return earliest, nil
 }
 
+// refuseDataWithoutCatalog fails a first start whose ledgers root holds a ledger
+// pack or whose hot roots hold a hot DB, which is what an unmounted catalog
+// volume looks like. Only RPC's own file names count.
+func refuseDataWithoutCatalog(layout geometry.Layout) error {
+	roots := layout.Roots()
+	for root, pattern := range map[string]string{roots.Ledgers: "*/*.pack", roots.Hot: "[0-9]*", roots.HotWAL: "[0-9]*"} {
+		if found, _ := fs.Glob(os.DirFS(root), pattern); len(found) > 0 {
+			return fmt.Errorf("the catalog at %s is new, but %s is from an earlier start: "+
+				"mount the catalog's volume, or empty the data roots to start over",
+				layout.CatalogPath(), filepath.Join(root, found[0]))
+		}
+	}
+	return nil
+}
+
 // validateForm runs every check that needs only the parsed config — no catalog,
 // no backend, no filesystem. It runs AFTER WithDefaults (pointers non-nil) and
 // BEFORE the daemon opens anything, so a malformed config is rejected without
 // side effects.
 func validateForm(cfg config.Config) error {
-	if workers := deref(cfg.Backfill.Workers); workers < 1 {
-		return fmt.Errorf("workers must be >= 1 (got %d) — a zero pool deadlocks executePlan", workers)
+	if workers := deref(cfg.Backfill.WorkerCount); workers < 1 {
+		return fmt.Errorf("[backfill].worker_count must be >= 1 (got %d) — a zero pool deadlocks executePlan", workers)
 	}
-	if maxRetries := deref(cfg.Backfill.MaxRetries); maxRetries < 0 {
-		return fmt.Errorf("max_retries must be >= 0 (got %d) — 0 means run once, no retry", maxRetries)
+	if indexWorkers := deref(cfg.Backfill.TxhashIndexWorkerCount); indexWorkers < 1 {
+		return fmt.Errorf("[backfill].txhash_index_worker_count must be >= 1 (got %d)", indexWorkers)
 	}
-	if err := validateBSB(cfg.Backfill.BSB); err != nil {
-		return err
+	if retries := deref(cfg.Backfill.RetryLimit); retries < 0 {
+		return fmt.Errorf("[backfill].retry_limit must be >= 0 (got %d) — 0 means run once, no retry", retries)
 	}
-	// logging.format silently means text unless it is exactly "json", so reject any
+	// log.format silently means text unless it is exactly "json", so reject any
 	// other value rather than let a typo drop the operator to text logging. Empty is
 	// the unset sentinel WithDefaults resolves to text, so it is not a typo.
-	if f := cfg.Logging.Format; f != "" && f != config.DefaultLogFormat && f != config.LogFormatJSON {
-		return fmt.Errorf("logging.format must be %q or %q; got %q",
+	if f := cfg.Log.Format; f != "" && f != config.DefaultLogFormat && f != config.LogFormatJSON {
+		return fmt.Errorf("log.format must be %q or %q; got %q",
 			config.DefaultLogFormat, config.LogFormatJSON, f)
 	}
 	// Form-validate here so validateConfig's numeric path can't hit
 	// chunk.IDFromLedger's sub-genesis panic.
-	if err := validateEarliestForm(cfg.Retention.EarliestLedger); err != nil {
+	if err := validateEarliestForm(string(cfg.History.EarliestLedger)); err != nil {
 		return err
 	}
-	if err := validateIngestion(cfg.Ingestion); err != nil {
+	if w := deref(cfg.History.RetentionWindow); w > config.MaxRetentionWindow {
+		return fmt.Errorf("[history].retention_window is %d; the most it can be is %d", w, config.MaxRetentionWindow)
+	}
+	if err := validateCaptiveCore(cfg.CaptiveCore); err != nil {
+		return err
+	}
+	if err := validateSimulation(cfg.Service.Methods.SimulateTransaction); err != nil {
 		return err
 	}
 	return validateService(cfg.Service)
 }
 
-// The [ingestion] core-HTTP key names, spelled once: validateIngestion and
+// The [captive_core] core-HTTP key names, spelled once: validateCaptiveCore and
 // newCaptiveCoreOpeners both name them in errors. They mirror the toml tags on
-// config.IngestionConfig.
+// config.CaptiveCoreConfig.
 const (
-	keyCoreHTTPPort             = "core_http_port"
-	keyCoreHTTPQueryPort        = "core_http_query_port"
-	keyCoreQueryThreadPoolSize  = "core_http_query_thread_pool_size"
-	keyCoreQuerySnapshotLedgers = "core_http_query_snapshot_ledgers"
+	keyCoreHTTPPort             = "http_port"
+	keyCoreHTTPQueryPort        = "http_query_port"
+	keyCoreQueryThreadPoolSize  = "http_query_thread_pool_size"
+	keyCoreQuerySnapshotLedgers = "http_query_snapshot_ledgers"
 )
 
-// validateIngestion form-validates the [ingestion] captive-core HTTP settings.
+// validateCaptiveCore form-validates the [captive_core] captive-core HTTP settings.
 // It runs after WithDefaults, so every pointer is non-nil.
 //
 // The four counts are uint here but 16-bit fields in core's toml, so each is
 // range-checked to fail as a config error rather than inside core.
-func validateIngestion(ing config.IngestionConfig) error {
+func validateCaptiveCore(ing config.CaptiveCoreConfig) error {
+	preset, ok := config.LookupNetwork(ing.Network)
+	if ing.Network != "" && !ok {
+		return fmt.Errorf("[captive_core].network must be %q (or %q), %q, %q or %q; got %q",
+			config.NetworkMainnet, config.NetworkPubnet, config.NetworkTestnet, config.NetworkFuturenet,
+			config.NetworkStandalone, ing.Network)
+	}
+	// v1's rule: a network preset and different archive URLs contradict each
+	// other, so neither silently wins.
+	if len(preset.HistoryArchiveURLs) > 0 && len(ing.HistoryArchiveURLs) > 0 &&
+		!config.SameArchiveURLs(preset.HistoryArchiveURLs, ing.HistoryArchiveURLs) {
+		return fmt.Errorf("[captive_core].network = %q sets the history archives; "+
+			"remove [captive_core].history_archive_urls, or remove network and set config_path", ing.Network)
+	}
 	// Both ports must be usable. v1 read port 0 as "don't run core's HTTP
 	// server"; v2 always serves sendTransaction off the admin port and
 	// getLedgerEntries off the query port, so 0 is a broken deployment, not a mode.
@@ -117,64 +158,64 @@ func validateIngestion(ing config.IngestionConfig) error {
 		name string
 		v    uint
 	}{
-		{keyCoreHTTPPort, *ing.CoreHTTPPort},
-		{keyCoreHTTPQueryPort, *ing.CoreHTTPQueryPort},
-		{keyCoreQueryThreadPoolSize, *ing.CoreHTTPQueryThreadPoolSize},
-		{keyCoreQuerySnapshotLedgers, *ing.CoreHTTPQuerySnapshotLedgers},
+		{keyCoreHTTPPort, *ing.HTTPPort},
+		{keyCoreHTTPQueryPort, *ing.HTTPQueryPort},
+		{keyCoreQueryThreadPoolSize, *ing.HTTPQueryThreadPoolSize},
+		{keyCoreQuerySnapshotLedgers, *ing.HTTPQuerySnapshotLedgers},
 	}
 	for _, p := range ports {
 		if p.v < 1 || p.v > config.MaxPort {
-			return fmt.Errorf("[ingestion].%s must be between 1 and %d (got %d)", p.name, config.MaxPort, p.v)
+			return fmt.Errorf("[captive_core].%s must be between 1 and %d (got %d)", p.name, config.MaxPort, p.v)
 		}
 	}
-	if *ing.CoreHTTPPort == *ing.CoreHTTPQueryPort {
-		return fmt.Errorf("[ingestion].core_http_port and core_http_query_port are both %d — "+
-			"core runs two servers and cannot bind one port twice", *ing.CoreHTTPPort)
+	if *ing.HTTPPort == *ing.HTTPQueryPort {
+		return fmt.Errorf("[captive_core].http_port and http_query_port are both %d — "+
+			"core runs two servers and cannot bind one port twice", *ing.HTTPPort)
 	}
-	if *ing.CoreRequestTimeout < minConfiguredDuration {
-		return fmt.Errorf("[ingestion].core_request_timeout is %v — durations below 1ms are rejected; "+
-			"a bare TOML integer parses as nanoseconds, write a string like \"2s\"", *ing.CoreRequestTimeout)
+	if *ing.Timeout < minConfiguredDuration {
+		return fmt.Errorf("[captive_core].timeout is %v — durations below 1ms are rejected; "+
+			"a bare TOML integer parses as nanoseconds, write a string like \"2s\"", *ing.Timeout)
 	}
-	return validateCoreURL(ing.CoreURL, *ing.CoreHTTPPort)
+	return validateCoreURL(ing.URL, *ing.HTTPPort)
 }
 
-// validateCoreURL form-validates [ingestion].core_url against the admin port the
-// captive core will bind. A bad core_url otherwise fails per request, while the
+// validateCoreURL form-validates [captive_core].url against the admin port the
+// captive core will bind. A bad [captive_core].url otherwise fails per request, while the
 // daemon reports healthy. The easy mistake is omitting the scheme
 // ("core.internal:11626").
 func validateCoreURL(coreURL string, adminPort uint) error {
 	u, err := url.Parse(coreURL)
 	switch {
 	case err != nil:
-		return fmt.Errorf("[ingestion].core_url %q is not a URL: %w", coreURL, err)
+		return fmt.Errorf("[captive_core].url %q is not a URL: %w", coreURL, err)
 	case u.Scheme != "http" && u.Scheme != "https":
-		return fmt.Errorf("[ingestion].core_url %q must start with http:// or https://", coreURL)
+		return fmt.Errorf("[captive_core].url %q must start with http:// or https://", coreURL)
 	case u.Host == "":
-		return fmt.Errorf("[ingestion].core_url %q names no host", coreURL)
+		return fmt.Errorf("[captive_core].url %q names no host", coreURL)
 	}
 	// url.Parse only checks that an explicit port is numeric, so a port past
 	// 65535 parses fine here and fails at dial time on every submission.
 	if p := u.Port(); p != "" {
 		if n, err := strconv.Atoi(p); err != nil || n < 1 || n > int(config.MaxPort) {
-			return fmt.Errorf("[ingestion].core_url %q has port %s — ports run 1 to %d",
+			return fmt.Errorf("[captive_core].url %q has port %s — ports run 1 to %d",
 				coreURL, p, config.MaxPort)
 		}
 	}
 	// This daemon starts the core it submits to, and that core binds
-	// core_http_port, so a local core_url on any other port reaches something
+	// http_port, so a local [captive_core].url on any other port reaches something
 	// else — often a second daemon's captive core, which would accept the
 	// transaction — with neither startup nor getHealth reporting a problem. A
-	// non-local core_url is left alone: that is the reason to set it at all.
+	// non-local [captive_core].url is left alone: that is the reason to set it at all.
 	if isLoopbackHost(u.Hostname()) {
 		if u.Scheme == "https" {
-			return fmt.Errorf("[ingestion].core_url %q is https to this host, but the captive core "+
+			return fmt.Errorf("[captive_core].url %q is https to this host, but the captive core "+
 				"this daemon starts serves plain HTTP — every submission would fail its TLS handshake. "+
 				"Use http://, or a non-local address if core's admin server really is elsewhere",
 				coreURL)
 		}
 		if u.Port() != strconv.FormatUint(uint64(adminPort), 10) {
-			return fmt.Errorf("[ingestion].core_url %q points at this host but not at %s (%d) — "+
-				"the captive core this daemon starts listens on that port. Leave core_url unset to "+
+			return fmt.Errorf("[captive_core].url %q points at this host but not at %s (%d) — "+
+				"the captive core this daemon starts listens on that port. Leave [captive_core].url unset to "+
 				"derive it, or give it a non-local address if core's admin server really is elsewhere",
 				coreURL, keyCoreHTTPPort, adminPort)
 		}
@@ -201,34 +242,6 @@ func isLoopbackHost(host string) bool {
 // warning threshold is never intended.
 const minConfiguredDuration = time.Millisecond
 
-// validateBSB form-validates [backfill.bsb]. It runs AFTER WithDefaults, so
-// every pointer is non-nil. max_retries needs no check — any uint32 is valid,
-// including 0 (no retries).
-func validateBSB(bsb config.BSBConfig) error {
-	if *bsb.BufferSize < 1 {
-		return errors.New("[backfill.bsb].buffer_size must be >= 1")
-	}
-	// There is no off switch: unset (nil, filled with the default by
-	// WithDefaults) or a positive budget. An operator wanting it effectively
-	// unbounded sets a huge value — visibly, in bytes.
-	if bytes := deref(bsb.BufferBytes); bytes < 1 {
-		return fmt.Errorf("[backfill.bsb].buffer_bytes (%d) must be >= 1; "+
-			"delete the key to use the default", bytes)
-	}
-	if *bsb.NumWorkers < 1 {
-		return errors.New("[backfill.bsb].num_workers must be >= 1")
-	}
-	if *bsb.NumWorkers > *bsb.BufferSize {
-		return fmt.Errorf("[backfill.bsb].num_workers (%d) cannot exceed buffer_size (%d) — "+
-			"each worker needs a buffer slot to download into", *bsb.NumWorkers, *bsb.BufferSize)
-	}
-	if *bsb.RetryWait < minConfiguredDuration {
-		return fmt.Errorf("[backfill.bsb].retry_wait is %v — durations below 1ms are rejected; "+
-			"a bare TOML integer parses as nanoseconds, write a string like \"5s\"", *bsb.RetryWait)
-	}
-	return nil
-}
-
 // validateByteLimits checks the [service] byte caps: the conversion cap is
 // set, and the total, when set, is at least each of the other two.
 func validateByteLimits(svc config.ServiceConfig) error {
@@ -246,8 +259,8 @@ func validateByteLimits(svc config.ServiceConfig) error {
 // WithDefaults, so every pointer is non-nil and the checks cover all three
 // tiers of the methods cascade (an explicit zero at any tier lands here).
 func validateService(svc config.ServiceConfig) error {
-	if *svc.MaxConcurrentRequests < 1 {
-		return errors.New("[service].max_concurrent_requests must be >= 1")
+	if *svc.RequestBacklogGlobalQueueLimit < 1 {
+		return errors.New("[service].request_backlog_global_queue_limit must be >= 1")
 	}
 	if *svc.MaxRequestBatchSize < 1 {
 		return errors.New("[service].max_request_batch_size must be >= 1")
@@ -315,24 +328,22 @@ func validateService(svc config.ServiceConfig) error {
 	if err := validateQueryEvents(m.QueryEvents); err != nil {
 		return err
 	}
-	if err := validatePreflight(svc.Preflight); err != nil {
-		return err
-	}
-	return validateFeeWindows(svc.FeeStats)
+	return validateFeeWindows(svc.Methods.GetFeeStats)
 }
 
-// validatePreflight form-validates [service.preflight]. Zero workers means
-// nothing picks requests up; a zero queue means the pool is full from the start.
+// validateSimulation form-validates simulateTransaction's worker pool. Zero
+// workers means nothing picks requests up; a zero queue means the pool is full
+// from the start.
 // Either rejects every simulateTransaction.
-func validatePreflight(p config.PreflightConfig) error {
+func validateSimulation(p config.SimulateTransactionMethodConfig) error {
 	if *p.WorkerCount < 1 {
-		return errors.New("[service.preflight].worker_count must be >= 1")
+		return errors.New("[service.methods.simulateTransaction].worker_count must be >= 1")
 	}
 	if *p.WorkerQueueSize < 1 {
-		return errors.New("[service.preflight].worker_queue_size must be >= 1")
+		return errors.New("[service.methods.simulateTransaction].worker_queue_size must be >= 1")
 	}
 	return limits.ValidateSimulationMemoryLimit(
-		"[service.preflight].simulation_memory_limit", uint64(*p.SimulationMemoryLimit))
+		"[service.methods.simulateTransaction].memory_limit", uint64(*p.MemoryLimit))
 }
 
 func validatePaginatedMethods(m config.MethodsConfig) error {
@@ -346,15 +357,15 @@ func validatePaginatedMethods(m config.MethodsConfig) error {
 		{"queryEvents", m.QueryEvents.PaginatedMethodConfig},
 	}
 	for _, pp := range paginated {
-		if *pp.p.MaxItemsPerResponse < 1 {
-			return fmt.Errorf("[service.methods.%s].max_items_per_response must be >= 1", pp.name)
+		if *pp.p.MaxLimit < 1 {
+			return fmt.Errorf("[service.methods.%s].max_limit must be >= 1", pp.name)
 		}
-		if *pp.p.DefaultItemsPerResponse < 1 {
-			return fmt.Errorf("[service.methods.%s].default_items_per_response must be >= 1", pp.name)
+		if *pp.p.DefaultLimit < 1 {
+			return fmt.Errorf("[service.methods.%s].default_limit must be >= 1", pp.name)
 		}
-		if *pp.p.DefaultItemsPerResponse > *pp.p.MaxItemsPerResponse {
-			return fmt.Errorf("[service.methods.%s].default_items_per_response (%d) cannot exceed max_items_per_response (%d)",
-				pp.name, *pp.p.DefaultItemsPerResponse, *pp.p.MaxItemsPerResponse)
+		if *pp.p.DefaultLimit > *pp.p.MaxLimit {
+			return fmt.Errorf("[service.methods.%s].default_limit (%d) cannot exceed max_limit (%d)",
+				pp.name, *pp.p.DefaultLimit, *pp.p.MaxLimit)
 		}
 	}
 	return nil
@@ -362,26 +373,26 @@ func validatePaginatedMethods(m config.MethodsConfig) error {
 
 // validateQueryEvents form-validates the queryEvents knobs. The spec fixes
 // the largest limit a client may ask for, so an operator can lower it but
-// not raise it. That bound also holds default_items_per_response down,
+// not raise it. That bound also holds default_limit down,
 // which validation otherwise only requires to be <= max.
 func validateQueryEvents(e config.QueryEventsMethodConfig) error {
 	if *e.TermBudget < 1 {
 		return errors.New("[service.methods.queryEvents].term_budget must be >= 1")
 	}
-	if *e.MaxItemsPerResponse > protocol.QueryEventsMaxLimit {
-		return fmt.Errorf("[service.methods.queryEvents].max_items_per_response (%d) cannot exceed %d",
-			*e.MaxItemsPerResponse, protocol.QueryEventsMaxLimit)
+	if *e.MaxLimit > protocol.QueryEventsMaxLimit {
+		return fmt.Errorf("[service.methods.queryEvents].max_limit (%d) cannot exceed %d",
+			*e.MaxLimit, protocol.QueryEventsMaxLimit)
 	}
 	return nil
 }
 
-func validateFeeWindows(fs config.FeeStatsConfig) error {
+func validateFeeWindows(fs config.FeeStatsMethodConfig) error {
 	feeWindows := []struct {
 		name string
 		v    uint32
 	}{
-		{"[service.fee_stats].classic_fee_window_ledgers", *fs.ClassicFeeWindowLedgers},
-		{"[service.fee_stats].soroban_inclusion_fee_window_ledgers", *fs.SorobanInclusionFeeWindowLedgers},
+		{"[service.methods.getFeeStats].classic_retention_window", *fs.ClassicRetentionWindow},
+		{"[service.methods.getFeeStats].soroban_retention_window", *fs.SorobanRetentionWindow},
 	}
 	for _, fw := range feeWindows {
 		if fw.v < 1 {
@@ -403,7 +414,9 @@ func confirmEarliestUnchanged(configured string, stored uint32) error {
 	}
 	want := uint32(chunk.FirstLedgerSeq)
 	if configured != config.EarliestGenesis {
-		want = mustParseUint32(configured)
+		// The pin holds the rounded value, so compare rounded: restarting with
+		// the same unaligned number must not look like a change.
+		want = chunkStart(mustParseUint32(configured))
 	}
 	if want != stored {
 		return fmt.Errorf("earliest_ledger changed: stored=%d, config=%q. "+
@@ -414,21 +427,15 @@ func confirmEarliestUnchanged(configured string, stored uint32) error {
 }
 
 // validateEarliestForm checks the static form of earliest_ledger ("genesis",
-// "now", or a chunk-aligned decimal ledger >= genesis); it does not resolve "now"
+// "now", or a decimal ledger >= genesis, rounded down later); it does not resolve "now"
 // or check a numeric floor against the tip (first-start-only work).
 func validateEarliestForm(earliest string) error {
 	if earliest == config.EarliestGenesis || earliest == config.EarliestNow {
 		return nil
 	}
 	n, err := strconv.ParseUint(earliest, 10, 32)
-	if err != nil {
-		return fmt.Errorf("earliest_ledger must be %q, %q, or a chunk-aligned "+
-			"ledger >= %d; got %q", config.EarliestGenesis, config.EarliestNow, chunk.FirstLedgerSeq, earliest)
-	}
-	ledger := uint32(n)
-	if ledger < chunk.FirstLedgerSeq || ledger != chunk.IDFromLedger(ledger).FirstLedger() {
-		return fmt.Errorf("earliest_ledger must be %q, %q, or a chunk-aligned "+
-			"ledger >= %d; got %q (not chunk-aligned or sub-genesis)",
+	if err != nil || uint32(n) < chunk.FirstLedgerSeq {
+		return fmt.Errorf("[history].earliest_ledger must be %q, %q, or a ledger number >= %d; got %q",
 			config.EarliestGenesis, config.EarliestNow, chunk.FirstLedgerSeq, earliest)
 	}
 	return nil
@@ -458,17 +465,17 @@ func resolveEarliestFirstStart(
 	default:
 		// Numeric: pinned immutably, so it must be checked against a real tip — a
 		// floor ahead of the network would become permanent and resume from a future ledger.
-		floor := mustParseUint32(earliest)
+		asked := mustParseUint32(earliest)
 		t, err := sampleTipWithRetry(ctx, tip, defaultTipBackoff, defaultTipMaxAttempts)
 		if err != nil {
 			return 0, fmt.Errorf("first start with a numeric earliest_ledger needs a "+
 				"reachable, ready backend to validate the floor against the network tip: %w", err)
 		}
-		if floor > t {
+		if asked > t {
 			return 0, fmt.Errorf("earliest_ledger (%d) is past the current network tip (%d); reject",
-				floor, t)
+				asked, t)
 		}
-		return floor, nil
+		return chunkStart(asked), nil
 	}
 }
 
@@ -489,4 +496,10 @@ func deref[T any](p *T) T {
 		return zero
 	}
 	return *p
+}
+
+// chunkStart rounds a ledger down to the first ledger of its chunk, the
+// granularity storage works in. ledger must be >= chunk.FirstLedgerSeq.
+func chunkStart(ledger uint32) uint32 {
+	return chunk.IDFromLedger(ledger).FirstLedger()
 }

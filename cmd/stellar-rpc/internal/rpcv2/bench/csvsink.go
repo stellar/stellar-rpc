@@ -27,11 +27,11 @@ const (
 // driver.csv row labels.
 const (
 	driverBackfillWall = "backfill_wall" // cold: RunBackfill's plan-and-execute wall
-	driverIndexRebuild = "index_rebuild" // cold: one txhash index build, including its eager sweep
-	driverChunkTotal   = "chunk_total"   // cold: per-chunk ColdService lifetime
+	driverIndexRebuild = "index_rebuild" // cold: one txhash index build, up to its commit
+	driverChunkTotal   = "chunk_total"   // cold: one successful WriteColdChunk attempt
 	driverTotalSuffix  = "_total"        // cold: "<type>_total", per-chunk ingester total
 	driverColdExtract  = "cold_extract"  // cold: the per-ledger ExtractLedgerTxParts walk, shared by all types
-	driverIngestTotal  = "ingest_total"  // hot: per-ledger sum of the hot phases
+	driverIngestTotal  = "ingest_total"  // hot: one whole ledger, from HotLedger
 	driverRunWall      = "run_wall"      // hot: whole-run wall-clock
 	driverPaceLag      = "pace_lag"      // hot, paced runs: per-ledger lag behind the close schedule at commit
 )
@@ -118,16 +118,16 @@ type rowKey struct {
 // are suppressed.
 //
 // Of the observability signals, csvSink records Freeze and Rebuild, tracks
-// LastCommitted (a pace_lag sample in a paced run), and drops the rest. Prune
-// fires from each index build's eager sweep, but Rebuild already includes that
-// wall.
+// LastCommitted (a pace_lag sample in a paced run), and drops the rest through
+// the embedded NopMetrics.
 //
 // All methods are safe for concurrent use: the backfill scheduler runs several
 // chunk freezes against one sink.
 type csvSink struct {
-	mu       sync.Mutex
-	rows     map[rowKey]*series
-	hotBurst time.Duration // the current hot ledger's phase sum (see HotPhase)
+	observability.NopMetrics
+
+	mu   sync.Mutex
+	rows map[rowKey]*series
 
 	// lastSeq is the last Metrics.LastCommitted value. The hot driver uses it
 	// to check that the run reached its final ledger.
@@ -148,34 +148,22 @@ func newCSVSink() *csvSink {
 	return &csvSink{rows: make(map[rowKey]*series)}
 }
 
-// HotPhase records one hot ingest phase into hot.csv. It also sums each
-// ledger's phases into one driver.csv ingest_total sample, because per-phase
-// percentiles do not add up to a per-ledger total.
-//
-// The production hot loop is one goroutine, so phases arrive as one burst per
-// ledger in hotchunk.Phase order. PhaseExtract starts a burst. PhaseApply ends
-// it and is emitted only on success, so a failed ledger records no
-// ingest_total. Interleaved bursts from several goroutines are safe but sum
-// across ledgers.
-func (s *csvSink) HotPhase(phase hotchunk.Phase, d time.Duration, items int, _ error) {
+// HotPhase records one hot ingest phase into hot.csv.
+func (s *csvSink) HotPhase(phase hotchunk.Phase, d time.Duration, items int) {
 	s.observe(fileHot, phase.String(), d, items)
+}
 
-	// Release mu before observe takes it again.
-	s.mu.Lock()
-	if phase == hotchunk.PhaseExtract {
-		s.hotBurst = 0
-	}
-	s.hotBurst += d
-	total := s.hotBurst
-	s.mu.Unlock()
-
-	if phase == hotchunk.PhaseApply {
-		s.observe(fileDriver, driverIngestTotal, total, 1)
-	}
+// HotLedger records one whole ledger as a driver.csv ingest_total sample, the
+// value the ledger_duration_seconds metric gets. It is more than the sum of
+// the phase rows by the time between the phases, which includes this sink's
+// own HotPhase calls. A bench run has no fee update. A failed ledger reports
+// none.
+func (s *csvSink) HotLedger(d time.Duration) {
+	s.observe(fileDriver, driverIngestTotal, d, 1)
 }
 
 // ColdIngest records one cold ingester's per-chunk total.
-func (s *csvSink) ColdIngest(dataType string, d time.Duration, items int, _ error) {
+func (s *csvSink) ColdIngest(dataType string, d time.Duration, items int) {
 	s.observe(fileDriver, dataType+driverTotalSuffix, d, items)
 }
 
@@ -186,7 +174,7 @@ func (s *csvSink) ColdChunkTotal(d time.Duration) {
 
 // ColdExtract records the per-ledger ExtractLedgerTxParts walk that all data
 // types share.
-func (s *csvSink) ColdExtract(d time.Duration, items int, _ error) {
+func (s *csvSink) ColdExtract(d time.Duration, items int) {
 	s.observe(fileDriver, driverColdExtract, d, items)
 }
 
@@ -200,19 +188,7 @@ func (s *csvSink) Freeze(d time.Duration) {
 	s.observe(fileDriver, driverBackfillWall, d, 0)
 }
 
-// BackfillRetry is a no-op here: a benchmark runs with MaxRetries 0, so the
-// scheduler never notifies a retry, and the report's timings are per-stage
-// rather than per-attempt.
-func (*csvSink) BackfillRetry() {}
-
-// BackfillPlanned and BackfillCompleted are the daemon's live progress gauges;
-// a benchmark reports its own totals from the CSV, so it ignores them.
-func (*csvSink) BackfillPlanned(int) {}
-
-func (*csvSink) BackfillCompleted(int) {}
-
-// Rebuild records one txhash index build's wall-clock (including its eager
-// post-build sweep).
+// Rebuild records one txhash index build's wall-clock, up to its commit.
 func (s *csvSink) Rebuild(d time.Duration) {
 	s.observe(fileDriver, driverIndexRebuild, d, 0)
 }
@@ -225,22 +201,6 @@ func (s *csvSink) LastCommitted(lastCommitted uint32) {
 		s.recordPaceLag(lastCommitted)
 	}
 }
-
-func (s *csvSink) RetentionFloor(uint32) {}
-
-func (s *csvSink) ChunkBoundary() {}
-
-func (s *csvSink) LiveHotChunks(int) {}
-
-func (s *csvSink) BackfillPass(time.Duration) {}
-
-func (s *csvSink) Discard(int, time.Duration) {}
-
-func (s *csvSink) Prune(int, time.Duration) {}
-
-func (s *csvSink) FailedDestroy() {}
-
-func (s *csvSink) TxIndexInconsistency() {}
 
 // observe appends one sample to the (file, row) series.
 func (s *csvSink) observe(fileName, rowName string, d time.Duration, items int) {

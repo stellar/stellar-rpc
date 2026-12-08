@@ -111,7 +111,7 @@ func TestTransactionEvent(t *testing.T) {
 				},
 			},
 			expectedTx: store.Transaction{
-				ContractEvents: [][][]byte{
+				ContractEvents: [][]xdr.ContractEventView{
 					{
 						mustMarshalBinary(createContractEvent()),
 						mustMarshalBinary(createContractEvent()),
@@ -120,7 +120,7 @@ func TestTransactionEvent(t *testing.T) {
 						mustMarshalBinary(createContractEvent()),
 					},
 				},
-				TransactionEvents: [][]byte{
+				TransactionEvents: []xdr.TransactionEventView{
 					mustMarshalBinary(createTransactionEvent()),
 				},
 			},

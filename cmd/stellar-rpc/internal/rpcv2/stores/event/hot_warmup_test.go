@@ -1,8 +1,8 @@
 package event
 
 import (
+	"context"
 	"fmt"
-	"math"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -17,87 +17,18 @@ import (
 // document the "fresh chunk → empty caches", "ingested chunk →
 // reconstructed caches" contract.
 
-func TestWarmup_FreshChunkProducesEmptyMirrorsViaNewWithStore(t *testing.T) {
+func TestWarmup_FreshChunkProducesEmptyStateViaNewWithStore(t *testing.T) {
 	const chunkID = chunk.ID(0)
 	h := openHotStoreForTest(t, chunkID)
 
-	// A fresh mirror is empty: probing any term is a clean miss
-	// (nil bitmap, no error).
-	bm, err := h.store.mirror.Get(ComputeTermKey([]byte("any"), FieldContractID))
-	require.NoError(t, err)
-	assert.Nil(t, bm)
+	// A fresh index is empty: probing any term is a clean miss, an empty
+	// bitmap rather than nil.
+	bm := lookupOne(t, h.store, NewTerm(FieldContractID, []byte("any")))
+	require.NotNil(t, bm)
+	assert.True(t, bm.IsEmpty())
 	assert.Zero(t, h.store.offsets.LedgerCount())
 	assert.Equal(t, uint32(0), h.store.offsets.TotalEvents())
 	assert.Equal(t, chunkID.FirstLedger(), h.store.offsets.StartLedger())
-}
-
-func TestWarmup_RebuildsMirrorFromIngestedRows(t *testing.T) {
-	// Ingest into one HotStore, close, reopen; the reopened store's
-	// mirror must hold the same terms (warmup replayed them from
-	// events_index). One-directional by design: every seeded term
-	// must survive with the right cardinality, but a phantom extra
-	// term in the reopened mirror would pass unnoticed —
-	// ConcurrentBitmaps deliberately has no term enumeration to
-	// check the other direction with.
-	const chunkID = chunk.ID(0)
-	dir := t.TempDir()
-
-	hot1, raw1 := openHotStoreForTestAt(t, dir, chunkID)
-	p1, _ := makePayload("alpha")
-	p2, _ := makePayload("beta")
-	require.NoError(t, ingestLedgerEvents(hot1, 2, []Payload{p1, p2}))
-
-	// Derive the terms each seeded payload contributes (the same
-	// TermsForBytes the ingest path indexed by), then snapshot
-	// their pre-close cardinalities straight from the live mirror.
-	var seededKeys []TermKey
-	for _, p := range []Payload{p1, p2} {
-		keys, err := TermsForBytes(p.ContractEventBytes)
-		require.NoError(t, err)
-		seededKeys = append(seededKeys, keys...)
-	}
-	expected := make(map[TermKey]uint64)
-	for _, k := range seededKeys {
-		bm, err := hot1.mirror.Get(k)
-		require.NoError(t, err)
-		require.NotNil(t, bm, "seeded term missing from the pre-close mirror")
-		expected[k] = bm.GetCardinality()
-	}
-	require.NoError(t, raw1.Close())
-
-	// Reopen — warmup replays events_index into a fresh mirror.
-	hot2, _ := openHotStoreForTestAt(t, dir, chunkID)
-
-	got := make(map[TermKey]uint64)
-	for k := range expected {
-		bm, err := hot2.mirror.Get(k)
-		require.NoError(t, err)
-		require.NotNil(t, bm, "seeded term missing from the reopened mirror")
-		got[k] = bm.GetCardinality()
-	}
-	assert.Equal(t, expected, got)
-}
-
-func TestWarmup_RestoresEventIDsForRepeatedTerm(t *testing.T) {
-	const chunkID = chunk.ID(0)
-	dir := t.TempDir()
-
-	hot1, raw1 := openHotStoreForTestAt(t, dir, chunkID)
-	p1, _ := makePayload("shared")
-	p2, _ := makePayload("shared")
-	p3, _ := makePayload("shared")
-	require.NoError(t, ingestLedgerEvents(hot1, 2, []Payload{p1, p2, p3}))
-	require.NoError(t, raw1.Close())
-
-	hot2, _ := openHotStoreForTestAt(t, dir, chunkID)
-
-	contractTermKey := ComputeTermKey(eventOf(p1).ContractId[:], FieldContractID)
-	bm := lookupOne(t, hot2, contractTermKey)
-	require.NotNil(t, bm)
-	assert.Equal(t, uint64(3), bm.GetCardinality())
-	for id := range uint32(3) {
-		assert.True(t, bm.Contains(id), "warmup missed event id %d", id)
-	}
 }
 
 func TestWarmup_OffsetsReconstructedAcrossLedgers(t *testing.T) {
@@ -129,7 +60,7 @@ func TestWarmup_OffsetsReconstructedAcrossLedgers(t *testing.T) {
 
 // corruptHotChunk reopens chunkID's raw per-chunk DB (bypassing warmup),
 // applies mutate, and closes it — used to inject on-disk inconsistencies
-// that warmup's verifyChunkConsistency must reject. The HotStore for
+// that warmup must reject. The HotStore for
 // chunkID must already be closed so the LOCK is free.
 //
 //nolint:unparam // chunkID kept as a param for call-site clarity; today every caller uses 0
@@ -159,7 +90,7 @@ func TestWarmup_RejectsDataEventBeyondOffsets(t *testing.T) {
 	_, _, err := tryOpenHotStoreForTest(t, dir, chunkID)
 	// Branch-specific substring: every corruption shares "corrupt chunk",
 	// so assert the data-orphan message to prove this branch fired.
-	require.ErrorContains(t, err, "data present at id >= committed count")
+	require.ErrorContains(t, err, "8 events sealed but only 2 committed")
 }
 
 func TestWarmup_RejectsOffsetsGap(t *testing.T) {
@@ -213,56 +144,144 @@ func TestWarmup_RejectsOrphanInEmptyChunk(t *testing.T) {
 	_, raw1 := openHotStoreForTestAt(t, dir, chunkID)
 	require.NoError(t, raw1.Close()) // total = 0, nothing committed
 
-	// A data row in a chunk that committed nothing: total == 0, so the
-	// tail Get is skipped and the orphan scan must fire from id 0.
 	corruptHotChunk(t, dir, chunkID, func(raw *rocksdb.Store) {
 		require.NoError(t, raw.Put(DataCF, encodeDataKey(0), []byte("orphan")))
 	})
 
 	_, _, err := tryOpenHotStoreForTest(t, dir, chunkID)
-	require.ErrorContains(t, err, "data present at id >= committed count 0")
+	require.ErrorContains(t, err, "1 events sealed but only 0 committed")
 }
 
-func TestWarmup_RejectsMissingTailDataEvent(t *testing.T) {
-	const chunkID = chunk.ID(0)
-	dir := t.TempDir()
-
-	hot1, raw1 := openHotStoreForTestAt(t, dir, chunkID)
-	p1, _ := makePayload("a")
-	p2, _ := makePayload("b")
-	require.NoError(t, ingestLedgerEvents(hot1, 2, []Payload{p1, p2})) // total = 2
-	require.NoError(t, raw1.Close())
-
-	// Drop the last data row (event id total-1 == 1) while offsets still
-	// count 2.
-	corruptHotChunk(t, dir, chunkID, func(raw *rocksdb.Store) {
-		require.NoError(t, raw.Delete(DataCF, encodeDataKey(1)))
-	})
-
-	_, _, err := tryOpenHotStoreForTest(t, dir, chunkID)
-	require.ErrorContains(t, err, "missing from data")
+// ingestSealing ingests ledgers of two events each into a store whose data
+// windows hold two ledgers, waits for the seals, and closes it. It returns
+// the payloads in id order.
+func ingestSealing(t *testing.T, dir string, chunkID chunk.ID, ledgers int) []Payload {
+	t.Helper()
+	hot, raw, err := tryOpenHotStoreSealing(t, dir, chunkID, 2)
+	require.NoError(t, err)
+	all := make([]Payload, 0, 2*ledgers)
+	for i := range ledgers {
+		seq := chunkID.FirstLedger() + uint32(i)
+		payloads := make([]Payload, 0, 2)
+		for j := range 2 {
+			p, _ := makePayload(fmt.Sprintf("s%d_%d", i, j))
+			p.LedgerSequence = seq
+			payloads = append(payloads, p)
+		}
+		require.NoError(t, ingestLedgerEvents(hot, seq, payloads))
+		all = append(all, payloads...)
+	}
+	require.NoError(t, hot.data.unsealed.Wait())
+	require.NoError(t, raw.Close())
+	return all
 }
 
-func TestWarmup_RejectsIndexBeyondCommitted(t *testing.T) {
+// A reopen finds every event: the sealed windows in DataCF, the rest rebuilt
+// from the ledgers. Fetches read across the two.
+func TestWarmup_RebuildsUnsealedEventsFromLedgers(t *testing.T) {
 	const chunkID = chunk.ID(0)
 	dir := t.TempDir()
+	all := ingestSealing(t, dir, chunkID, 7)
 
-	hot1, raw1 := openHotStoreForTestAt(t, dir, chunkID)
-	p1, _ := makePayload("a")
-	p2, _ := makePayload("b")
-	require.NoError(t, ingestLedgerEvents(hot1, 2, []Payload{p1, p2})) // total = 2
-	require.NoError(t, raw1.Close())
+	hot, raw, err := tryOpenHotStoreSealing(t, dir, chunkID, 2)
+	require.NoError(t, err)
+	sealed, err := sealedEvents(raw)
+	require.NoError(t, err)
+	require.Positive(t, sealed)
+	first, _ := hot.data.inMemory()
+	require.Less(t, first, uint32(len(all)), "some events are only in memory")
+	require.Equal(t, uint32(len(all)), mustEventCount(t, hot))
 
-	// An index row at exactly total (id 2): the tightest "beyond
-	// committed" case, pinning the > (not >=) bound — valid ids are 0..1.
-	corruptHotChunk(t, dir, chunkID, func(raw *rocksdb.Store) {
-		var term TermKey
-		term[0] = 0x99
-		require.NoError(t, raw.Put(IndexCF, encodeIndexKey(term, 2), nil))
-	})
+	ctx := context.Background()
+	var ids []uint32
+	var id uint32
+	for p, err := range hot.All(ctx) {
+		require.NoError(t, err)
+		require.Equal(t, all[id].ContractEventBytes, p.ContractEventBytes)
+		require.Equal(t, all[id].LedgerSequence, p.LedgerSequence)
+		ids = append(ids, id)
+		id++
+	}
+	require.Len(t, ids, len(all))
+	got, err := hot.FetchEvents(ctx, ids)
+	require.NoError(t, err)
+	for i := range got {
+		require.Equal(t, all[i].ContractEventBytes, got[i].ContractEventBytes)
+	}
+	id = first - 1
+	for p, err := range hot.FetchRange(ctx, first-1, 3) {
+		require.NoError(t, err)
+		require.Equal(t, all[id].ContractEventBytes, p.ContractEventBytes)
+		id++
+	}
+	require.Equal(t, first+2, id)
+	for i, p := range all {
+		terms, err := TermsForBytes(p.ContractEventBytes)
+		require.NoError(t, err)
+		require.True(t, lookupOne(t, hot, terms[len(terms)-1]).Contains(uint32(i)))
+	}
 
-	_, _, err := tryOpenHotStoreForTest(t, dir, chunkID)
-	require.ErrorContains(t, err, "index references event 2 but only 2 committed")
+	// The next ledger goes on from the rebuilt state.
+	p, _ := makePayload("next")
+	require.NoError(t, ingestLedgerEvents(hot, mustOffsets(t, hot).EndLedger(), []Payload{p}))
+	got, err = hot.FetchEvents(ctx, []uint32{uint32(len(all))})
+	require.NoError(t, err)
+	require.Equal(t, p.ContractEventBytes, got[0].ContractEventBytes)
+}
+
+// A ledger without events still seals a window sealLedgers old, so an open
+// never replays more than two windows of ledgers.
+func TestWarmup_EventlessLedgerSealsAnOldWindow(t *testing.T) {
+	const chunkID = chunk.ID(0)
+	hot, raw, err := tryOpenHotStoreSealing(t, t.TempDir(), chunkID, 2)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = raw.Close() })
+	p, _ := makePayload("only")
+	require.NoError(t, ingestLedgerEvents(hot, chunkID.FirstLedger(), []Payload{p}))
+	require.NoError(t, ingestLedgerEvents(hot, chunkID.FirstLedger()+1, nil))
+	require.NoError(t, ingestLedgerEvents(hot, chunkID.FirstLedger()+2, nil))
+	require.NoError(t, hot.data.unsealed.Wait())
+	sealed, err := sealedEvents(raw)
+	require.NoError(t, err)
+	require.Equal(t, uint32(1), sealed)
+}
+
+// The sealed events must be dense and end on a ledger boundary, and a
+// rebuilt ledger must yield the event count that was committed for it.
+func TestWarmup_RejectsInconsistentEventData(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		mutate func(raw *rocksdb.Store)
+		want   string
+	}{
+		{"a sealed event is missing", func(raw *rocksdb.Store) {
+			require.NoError(t, raw.Delete(DataCF, encodeDataKey(1)))
+		}, "where event 1 belongs"},
+		{"the sealed events end inside a ledger", func(raw *rocksdb.Store) {
+			last, _, err := raw.LastKey(DataCF)
+			require.NoError(t, err)
+			require.NoError(t, raw.Delete(DataCF, last))
+		}, "ends inside ledger"},
+		{"a ledger yields another event count", func(raw *rocksdb.Store) {
+			last, _, err := raw.LastKey(testLedgersCF)
+			require.NoError(t, err)
+			require.NoError(t, raw.Put(testLedgersCF, last, nil))
+		}, "0 events derived, 2 committed"},
+		{"an unsealed ledger is missing", func(raw *rocksdb.Store) {
+			last, _, err := raw.LastKey(testLedgersCF)
+			require.NoError(t, err)
+			require.NoError(t, raw.Delete(testLedgersCF, last))
+		}, "the ledgers end at"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const chunkID = chunk.ID(0)
+			dir := t.TempDir()
+			ingestSealing(t, dir, chunkID, 7)
+			corruptHotChunk(t, dir, chunkID, tc.mutate)
+			_, _, err := tryOpenHotStoreSealing(t, dir, chunkID, 2)
+			require.ErrorContains(t, err, tc.want)
+		})
+	}
 }
 
 func TestWarmup_OffsetsHandleEmptyTrailingLedger(t *testing.T) {
@@ -286,11 +305,7 @@ func TestWarmup_OffsetsHandleEmptyTrailingLedger(t *testing.T) {
 	assert.Equal(t, uint32(1), end, "empty ledger reports zero-width range")
 }
 
-// TestWarmup_RejectsIndexRowAtMaxUint32 pins the tripwire against its
-// wrap-adversarial input: an index row at eventID == MaxUint32. With a
-// uint32 upper bound, max+1 wraps to 0 and slips past the > total check
-// — the exact tamper the tripwire exists to catch; the bound is uint64.
-func TestWarmup_RejectsIndexRowAtMaxUint32(t *testing.T) {
+func TestWarmup_RejectsSealedSlabBeyondOffsets(t *testing.T) {
 	const chunkID = chunk.ID(0)
 	dir := t.TempDir()
 
@@ -300,12 +315,9 @@ func TestWarmup_RejectsIndexRowAtMaxUint32(t *testing.T) {
 	require.NoError(t, raw1.Close())
 
 	corruptHotChunk(t, dir, chunkID, func(raw *rocksdb.Store) {
-		var term TermKey
-		term[0] = 0x99
-		require.NoError(t, raw.Put(IndexCF, encodeIndexKey(term, math.MaxUint32), nil))
+		require.NoError(t, raw.Put(IndexCF, hotIndexKey(0, TermKey{}), nil))
 	})
 
 	_, _, err := tryOpenHotStoreForTest(t, dir, chunkID)
-	require.ErrorContains(t, err,
-		fmt.Sprintf("index references event %d but only 1 committed", uint32(math.MaxUint32)))
+	require.ErrorContains(t, err, "1 index slabs sealed but only 1 events committed")
 }

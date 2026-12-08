@@ -58,7 +58,7 @@ func (d *rpcv2Daemon) start() {
 	d.prependNetworkPassphrase()
 
 	if d.log == nil {
-		// [logging].level only shapes a logger the daemon builds itself, so the
+		// [log].level only shapes a logger the daemon builds itself, so the
 		// injected one is set to debug here to match the test TOML.
 		d.log = supportlog.New()
 		d.log.SetLevel(logrus.DebugLevel)
@@ -122,17 +122,17 @@ func (d *rpcv2Daemon) flags() *pflag.FlagSet {
 	fs := pflag.NewFlagSet("rpcv2-integration-tests", pflag.ContinueOnError)
 	config.BindFlags(fs)
 	values := map[string]string{
-		"storage.default_data_dir":                 filepath.Join(i.t.TempDir(), "rpcv2"),
+		"storage.data_path":                        filepath.Join(i.t.TempDir(), "rpcv2"),
 		"service.endpoint":                         "127.0.0.1:0",
 		"service.admin_endpoint":                   "127.0.0.1:0",
 		"service.methods.getNetwork.friendbot_url": FriendbotURL,
-		"ingestion.captive_core_config":            filepath.Join(i.rpcConfigFilesDir, captiveCoreConfigFilename),
-		"ingestion.history_archive_urls":           "http://" + i.testPorts.CoreArchiveHostPort,
-		"ingestion.stellar_core_binary_path":       findCoreBinary(i.t),
-		"ingestion.captive_core_storage_path":      i.captiveCoreStoragePath,
-		"ingestion.core_http_port":                 strconv.Itoa(int(d.captiveCoreHTTPPort)),
-		"ingestion.core_url":                       fmt.Sprintf("http://127.0.0.1:%d", d.captiveCoreHTTPPort),
-		"ingestion.core_http_query_port":           strconv.Itoa(int(i.testPorts.captiveCoreHTTPQueryPort)),
+		"captive_core.config_path":                 filepath.Join(i.rpcConfigFilesDir, captiveCoreConfigFilename),
+		"captive_core.history_archive_urls":        "http://" + i.testPorts.CoreArchiveHostPort,
+		"captive_core.binary_path":                 findCoreBinary(i.t),
+		"captive_core.storage_path":                i.captiveCoreStoragePath,
+		"captive_core.http_port":                   strconv.Itoa(int(d.captiveCoreHTTPPort)),
+		"captive_core.url":                         fmt.Sprintf("http://127.0.0.1:%d", d.captiveCoreHTTPPort),
+		"captive_core.http_query_port":             strconv.Itoa(int(i.testPorts.captiveCoreHTTPQueryPort)),
 	}
 	for name, value := range values {
 		require.NoError(i.t, fs.Set(name, value), "flag %s", name)

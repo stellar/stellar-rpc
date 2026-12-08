@@ -96,7 +96,7 @@ func (cfg Config) WithLifecycleDefaults() Config {
 // up through Loop, and the caller classifies it as clean via ctx.Err().
 //
 // It returns how many ops ran to success (all of them on a nil error) so the caller
-// can meter the work actually done even when a later op fails — the completed ops
+// can log the work actually done even when a later op fails — the completed ops
 // already retired their DBs / swept their artifacts and won't re-list next scan.
 func runOps(ctx context.Context, cfg Config, ops []func() error) (int, error) {
 	// A zero-value Config (no WithLifecycleDefaults, e.g. a test harness) runs each
@@ -141,22 +141,17 @@ func runLifecycle(ctx context.Context, cfg Config, cat *catalog.Catalog, lastChu
 
 	floor := cfg.Retention.FloorAt(int64(lastChunk))
 
-	// Retention-floor gauge only. The last-committed gauge is owned by the ingestion
-	// loop (which holds the true, possibly mid-chunk value); re-emitting it here from
-	// the chunk-aligned lastChunk would regress it on every tick.
-	metrics.RetentionFloor(floor.FirstLedger())
 	logger.WithField("last_chunk", lastChunk.String()).
 		WithField("floor_chunk", floor.String()).
 		Debug("lifecycle tick — derived snapshot")
 
 	// Stage 1 — plan-and-execute (freeze + index rebuild) over [floor, lastChunk], via
-	// the same entry point backfill uses (resolve → executePlan → Freeze metric,
+	// the same entry point backfill uses (resolve → executePlan → Freeze signal,
 	// recorded internally). A canceled ctx makes RunBackfill return ctx.Err(), which
 	// propagates up and classifies as a clean shutdown. lastChunk is always
 	// a completed chunk (boundary fence + post-backfill seed), so the only guard
 	// needed is the empty-range check (floor above lastChunk when retention outran
-	// production). An empty range emits no Freeze sample — the Discard/Prune samples
-	// below carry empty-tick visibility.
+	// production).
 	tickStart := time.Now()
 	var errs []error
 	var backfillTook time.Duration
@@ -171,7 +166,6 @@ func runLifecycle(ctx context.Context, cfg Config, cat *catalog.Catalog, lastChu
 	// Stage 2 — discard scan. Demote each eligible hot chunk (unpublish its handle,
 	// mark it transient) and collect it in pending for destruction at end of run.
 	var pending pendingDeletions
-	discardStart := time.Now()
 	discardChunks, err := eligibleDiscardChunks(cat, floor, lastChunk)
 	if err != nil {
 		errs = append(errs, fmt.Errorf("eligible discard chunks: %w", err))
@@ -180,26 +174,21 @@ func runLifecycle(ctx context.Context, cfg Config, cat *catalog.Catalog, lastChu
 	for i, c := range discardChunks {
 		demoteOps[i] = func() error { return pending.demoteHotChunk(cfg.Registry, cat, c) }
 	}
-	// Meter the demote ops that completed (one per DB) BEFORE the error check, so a
-	// mid-scan failure still counts what finished. This counts demotes, not destroys:
-	// a chunk whose destroy stays reader-busy re-lists next run (the retry path) and
-	// is re-counted — rare, since the grace wait outlasts requests, and it
-	// self-reports via the destroy-skipped warning.
+	// discarded counts demotes, not destroys, for the log line below: a chunk
+	// whose destroy stays reader-busy re-lists next run and is counted again.
 	discarded, err := runOps(ctx, cfg, demoteOps)
-	metrics.Discard(discarded, time.Since(discardStart))
 	if err != nil {
 		errs = append(errs, fmt.Errorf("discard demote: %w", err))
 	}
 
 	// Stage 3 — prune scan. Demote each eligible cold artifact (mark it pruning) and
 	// defer its file/key destroy to end of run, alongside the discarded hot chunks.
-	pruneStart := time.Now()
 	idxCovs, chunkRefs, err := eligiblePruneTargets(cat, floor)
 	if err != nil {
 		errs = append(errs, fmt.Errorf("eligible prune targets: %w", err))
 	}
 	// One demote op per index coverage, one batched op for the chunk family; each
-	// op carries its artifact weight so the meter sums only the ops that ran.
+	// op carries its artifact weight so the logged count sums only the ops that ran.
 	pruneOps := make([]func() error, 0, len(idxCovs)+1)
 	pruneWeights := make([]int, 0, len(idxCovs)+1)
 	for _, cov := range idxCovs {
@@ -210,13 +199,11 @@ func runLifecycle(ctx context.Context, cfg Config, cat *catalog.Catalog, lastChu
 		pruneOps = append(pruneOps, func() error { return pending.demoteChunkArtifacts(cat, chunkRefs) })
 		pruneWeights = append(pruneWeights, len(chunkRefs))
 	}
-	// Metered BEFORE the error check so a mid-scan failure keeps the completed count.
 	completed, err := runOps(ctx, cfg, pruneOps)
 	prunedArtifacts := 0
 	for _, w := range pruneWeights[:completed] {
 		prunedArtifacts += w
 	}
-	metrics.Prune(prunedArtifacts, time.Since(pruneStart))
 	if err != nil {
 		errs = append(errs, fmt.Errorf("prune demote: %w", err))
 	}
@@ -228,10 +215,8 @@ func runLifecycle(ctx context.Context, cfg Config, cat *catalog.Catalog, lastChu
 
 	// Count hot keys after the destroys. A chunk whose destroy was skipped
 	// (a reader still holds it) is still on disk, so it counts.
-	if hot, herr := cat.HotChunkKeys(); herr != nil {
+	if herr := cat.PublishHotChunkCount(metrics.LiveHotChunks); herr != nil {
 		errs = append(errs, fmt.Errorf("read hot chunk keys: %w", herr))
-	} else {
-		metrics.LiveHotChunks(len(hot))
 	}
 	logger.WithFields(supportlog.F{
 		"last_chunk":    lastChunk.String(),

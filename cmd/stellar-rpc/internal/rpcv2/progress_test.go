@@ -28,7 +28,9 @@ func makeChunkDurable(t *testing.T, cat *catalog.Catalog, c chunk.ID) {
 // positional-term test needs a real empty DB via seedReadyLiveDB.
 func makeHotDir(t *testing.T, cat *catalog.Catalog, c chunk.ID) {
 	t.Helper()
-	require.NoError(t, os.MkdirAll(cat.Layout().HotChunkPath(c), 0o755))
+	for _, dir := range cat.Layout().HotChunkDirs(c).All() {
+		require.NoError(t, os.MkdirAll(dir, 0o755))
+	}
 }
 
 // readyHot marks a chunk's hot key "ready" AND creates its dir, the production

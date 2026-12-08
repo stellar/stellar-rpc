@@ -8,7 +8,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/require"
@@ -96,60 +95,50 @@ func freezeCoverage(t *testing.T, cat *catalog.Catalog, w geometry.TxHashIndexID
 	require.NoError(t, cat.CommitTxHashIndex(cov))
 }
 
-// recordingMetrics is a concurrency-safe Metrics sink for backfill tests: counts
-// BackfillPass calls and how many times the last-committed gauge was set, no-ops the rest.
+// recordingMetrics is a concurrency-safe Metrics sink for daemon tests: records
+// every value the last-committed, close-time and live-hot-chunks gauges were set
+// to; the embedded NopMetrics drops the rest.
 type recordingMetrics struct {
+	observability.NopMetrics
+
 	mu                sync.Mutex
-	backfillPasses    int
-	gaugesSet         map[string]int // how many times each gauge group was set
-	lastCommittedVals []uint32       // every value the last-committed gauge was set to, in order
-	liveHotChunksVals []int          // every value the live-hot-chunks gauge was set to, in order
+	lastCommittedVals []uint32 // every value the last-committed gauge was set to, in order
+	closeTimeVals     []int64  // every value the close-time gauge was set to, in order
+	liveHotChunksVals []int    // every value the live-hot-chunks gauge was set to, in order
 }
 
-func newRecordingMetrics() *recordingMetrics {
-	return &recordingMetrics{gaugesSet: map[string]int{}}
-}
+func newRecordingMetrics() *recordingMetrics { return &recordingMetrics{} }
 
 func (r *recordingMetrics) LastCommitted(v uint32) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.gaugesSet["last_committed"]++
 	r.lastCommittedVals = append(r.lastCommittedVals, v)
 }
 
-func (r *recordingMetrics) RetentionFloor(uint32) {
+func (r *recordingMetrics) LastCommittedCloseTime(v int64) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.gaugesSet["retention_floor"]++
+	r.closeTimeVals = append(r.closeTimeVals, v)
 }
 
-func (r *recordingMetrics) BackfillPass(time.Duration) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.backfillPasses++
-}
-
-func (*recordingMetrics) BackfillRetry()           {}
-func (*recordingMetrics) BackfillPlanned(int)      {}
-func (*recordingMetrics) BackfillCompleted(int)    {}
-func (*recordingMetrics) ChunkBoundary()           {}
-func (*recordingMetrics) Freeze(time.Duration)     {}
-func (*recordingMetrics) Rebuild(time.Duration)    {}
-func (*recordingMetrics) Prune(int, time.Duration) {}
 func (r *recordingMetrics) LiveHotChunks(n int) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.liveHotChunksVals = append(r.liveHotChunksVals, n)
 }
-func (*recordingMetrics) Discard(int, time.Duration) {}
-func (*recordingMetrics) FailedDestroy()             {}
-func (*recordingMetrics) TxIndexInconsistency()      {}
 
 // liveHotChunksSeq returns the values the live-hot-chunks gauge was set to, in order.
 func (r *recordingMetrics) liveHotChunksSeq() []int {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return append([]int(nil), r.liveHotChunksVals...)
+}
+
+// closeTimeSeq returns the values the close-time gauge was set to, in order.
+func (r *recordingMetrics) closeTimeSeq() []int64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]int64(nil), r.closeTimeVals...)
 }
 
 // lastCommittedSeq returns the values the last-committed gauge was set to, in order.

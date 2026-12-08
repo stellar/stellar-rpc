@@ -93,8 +93,8 @@ func (b *Budget) ConvertBytes(xdr any, field []byte) (json.RawMessage, error) {
 	return b.convert(reflect.TypeOf(xdr).Name(), field)
 }
 
-// ConvertSlice converts each of values as ConvertBytes does.
-func (b *Budget) ConvertSlice(xdr any, values [][]byte) ([]json.RawMessage, error) {
+// ConvertSlice converts each of values as b.ConvertBytes does.
+func ConvertSlice[T ~[]byte](b *Budget, xdr any, values []T) ([]json.RawMessage, error) {
 	result := make([]json.RawMessage, len(values))
 	for i, value := range values {
 		var err error

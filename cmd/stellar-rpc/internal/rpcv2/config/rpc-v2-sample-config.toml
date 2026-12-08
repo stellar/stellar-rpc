@@ -19,10 +19,18 @@
 # --backfill.datastore.params=region=us-east-1 sets one entry, and a list flag
 # replaces the whole list.
 #
+# Byte sizes are a number of bytes or a string with a binary unit, such as
+# "256MiB" (B, KiB, MiB, GiB, TiB). "MB" and the other decimal units are
+# rejected as ambiguous.
+#
 # Durations are strings such as "10s" or "500ms". A bare integer is read as
 # nanoseconds, and durations under 1ms are rejected.
 #
 # Values shown are the defaults unless a comment says otherwise.
+#
+# Settings that v1 also has keep v1's names: --captive_core.config_path is
+# v1's --captive-core-config-path. Where a default differs from v1's, the comment
+# says so.
 
 # -----------------------------------------------------------------------------
 # [storage]: where the daemon's data lives
@@ -30,35 +38,48 @@
 [storage]
 # Required. The stores below and captive core's working directory default to
 # directories under it.
-default_data_dir = "/var/stellar/rpc-v2"
+data_path = "/var/stellar/rpc-v2"
 # Per-store paths, for putting stores on different disks. Relative paths
 # resolve against the working directory, and two stores cannot share a path.
-# events and events_index move independently. The indexes are small and read
-# randomly, so putting events_index on fast local disk speeds up filtered
-# event queries over wide ranges.
-#catalog = ""        # {default_data_dir}/catalog/rocksdb  (catalog RocksDB)
-#ledgers = ""        # {default_data_dir}/ledgers          (ledger packs)
-#events = ""         # {default_data_dir}/events/data      (event packs)
-#events_index = ""   # {default_data_dir}/events/index     (event indexes)
-#txhash_raw = ""     # {default_data_dir}/txhash/raw       (unindexed tx hashes)
-#txhash_index = ""   # {default_data_dir}/txhash/index     (txhash indexes)
-#hot = ""            # {default_data_dir}/hot              (recent chunks)
+# Every ledger commit waits on an fsync in hot_wal, so put hot_wal and the
+# catalog on a volume that nothing else writes to in bulk. scratch and
+# txhashes take the builds' bulk reads and writes, so keep them off the
+# volumes that serve queries: hot, ledgers, events, events_index and
+# txhash_index. A first start holds every window's .bin files at once, so size
+# txhashes for the full history. While the daemon serves queries, freezes
+# copy ledgers out of hot at up to 64 MiB/s, so give hot that much throughput
+# beyond what its queries read.
+#catalog = ""        # {data_path}/catalog/rocksdb  (catalog RocksDB)
+#ledgers = ""        # {data_path}/ledgers          (ledger packs)
+#events = ""         # {data_path}/events/data      (event packs)
+#events_index = ""   # {data_path}/events/index     (event indexes)
+#txhashes = ""       # {data_path}/txhash/raw       (unindexed tx hashes)
+#txhash_index = ""   # {data_path}/txhash/index     (txhash indexes)
+#hot = ""            # {data_path}/hot              (recent chunks' hot DBs)
+#hot_wal = ""        # {data_path}/hot-wal          (the hot DBs' WAL)
+#scratch = ""        # {data_path}/scratch          (build scratch)
 
 # -----------------------------------------------------------------------------
-# [retention]: how much history this daemon keeps
+# [history]: how much ledger history this daemon keeps
 # -----------------------------------------------------------------------------
-[retention]
+[history]
+# Storage works in chunks of 10,000 ledgers, starting at ledger 2. Both keys
+# below are rounded to chunk boundaries, in the direction that never keeps
+# less than you asked for.
+#
 # The earliest ledger this daemon will store: "genesis", "now" (the start of
-# the chunk holding the network tip at first start), or the first ledger of a
-# chunk as a quoted number. Chunks are 10,000 ledgers starting at ledger 2, so
-# the numbers are "2", "10002", "20002" and so on. The value is fixed at first
-# start, and changing it later fails startup until the data directory is
-# wiped ("now" never fails a restart; it keeps the fixed value). Set it here
-# rather than with a flag, so every restart sees the same value.
+# the chunk holding the network tip at first start), or a ledger number such
+# as 50000000. A number is rounded down to the first ledger of its chunk. The
+# value is fixed at first start, and changing it later fails startup until the
+# data directory is wiped ("now" never fails a restart; it keeps the fixed
+# value). Set it here rather than with a flag, so every restart sees the same
+# value.
 earliest_ledger = "genesis"
-# Keep the most recent N complete chunks; 0 keeps everything. With both keys
-# set, the later of the two starting points wins.
-retention_chunks = 0
+# Keep at least the most recent N ledgers, like v1's history-retention-window;
+# 0 keeps everything. N is rounded up to whole chunks, and the chunk in
+# progress is kept too, so 120960 (about 7 days) keeps 130,000 to 139,999
+# ledgers. With both keys set, the later of the two starting points wins.
+retention_window = 0
 
 # -----------------------------------------------------------------------------
 # [service]: JSON-RPC serving
@@ -70,19 +91,16 @@ endpoint = "localhost:8000"
 # it to the internet.
 admin_endpoint = ""
 # Server-wide limits, applied to every request in addition to the per-method
-# limits below.
-max_concurrent_requests = 5000              # in-flight requests, all methods
+# limits below. Two defaults are twice v1's, because the archive node's minimum
+# RAM is twice v1's: max_json_conversion_bytes (v1: 128 MiB) and
+# max_total_response_bytes (v1: 2 GiB).
+request_backlog_global_queue_limit = 5000   # in-flight requests, all methods
 max_request_execution_duration = "25s"      # longer requests fail with HTTP 504
 request_execution_warning_threshold = "5s"  # longer requests log a warning
 max_request_batch_size = 10                 # calls in one JSON-RPC batch
-max_json_conversion_bytes = 268435456       # JSON from one XDR value with xdrFormat "json"
+max_json_conversion_bytes = "256MiB"        # JSON from one XDR value with xdrFormat "json"
 max_response_bytes = 0                      # XDR or JSON in one response; pages end early; 0 means no limit
-max_total_response_bytes = 4294967296       # responses held before they are written, all methods together; 0 means no limit
-
-# Sizes, in ledgers, of the two getFeeStats windows. Each must be 1 to 1000.
-[service.fee_stats]
-classic_fee_window_ledgers = 10
-soroban_inclusion_fee_window_ledgers = 50
+max_total_response_bytes = "4GiB"           # responses held before they are written, all methods together; 0 means no limit
 
 # Per-method limits. Every method's table has:
 #   queue_limit             Maximum outstanding requests for the method.
@@ -120,61 +138,59 @@ soroban_inclusion_fee_window_ledgers = 50
 #max_execution_duration = "5s"
 
 # The four paginated methods also have:
-#   max_items_per_response      Largest page a client may request.
-#   default_items_per_response  Page size when the request sets no limit.
+#   max_limit      Largest page a client may request.
+#   default_limit  Page size when the request sets no limit.
 [service.methods.getTransactions]
 #queue_limit = 1000
 #max_execution_duration = "5s"
-#max_items_per_response = 200
-#default_items_per_response = 50
+#max_limit = 200
+#default_limit = 50
 
 # Lower than v1's 200 and 50 because each item is a whole ledger's metadata.
 [service.methods.getLedgers]
 #queue_limit = 1000
 #max_execution_duration = "10s"
-#max_items_per_response = 20
-#default_items_per_response = 5
+#max_limit = 20
+#default_limit = 5
 
 [service.methods.getEvents]
 #queue_limit = 1000
 #max_execution_duration = "10s"
-#max_items_per_response = 10000
-#default_items_per_response = 100
+#max_limit = 10000
+#default_limit = 100
 
-# queryEvents is new in v2, and its max_items_per_response cannot exceed 1000.
+# queryEvents is new in v2, and its max_limit cannot exceed 1000.
 # term_budget caps the index terms one request may use: each distinct contract
 # ID, event type, or topic value in a given position counts once. Requests
 # over it fail with invalid_params.
 [service.methods.queryEvents]
 #queue_limit = 1000
 #max_execution_duration = "10s"
-#max_items_per_response = 1000
-#default_items_per_response = 100
+#max_limit = 1000
+#default_limit = 100
 #term_budget = 15
 
+# getFeeStats also has the sizes, in ledgers, of its two fee windows. Each
+# must be 1 to 1000.
 [service.methods.getFeeStats]
 #queue_limit = 100
 #max_execution_duration = "5s"
+classic_retention_window = 10
+soroban_retention_window = 50
 
-# These three depend on captive core, reached through the ports in [ingestion].
+# These three depend on captive core, reached through the ports in [captive_core].
 [service.methods.sendTransaction]
 #queue_limit = 500
 #max_execution_duration = "15s"
 
+# simulateTransaction also has its worker pool.
 [service.methods.simulateTransaction]
 #queue_limit = 100
 #max_execution_duration = "15s"
-
-[service.methods.getLedgerEntries]
-#queue_limit = 1000
-#max_execution_duration = "5s"
-
-# The simulateTransaction worker pool.
-[service.preflight]
-# Concurrent preflights, and how many more may wait for a worker before new
+# Concurrent simulations, and how many more may wait for a worker before new
 # requests are rejected. The worker count defaults to the number of CPUs the
 # process may use, and the queue to the larger of that and
-# max_request_batch_size, since the calls of one batch start at once.
+# [service].max_request_batch_size, since the calls of one batch start at once.
 #worker_count = 8
 #worker_queue_size = 10
 # Diagnostic events in simulateTransaction responses. The default is true, but
@@ -184,23 +200,30 @@ enable_debug = false
 # process. 0 means 8 times the network's per-transaction memory limit, and any
 # other value must be at least 16000000. Plan for about this limit + 128 MiB
 # per worker.
-#simulation_memory_limit = 0
+#memory_limit = 0
+
+[service.methods.getLedgerEntries]
+#queue_limit = 1000
+#max_execution_duration = "5s"
 
 # -----------------------------------------------------------------------------
 # [backfill]: downloading history into local storage
 # -----------------------------------------------------------------------------
 [backfill]
 # Chunks backfilled in parallel. Default: GOMAXPROCS.
-#workers = 8
+#worker_count = 8
+# Workers each txhash index build uses. Default: half of GOMAXPROCS.
+#txhash_index_worker_count = 4
 # Retries for a failed chunk before the daemon stops; 0 means none.
-max_retries = 3
+retry_limit = 3
 
 # An example lake for backfill to download history from. type is "GCS", "S3"
 # or "Filesystem". Without this block (the default) or with type = "",
 # backfill replays history through captive core from
-# [ingestion].history_archive_urls, which is much slower. When the lake has a
-# manifest (.config.json), startup checks that it is for the same network as
-# the captive-core file.
+# [captive_core].history_archive_urls, which is much slower. The lake must
+# have a manifest (.config.json): the daemon reads the lake's file layout from
+# it, and checks that it is for the same network as the captive-core file. A
+# lake without one fails startup.
 [backfill.datastore]
 type = "GCS"
 
@@ -209,62 +232,49 @@ type = "GCS"
 [backfill.datastore.params]
 destination_bucket_path = "my-bucket/path/to/ledgers"
 
-# The lake's file layout. Unset by default, which reads it from the lake's
-# manifest. A lake without a manifest needs both keys.
-[backfill.datastore.schema]
-#ledgers_per_file = 1
-#files_per_partition = 64000
-
-# Download tuning for the lake. The buffer and download settings apply per
-# chunk, so totals scale with [backfill].workers.
-[backfill.bsb]
-# Prefetch budget in bytes. This is what bounds memory.
-#buffer_bytes = 33_554_432  # 32 MiB
-# Concurrent downloads. At most buffer_size.
-#num_workers = 25
-# Prefetch depth in lake files (not ledgers).
-#buffer_size = 5000
-# Retries for one file download (0 means none), and the wait between them.
-# [backfill].max_retries is separate: it retries a whole chunk.
-max_retries = 3
-retry_wait = "5s"
-
 # -----------------------------------------------------------------------------
-# [ingestion]: live ingestion through captive stellar-core
+# [captive_core]: live ingestion through captive stellar-core
 # -----------------------------------------------------------------------------
-[ingestion]
-# Required. The captive-core config file. It must set NETWORK_PASSPHRASE and
-# a quorum set. The daemon takes the network passphrase from this file; v2 has
-# no network or network_passphrase key.
-captive_core_config = "/etc/stellar/captive-core.toml"
-# Required. History archive URLs, also the backfill source when there is no
-# lake.
+[captive_core]
+# A well-known network: "mainnet" (v1's "pubnet" also works), "testnet",
+# "futurenet" or "standalone". For the first three, config_path and
+# history_archive_urls default to the SDK's built-in values for that network,
+# so this one key is enough. As in v1, history_archive_urls must then stay
+# unset, and a config_path file (for your own quorum set) must be for the same
+# network. "standalone" sets only the network passphrase. Unset by default,
+# which takes the network from the config_path file.
+#network = "testnet"
+# The captive-core config file: NETWORK_PASSPHRASE (unless network is set) and
+# a quorum set. Required unless network is mainnet, testnet or futurenet.
+config_path = "/etc/stellar/captive-core.toml"
+# History archive URLs, also the backfill source when there is no lake.
+# Required unless network is mainnet, testnet or futurenet.
 history_archive_urls = ["https://history.stellar.org/prd/core-live/core_live_001"]
 # Default: stellar-core on PATH.
-#stellar_core_binary_path = "/usr/local/bin/stellar-core"
-# Captive core's working directory. Default: {default_data_dir}/captive-core.
-#captive_core_storage_path = ""
+#binary_path = "/usr/local/bin/stellar-core"
+# Captive core's working directory. Default: {data_path}/captive-core.
+#storage_path = ""
 # Captive core's two HTTP servers. sendTransaction submits through the admin
 # port, and getLedgerEntries and simulateTransaction read ledger entries
 # through the query port. The ports must be free and different. These keys
 # override HTTP_PORT, HTTP_QUERY_PORT, QUERY_THREAD_POOL_SIZE and
 # QUERY_SNAPSHOT_LEDGERS in the captive-core file, with a warning.
-core_http_port = 11626
-core_http_query_port = 11628
-# Where sendTransaction submits. Default: http://localhost:{core_http_port}.
+http_port = 11626
+http_query_port = 11628
+# Where sendTransaction submits. Default: http://localhost:{http_port}.
 # Set it only when core's admin server is on another host.
-#core_url = "http://localhost:11626"
+#url = "http://localhost:11626"
 # Timeout for each request to either server.
-core_request_timeout = "2s"
+timeout = "2s"
 # Query server threads (default: the number of CPUs the process may use), and
 # how many recent ledgers it keeps snapshots of.
-#core_http_query_thread_pool_size = 8
-core_http_query_snapshot_ledgers = 4
+#http_query_thread_pool_size = 8
+http_query_snapshot_ledgers = 4
 
 # -----------------------------------------------------------------------------
-# [logging]
+# [log]
 # -----------------------------------------------------------------------------
-[logging]
+[log]
 # "debug", "info", "warn" or "error".
 level = "info"
 # "text" or "json".

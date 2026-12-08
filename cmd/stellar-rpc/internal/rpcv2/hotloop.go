@@ -22,10 +22,11 @@ import (
 
 // The hot-DB ingestion loop (decision (a)). One goroutine consumes a single
 // sequence-validated ledger stream into the per-chunk shared multi-CF hot DB,
-// committing each ledger as one atomic synced WriteBatch across all CFs. It keeps
+// committing each ledger as one atomic synced WriteBatch. It keeps
 // NO progress variable — the last synced batch IS the last-committed ledger,
-// re-derived at startup. Its only coupling to the lifecycle is the boundary
-// signal: at each boundary it publishes the just-completed chunk id.
+// re-derived at startup. Its only couplings to the lifecycle are the boundary
+// signal, published at each boundary, and the gate the lifecycle's index
+// builds wait at while it ingests a ledger.
 // Clean-shutdown vs crash is decided at the daemon top level (a ctx-canceled
 // return is clean).
 
@@ -36,11 +37,11 @@ import (
 //     regress the last-committed ledger). The open failure fails the run: a
 //     transient self-heals on the orchestrator's restart, genuine loss becomes
 //     a crash-loop with the wrapped context.
-//   - "transient" or absent: wipe any leftover dir and create fresh
+//   - "transient" or absent: wipe any leftover dirs and create fresh
 //     (transient -> fsync dir+parent -> ready), so a crash mid-create can't
 //     fabricate a "ready but DB gone" open failure above.
 func openHotDBForChunk(cat *catalog.Catalog, chunkID chunk.ID, logger *supportlog.Entry) (*hotchunk.DB, error) {
-	dir := cat.Layout().HotChunkPath(chunkID)
+	dirs := cat.Layout().HotChunkDirs(chunkID)
 
 	state, err := cat.HotState(chunkID)
 	if err != nil {
@@ -49,7 +50,7 @@ func openHotDBForChunk(cat *catalog.Catalog, chunkID chunk.ID, logger *supportlo
 
 	if state == geometry.HotReady {
 		// OpenReadyWrite is the single ready-open enforcement site.
-		return hotchunk.OpenReadyWrite(state, dir, chunkID, logger)
+		return hotchunk.OpenReadyWrite(state, dirs, chunkID, cat, logger)
 	}
 
 	// The create bracket: BeginHotCreate wipes + marks transient; FinishHotCreate
@@ -57,7 +58,7 @@ func openHotDBForChunk(cat *catalog.Catalog, chunkID chunk.ID, logger *supportlo
 	if beginErr := cat.BeginHotCreate(chunkID); beginErr != nil {
 		return nil, beginErr
 	}
-	db, openErr := hotchunk.Open(dir, chunkID, logger)
+	db, openErr := hotchunk.Open(dirs, chunkID, cat, logger)
 	if openErr != nil {
 		return nil, fmt.Errorf("create hot DB chunk %s: %w", chunkID, openErr)
 	}
@@ -99,6 +100,9 @@ type ingestionLoopConfig struct {
 	// boundary rebuilds must not wipe fee history — and never resets it. nil
 	// (the bounded bench loop) means fees are never computed.
 	FeeWindows *feewindow.FeeWindows
+
+	// Gate is held from each ledger's arrival until it is published.
+	Gate *ingest.Gate
 }
 
 // handleSink is the slice of the registry the loop publishes into. The daemon's
@@ -178,15 +182,17 @@ func runIngestionLoop(ctx context.Context, cfg ingestionLoopConfig) error {
 	// loop for the daemon to classify.
 	seq := cfg.Resume
 	var lastLogged time.Time
+	defer cfg.Gate.Release()
 	for raw, verr := range cfg.Stream.RawLedgers(ctx, ledgerbackend.UnboundedRange(cfg.Resume)) {
 		if verr != nil {
 			return fmt.Errorf("ingestion stream: %w", verr)
 		}
+		cfg.Gate.Hold()
 
-		// One atomic synced WriteBatch across all hot CFs (via hotDB.IngestLedger).
+		// One atomic synced WriteBatch (via hotDB.IngestLedger).
 		view := xdr.LedgerCloseMetaView(raw)
 		start := time.Now()
-		closeUnix, ierr := hotService.Ingest(seq, view)
+		res, ierr := hotService.Ingest(seq, view)
 		if ierr != nil {
 			return fmt.Errorf("ingest ledger %d: %w", seq, ierr)
 		}
@@ -194,15 +200,18 @@ func runIngestionLoop(ctx context.Context, cfg ingestionLoopConfig) error {
 		// committed ledger (mid-chunk included), one atomic gauge set per ledger.
 		// The tick must not touch it — its chunk-aligned value would regress it.
 		metrics.LastCommitted(seq)
+		metrics.LastCommittedCloseTime(res.CloseTime)
 
 		// Advance the served latest ledger last, once the ledger is fully
 		// queryable: IngestLedger completes the in-memory events apply before
 		// returning, so a read view acquired after this can serve seq from
 		// every hot store. This one write carries the sequence and its close
 		// time, so getLedgerRange never point-reads the tip.
-		cfg.Registry.SetLatestLedger(seq, query.CloseTimeAt(closeUnix))
+		cfg.Registry.SetLatestLedger(seq, query.CloseTimeAt(res.CloseTime))
+		cfg.Gate.Release()
 		// One line per ledger at network pace. A replay that commits many a
-		// second (catch-up after downtime, a bench) gets one a second instead.
+		// second (catch-up after downtime, a bench) gets one a second instead;
+		// its txhash and events counts are of the logged ledger only.
 		if now := time.Now(); now.Sub(lastLogged) >= time.Second {
 			lastLogged = now
 			c := chunk.IDFromLedger(seq)
@@ -210,8 +219,10 @@ func runIngestionLoop(ctx context.Context, cfg ingestionLoopConfig) error {
 				"ledger":          seq,
 				"chunk":           c.String(),
 				"ledger_in_chunk": seq - c.FirstLedger() + 1,
+				"txhash":          res.Txhashes,
+				"events":          res.Events,
 				"ingest_took":     now.Sub(start).Round(time.Millisecond).String(),
-				"behind":          now.Sub(time.Unix(closeUnix, 0)).Round(time.Second).String(),
+				"behind":          now.Sub(time.Unix(res.CloseTime, 0)).Round(time.Second).String(),
 			}).Info("ledger ingested")
 		}
 
@@ -230,8 +241,12 @@ func runIngestionLoop(ctx context.Context, cfg ingestionLoopConfig) error {
 			cfg.Registry.PublishHandle(next, nextDB)
 			cfg.Boundary.Publish()
 
-			// Boundary observability (the woken tick reports the freeze/discard/prune).
-			metrics.ChunkBoundary()
+			// Count the hot DBs here, not only at the end of the lifecycle run:
+			// the completed chunk's DB stays until that run deletes it, so a run
+			// that hangs must show as a count that does not come back down.
+			if herr := cfg.Catalog.PublishHotChunkCount(metrics.LiveHotChunks); herr != nil {
+				cfg.Logger.WithError(herr).Warn("read hot chunk keys at chunk boundary; hot-chunk gauge not updated")
+			}
 			cfg.Logger.WithField("closed_chunk", closed.String()).
 				WithField("next_chunk", next.String()).
 				WithField("last_ledger", seq).

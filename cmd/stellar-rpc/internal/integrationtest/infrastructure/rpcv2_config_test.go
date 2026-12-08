@@ -20,8 +20,8 @@ func TestRPCv2ConfigParsesStrict(t *testing.T) {
 
 	sampleCfg.Backfill.DataStore = config.DataStoreConfig{}
 	enableDebug := true
-	sampleCfg.Service.Preflight.EnableDebug = &enableDebug
-	sampleCfg.Logging.Level = daemonLogLevel
+	sampleCfg.Service.Methods.SimulateTransaction.EnableDebug = &enableDebug
+	sampleCfg.Log.Level = daemonLogLevel
 
 	assert.Equal(t, sampleCfg.WithDefaults(), testCfg.WithDefaults())
 }

@@ -23,7 +23,7 @@ type ExecConfig struct {
 	Catalog *catalog.Catalog
 	Logger  *supportlog.Entry
 
-	// Metrics is the daemon's phase sink (distinct from Process.Sink); nil ⇒ NopMetrics.
+	// Metrics is the daemon's control-plane sink (distinct from Process.Sink); nil ⇒ NopMetrics.
 	Metrics observability.Metrics
 
 	Process ProcessConfig
@@ -150,7 +150,7 @@ func executePlan(ctx context.Context, plan Plan, cfg ExecConfig) error {
 			defer releaseSlot(slots)
 			prog.chunkStarted()
 			defer prog.chunkEnded()
-			if err := withRetries(gctx, cfg, cfg.notifyRetry("chunk", cb.Chunk.String()), func() error {
+			if err := withRetries(gctx, cfg, cfg.notifyRetry(observability.TaskChunk, cb.Chunk.String()), func() error {
 				return runChunk(gctx, cb)
 			}); err != nil {
 				// Leave done[cb.Chunk] open: dependents unblock via <-gctx.Done().
@@ -177,14 +177,12 @@ func executePlan(ctx context.Context, plan Plan, cfg ExecConfig) error {
 			// Report once the slot is held, so the line means "running" rather
 			// than "queued behind every remaining chunk build".
 			prog.indexStarted(b)
-			// Time the rebuild on completion (failure duration is signal too).
 			start := time.Now()
-			err := withRetries(gctx, cfg, cfg.notifyRetry("txhash index", b.Index.String()), func() error {
+			err := withRetries(gctx, cfg, cfg.notifyRetry(observability.TaskTxHashIndex, b.Index.String()), func() error {
 				return runIndex(gctx, b)
 			})
-			dur := time.Since(start)
-			cfg.metrics().Rebuild(dur)
-			prog.indexBuilt(b, dur, err)
+			// The log has the whole duration, retries and waits included.
+			prog.indexBuilt(b, time.Since(start), err)
 			return err
 		})
 	}
@@ -232,7 +230,7 @@ func withRetries(ctx context.Context, cfg ExecConfig, notify backoff.Notify, fn 
 // notifyRetry builds the per-attempt reporter for one task.
 func (cfg ExecConfig) notifyRetry(kind, id string) backoff.Notify {
 	return func(err error, wait time.Duration) {
-		cfg.metrics().BackfillRetry()
+		cfg.metrics().TaskRetry(kind)
 		cfg.Logger.WithFields(supportlog.F{
 			"task":        kind,
 			"id":          id,

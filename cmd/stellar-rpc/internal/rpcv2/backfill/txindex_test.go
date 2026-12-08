@@ -4,9 +4,10 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
+	"errors"
 	"os"
 	"path/filepath"
-	"sort"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -48,30 +49,32 @@ func hashAt(tag uint64) [32]byte {
 	return sha256.Sum256(seed[:])
 }
 
+// chunkBin is what chunkID's .bin records, from the secret and payload base
+// the backfill derives for the chunk.
+func chunkBin(cat *catalog.Catalog, chunkID chunk.ID) txhash.ColdBin {
+	ic := ingestConfigFor(catalog.NewArtifactSet(geometry.KindTxHash), chunkID, ProcessConfig{Catalog: cat})
+	return txhash.ColdBin{
+		Secret: [stores.SecretLen]byte(ic.TxhashSecret), Base: ic.TxhashPayloadBase, Chunk: chunkID,
+	}
+}
+
 // freezeChunkBin writes a real sorted .bin for chunkID holding entries, fsyncs
 // it, and flips chunk:{c}:txhash to "frozen" through the one-write protocol —
 // the exact state buildTxhashIndex's precondition demands. Each entry's seq must
 // fall in the chunk's ledger range; the helper assigns seqs the caller chose.
-// Returns the entries (so the test can later assert each resolves to its seq).
 func freezeChunkBin(t *testing.T, cat *catalog.Catalog, chunkID chunk.ID, entries []txEntry) {
 	t.Helper()
 
-	secret := chunkSecret(cat, chunkID)
+	bin := chunkBin(cat, chunkID)
 	cold := make([]txhash.ColdEntry, len(entries))
 	for i, e := range entries {
-		require.GreaterOrEqual(t, e.seq, chunkID.FirstLedger(), "seq in chunk range")
-		require.LessOrEqual(t, e.seq, chunkID.LastLedger(), "seq in chunk range")
-		cold[i] = txhash.ColdEntry{Key: stores.BlindKey(secret, e.hash[:txhash.ColdKeySize]), Seq: e.seq}
+		cold[i] = txhash.ColdEntry{Key: txhash.RoutingKey(bin.Secret, e.hash), Seq: e.seq}
 	}
-	// WriteColdBin writes entries verbatim; they must be sorted lex by (keyed) key.
-	sort.Slice(cold, func(i, j int) bool {
-		return string(cold[i].Key[:]) < string(cold[j].Key[:])
-	})
 
 	path := cat.Layout().TxHashBinPath(chunkID)
 	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
 	require.NoError(t, cat.MarkChunkFreezing(chunkID, geometry.KindTxHash))
-	require.NoError(t, txhash.WriteColdBin(path, secret, cold))
+	rpcv2test.WriteColdBin(t, path, bin, cold)
 	require.NoError(t, durable.BarrierNewFile(path))
 	require.NoError(t, cat.FlipChunkFrozen(chunkID, geometry.KindTxHash))
 }
@@ -89,7 +92,8 @@ func assertCoverageQueryable(t *testing.T, cat *catalog.Catalog, want []txEntry)
 	require.NoError(t, err)
 	require.True(t, ok, "window 0 must have a frozen coverage")
 
-	reader, err := txhash.OpenColdReader(cat.Layout().TxHashIndexFilePath(frozen))
+	reader, err := txhash.OpenColdReader(cat.Layout().TxHashIndexFilePath(frozen),
+		cat.TxHashIndexLayout().ColdMetadata(cat.Secret(), frozen))
 	require.NoError(t, err)
 	defer func() { _ = reader.Close() }()
 
@@ -183,6 +187,16 @@ func TestBuildTxhashIndex_AllEmptyWindowFreezes(t *testing.T) {
 	require.FileExists(t, cat.Layout().TxHashIndexFilePath(frozen))
 }
 
+func TestBuildTxhashIndex_YieldErrorFailsTheBuild(t *testing.T) {
+	cat, _ := smallTxHashIndexCatalog(t, 4)
+	cfg := testBuildConfig(cat)
+	errYield := errors.New("yield")
+	cfg.Yield = func(context.Context) error { return errYield }
+	freezeChunkBin(t, cat, 0, []txEntry{{hashAt(1), seqIn(0, 5)}})
+
+	require.ErrorIs(t, buildTxhashIndex(context.Background(), 0, 0, 0, cfg), errYield)
+}
+
 // ---------------------------------------------------------------------------
 // Rolling case: hi advances by one each boundary; the predecessor is demoted
 // (NOT swept — its .idx waits out the grace period); exactly one frozen
@@ -210,6 +224,8 @@ func TestBuildThenSweep_RollingPredecessorDemotedNotSwept(t *testing.T) {
 		require.True(t, ok)
 		require.Equal(t, chunk.ID(0), frozen.Lo)
 		require.Equal(t, hi, frozen.Hi)
+		require.True(t, strings.HasPrefix(cat.Layout().TxHashIndexFilePath(frozen), cat.Layout().TxHashIndexRoot()),
+			"a window still filling keeps its index under the txhash index root")
 
 		// The predecessors linger as "pruning" debris: the old .idx is
 		// query-visible, so its deletion waits for a lifecycle run's grace-
@@ -253,8 +269,6 @@ func TestBuildThenSweep_RollingPredecessorDemotedNotSwept(t *testing.T) {
 func TestBuildThenSweep_TerminalDemotesAndSweepsAllInputs(t *testing.T) {
 	cat, _ := smallTxHashIndexCatalog(t, 4) // window 0 = chunks [0,3]
 	cfg := testBuildConfig(cat)
-	rec := newRecordingMetrics()
-	cfg.Metrics = rec
 
 	var all []txEntry
 	for c := chunk.ID(0); c <= 3; c++ {
@@ -269,16 +283,14 @@ func TestBuildThenSweep_TerminalDemotesAndSweepsAllInputs(t *testing.T) {
 	// Terminal build [0,3]: hi == window-last 3.
 	require.NoError(t, buildThenSweep(context.Background(), IndexBuild{Index: 0, Lo: 0, Hi: 3}, cfg))
 
-	// The eager sweep reports one Prune covering the 4 demoted .bin inputs.
-	require.Len(t, rec.prune, 1)
-	require.Equal(t, 4, rec.prune[0].count)
-
 	// Frozen full-window coverage.
 	frozen, ok, err := cat.FrozenTxHashIndex(0)
 	require.NoError(t, err)
 	require.True(t, ok)
 	require.True(t, cat.TxHashIndexLayout().IsTerminalCoverage(frozen))
 	require.Equal(t, chunk.ID(3), frozen.Hi)
+	require.True(t, strings.HasPrefix(cat.Layout().TxHashIndexFilePath(frozen), cat.Layout().TxHashIndexRoot()),
+		"a terminal index is a cold artifact")
 
 	// Every in-window txhash key was demoted AND swept: key absent => .bin gone.
 	for c := chunk.ID(0); c <= 3; c++ {
@@ -305,6 +317,8 @@ func TestBuildThenSweep_TerminalDemotesAndSweepsAllInputs(t *testing.T) {
 func TestBuildTxhashIndex_SkipsWhenCoverageAlreadyFrozen(t *testing.T) {
 	cat, _ := rpcv2test.OpenTestCatalog(t, 4)
 	cfg := testBuildConfig(cat)
+	rec := newRecordingMetrics()
+	cfg.Metrics = rec
 
 	e := txEntry{hashAt(300), seqIn(0, 3)}
 	freezeChunkBin(t, cat, 0, []txEntry{e})
@@ -335,6 +349,7 @@ func TestBuildTxhashIndex_SkipsWhenCoverageAlreadyFrozen(t *testing.T) {
 	after, err := os.Stat(idxPath)
 	require.NoError(t, err)
 	require.Equal(t, before.ModTime(), after.ModTime(), "skipped build must not rewrite the .idx")
+	require.Len(t, rec.rebuild, 1, "the build reports its time once; the skip reports none")
 
 	// Still exactly one frozen coverage.
 	keys, err := cat.TxHashIndexKeys(0)
@@ -351,6 +366,8 @@ func TestBuildTxhashIndex_SkipsWhenCoverageAlreadyFrozen(t *testing.T) {
 func TestBuildTxhashIndex_PreconditionFailsLoudly(t *testing.T) {
 	cat, _ := smallTxHashIndexCatalog(t, 4)
 	cfg := testBuildConfig(cat)
+	rec := newRecordingMetrics()
+	cfg.Metrics = rec
 
 	// Chunk 0 frozen, chunk 1 absent (never produced).
 	freezeChunkBin(t, cat, 0, []txEntry{{hashAt(400), seqIn(0, 1)}})
@@ -371,6 +388,7 @@ func TestBuildTxhashIndex_PreconditionFailsLoudly(t *testing.T) {
 	err = buildTxhashIndex(context.Background(), 0, 0, 1, cfg)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "precondition violated")
+	require.Empty(t, rec.rebuild, "a failed build reports no time")
 }
 
 // ---------------------------------------------------------------------------
@@ -462,7 +480,8 @@ func TestBuildCrashMatrix_AfterCommitBeforeSweep(t *testing.T) {
 	}
 	// A predecessor [0,2] so the commit has a coverage to demote too.
 	require.NoError(t, buildThenSweep(context.Background(), IndexBuild{Index: 0, Lo: 0, Hi: 2}, cfg))
-	predPath := cat.Layout().TxHashIndexFilePath(geometry.TxHashIndexCoverage{Index: 0, Lo: 0, Hi: 2})
+	pred := geometry.TxHashIndexCoverage{Index: 0, Lo: 0, Hi: 2, Key: geometry.TxHashIndexKey(0, 0, 2)}
+	predPath := cat.Layout().TxHashIndexFilePath(pred)
 
 	// Reconstruct the "crash after commit, before the eager sweep" of the terminal
 	// build [0,3]: buildTxhashIndex commits WITHOUT sweeping (the sweep is
@@ -481,7 +500,7 @@ func TestBuildCrashMatrix_AfterCommitBeforeSweep(t *testing.T) {
 	for _, k := range keys {
 		states[k.Key] = k.State
 	}
-	require.Equal(t, geometry.StatePruning, states[geometry.TxHashIndexKey(0, 0, 2)], "predecessor demoted, not yet swept")
+	require.Equal(t, geometry.StatePruning, states[pred.Key], "predecessor demoted, not yet swept")
 	for c := chunk.ID(0); c <= 3; c++ {
 		s, serr := cat.State(c, geometry.KindTxHash)
 		require.NoError(t, serr)
@@ -513,7 +532,13 @@ func TestBuildCrashMatrix_AfterCommitBeforeSweep(t *testing.T) {
 		states[k.Key] = k.State
 	}
 	require.Equal(t, geometry.StateFrozen, states[geometry.TxHashIndexKey(0, 0, 3)])
-	require.Equal(t, geometry.StatePruning, states[geometry.TxHashIndexKey(0, 0, 2)])
+	require.Equal(t, geometry.StatePruning, states[pred.Key])
+
+	// The lifecycle's destroy takes the predecessor's file; the terminal index
+	// beside it in the window's directory stays.
+	require.NoError(t, cat.DestroyTxHashIndexKey(pred))
+	require.NoFileExists(t, predPath)
+	require.FileExists(t, cat.Layout().TxHashIndexFilePath(frozen))
 }
 
 // Row "mid-sweep": a "pruning" key whose durable unlink completed but whose key
