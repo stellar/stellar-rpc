@@ -25,7 +25,7 @@ require (
 	github.com/sirupsen/logrus v1.9.3
 	github.com/spf13/cobra v1.7.0
 	github.com/spf13/pflag v1.0.5
-	github.com/stellar/go-stellar-sdk v0.9.1-0.20261208001747-f78e8ce305df
+	github.com/stellar/go-stellar-sdk v0.9.1-0.20261208160329-8b59a3507b69
 	github.com/stellar/streamhash v0.1.1-0.20261127064505-ddc126a36a49
 	github.com/stretchr/testify v1.12.1
 )
