@@ -181,11 +181,7 @@ func checkoutBaseline(ctx context.Context, dir, repo, ref string) (string, error
 			return "", fmt.Errorf("git %s: %w", strings.Join(args, " "), err)
 		}
 	}
-	out, err := exec.CommandContext(ctx, "git", "-C", dir, "rev-parse", "HEAD").Output()
-	if err != nil {
-		return "", fmt.Errorf("git rev-parse: %w", err)
-	}
-	return strings.TrimSpace(string(out)), nil
+	return harness.Output(ctx, nil, "git", "-C", dir, "rev-parse", "HEAD")
 }
 
 // runSuite runs every benchmark of pkgs in dir except benchDenylist.

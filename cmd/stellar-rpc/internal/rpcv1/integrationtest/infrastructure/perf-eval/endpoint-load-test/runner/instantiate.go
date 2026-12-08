@@ -1,14 +1,11 @@
 package main
 
 import (
-	"bytes"
 	"cmp"
 	"context"
 	_ "embed"
 	"fmt"
-	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -148,12 +145,12 @@ func fetchBlaster(ctx context.Context, dir, image, region string) (string, strin
 		return "", "", err
 	}
 
-	token, err := output(ctx, nil, "aws", "ecr", "get-login-password", "--region", region)
+	token, err := harness.Output(ctx, nil, "aws", "ecr", "get-login-password", "--region", region)
 	if err != nil {
 		return "", "", fmt.Errorf("fetching ECR login token: %w", err)
 	}
 	registry, _, _ := strings.Cut(image, "/")
-	if _, err := output(ctx, strings.NewReader(token), "docker", "login",
+	if _, err := harness.Output(ctx, strings.NewReader(token), "docker", "login",
 		"--username", "AWS", "--password-stdin", registry); err != nil {
 		return "", "", fmt.Errorf("logging in to %s: %w", registry, err)
 	}
@@ -161,7 +158,7 @@ func fetchBlaster(ctx context.Context, dir, image, region string) (string, strin
 		return "", "", fmt.Errorf("pulling blaster image: %w", err)
 	}
 
-	sha, err := output(ctx, nil, "docker", "inspect", "--format",
+	sha, err := harness.Output(ctx, nil, "docker", "inspect", "--format",
 		`{{ index .Config.Labels "org.opencontainers.image.revision" }}`, image)
 	if err != nil {
 		return "", "", fmt.Errorf("reading blaster image revision: %w", err)
@@ -170,31 +167,17 @@ func fetchBlaster(ctx context.Context, dir, image, region string) (string, strin
 		return "", "", fmt.Errorf("blaster image %s has no revision label", image)
 	}
 
-	container, err := output(ctx, nil, "docker", "create", image)
+	container, err := harness.Output(ctx, nil, "docker", "create", image)
 	if err != nil {
 		return "", "", fmt.Errorf("creating blaster container: %w", err)
 	}
-	defer func() { _, _ = output(context.WithoutCancel(ctx), nil, "docker", "rm", container) }()
+	defer func() { _, _ = harness.Output(context.WithoutCancel(ctx), nil, "docker", "rm", container) }()
 	bin := filepath.Join(dir, "stellar-rpc-blaster")
-	if _, err := output(ctx, nil, "docker", "cp", container+":"+blasterImageBin, bin); err != nil {
+	if _, err := harness.Output(ctx, nil, "docker", "cp", container+":"+blasterImageBin, bin); err != nil {
 		return "", "", fmt.Errorf("copying blaster binary out of the image: %w", err)
 	}
 	logger.Infof("stellar-rpc-blaster at %s", sha)
 	return bin, sha, nil
-}
-
-// output runs name with stdin and returns its trimmed stdout; a failure's error
-// carries its stderr.
-func output(ctx context.Context, stdin io.Reader, name string, args ...string) (string, error) {
-	cmd := exec.CommandContext(ctx, name, args...)
-	cmd.Stdin = stdin
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	out, err := cmd.Output()
-	if err != nil {
-		return "", fmt.Errorf("%s %s: %w: %s", name, args[0], err, strings.TrimSpace(stderr.String()))
-	}
-	return strings.TrimSpace(string(out)), nil
 }
 
 // blastCall parameterizes one serial blaster sweep.
