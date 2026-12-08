@@ -1,9 +1,9 @@
 # =============================================================================
-# stellar-rpc rpcv2 sample configuration
+# stellar-rpc sample configuration for --storage-engine=tiered
 # =============================================================================
 #
-#   stellar-rpc --storage-engine=tiered --config-path rpc-v2.toml
-#   stellar-rpc --storage-engine=tiered --config-path rpc-v2.toml --print-runtime-config
+#   stellar-rpc --storage-engine=tiered --config-path new-rpc-config.toml
+#   stellar-rpc --storage-engine=tiered --config-path new-rpc-config.toml --print-runtime-config
 #
 # The second form prints the resolved configuration (this file, then flags,
 # then defaults) and exits.
@@ -11,10 +11,10 @@
 # Unknown keys are a startup error.
 #
 # Every key can also be set with a flag named after its TOML path, such as
-# --service.methods.getLedgers.queue_limit=500. rpcv2 reads two environment
-# variables, STELLAR_RPC_STORAGE_ENGINE and STELLAR_RPC_CONFIG_PATH, and no
-# other. A flag overrides this file, but a more specific setting always
-# wins: --service.methods.queue_limit does not override a queue_limit set in a
+# --service.methods.getLedgers.queue_limit=500. Only two environment variables
+# are read: STELLAR_RPC_STORAGE_ENGINE and STELLAR_RPC_CONFIG_PATH. A flag
+# overrides this file, but a more specific setting always wins:
+# --service.methods.queue_limit does not override a queue_limit set in a
 # method's own table. A map flag such as
 # --backfill.datastore.params=region=us-east-1 sets one entry, and a list flag
 # replaces the whole list.
@@ -38,7 +38,7 @@
 [storage]
 # Required. The stores below and captive core's working directory default to
 # directories under it.
-data_path = "/var/stellar/rpc-v2"
+data_path = "/var/stellar/rpc"
 # Per-store paths, for putting stores on different disks. Relative paths
 # resolve against the working directory, and two stores cannot share a path.
 # Every ledger commit waits on an fsync in hot_wal, so put hot_wal and the
@@ -159,7 +159,8 @@ max_total_response_bytes = "4GiB"           # responses held before they are wri
 #max_limit = 10000
 #default_limit = 100
 
-# queryEvents is new in v2, and its max_limit cannot exceed 1000.
+# queryEvents is only served by the tiered engine, and its max_limit cannot
+# exceed 1000.
 # term_budget caps the index terms one request may use: each distinct contract
 # ID, event type, or topic value in a given position counts once. Requests
 # over it fail with invalid_params.

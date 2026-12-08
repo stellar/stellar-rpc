@@ -14,13 +14,13 @@ import (
 )
 
 func TestSampleConfig_ParsesStrict(t *testing.T) {
-	data, err := os.ReadFile("rpc-v2-sample-config.toml")
+	data, err := os.ReadFile("rpc-sample-config.toml")
 	require.NoError(t, err)
 
 	cfg, err := config.ParseConfig(data)
 	require.NoError(t, err)
 
-	assert.Equal(t, "/var/stellar/rpc-v2", cfg.Storage.DataPath)
+	assert.Equal(t, "/var/stellar/rpc", cfg.Storage.DataPath)
 	assert.Equal(t, config.DefaultEndpoint, cfg.Service.Endpoint)
 	assert.Equal(t, "GCS", cfg.Backfill.DataStore.Type)
 	assert.Equal(t, "/etc/stellar/captive-core.toml", cfg.CaptiveCore.ConfigPath)
@@ -70,7 +70,7 @@ func TestSampleConfig_ListsEverySchemaKey(t *testing.T) {
 // no space after #, unlike prose comments) into a live key.
 func uncommentedSample(t *testing.T) []byte {
 	t.Helper()
-	data, err := os.ReadFile("rpc-v2-sample-config.toml")
+	data, err := os.ReadFile("rpc-sample-config.toml")
 	require.NoError(t, err)
 
 	uncommented := regexp.MustCompile(`(?m)^#([a-z_]+ = )`).ReplaceAll(data, []byte("$1"))
