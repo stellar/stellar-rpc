@@ -6,6 +6,8 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/linxGnu/grocksdb"
@@ -120,6 +122,23 @@ func TestConfig_DBWideTuningStaysShared(t *testing.T) {
 	assert.Equal(t, 10_000, tuning.MaxOpenFiles)
 	assert.Equal(t, 1, tuning.BytesPerSyncMB)
 	assert.Equal(t, 1, tuning.WALBytesPerSyncMB)
+}
+
+func TestOpen_SetsBottommostFileCompactionDelayOnEveryCF(t *testing.T) {
+	dirs := tempDirs(t)
+	db, err := Open(dirs, chunk.ID(0), testSecrets{}, silentLogger())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+
+	// RocksDB writes an OPTIONS file after each change; the newest holds them all.
+	files, err := filepath.Glob(filepath.Join(dirs.DB, "OPTIONS-*"))
+	require.NoError(t, err)
+	require.NotEmpty(t, files)
+	options, err := os.ReadFile(slices.Max(files))
+	require.NoError(t, err)
+	cfs := strings.Count(string(options), "[CFOptions ")
+	require.GreaterOrEqual(t, cfs, len(ColumnFamilies()))
+	assert.Equal(t, cfs, strings.Count(string(options), "bottommost_file_compaction_delay=4294967295"))
 }
 
 func TestOpen_ValidatesInputs(t *testing.T) {

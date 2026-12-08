@@ -58,7 +58,7 @@ type Config struct {
 	// be the registry the daemon's metrics endpoint serves.
 	Registry *prometheus.Registry
 
-	// Namespace prefixes those collectors' names; empty ⇒ host.PrometheusNamespace.
+	// Namespace prefixes those collectors' names; empty ⇒ host.StellarPrometheusNamespace.
 	Namespace string
 
 	// Logger is optional; it only records whether the version lookup worked.
@@ -96,7 +96,7 @@ func New(ctx context.Context, cfg Config) (*Daemon, error) {
 
 	namespace := cfg.Namespace
 	if namespace == "" {
-		namespace = host.PrometheusNamespace
+		namespace = host.StellarPrometheusNamespace
 	}
 
 	// One http.Client per server. This is not connection-pool isolation: both

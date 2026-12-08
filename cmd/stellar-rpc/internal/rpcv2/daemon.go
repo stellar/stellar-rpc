@@ -263,7 +263,7 @@ func runDaemonWith(ctx context.Context, configPath string, opts daemonOptions) e
 	// ONE registry, built after the validateConfig gate (it registers Prometheus
 	// collectors). The admin server's /metrics serves it.
 	registry := prometheus.NewRegistry()
-	host.RegisterProcessMetrics(registry, logger)
+	host.RegisterProcessMetrics(registry, logger, host.StellarPrometheusNamespace)
 	metrics, sink := buildSinks(opts, registry)
 
 	// --- Captive-core state access for the three endpoints that need it, plus
@@ -276,7 +276,7 @@ func runDaemonWith(ctx context.Context, configPath string, opts daemonOptions) e
 		RequestTimeout:        deref(cfg.CaptiveCore.Timeout),
 		StellarCoreBinaryPath: core.binaryPath,
 		Registry:              registry,
-		Namespace:             host.PrometheusNamespace,
+		Namespace:             host.StellarPrometheusNamespace,
 		Logger:                logger,
 	})
 	if err != nil {
