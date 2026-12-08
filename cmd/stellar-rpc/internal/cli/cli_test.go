@@ -304,12 +304,12 @@ func TestHelpShowsOneMode(t *testing.T) {
 func TestVersionNamesTheMode(t *testing.T) {
 	f := &fakeEntry{}
 	require.Equal(t, 0, f.run([]string{versionUse}, nil), f.stderr.String())
-	assert.Contains(t, f.stdout.String(), "mode: rpcv1")
+	assert.Contains(t, f.stdout.String(), "storage engine: legacy")
 	assert.Contains(t, f.stdout.String(), enableFlag)
 
 	f = &fakeEntry{}
 	require.Equal(t, 0, f.run([]string{enableFlag, versionUse}, nil), f.stderr.String())
-	assert.Contains(t, f.stdout.String(), "mode: rpcv2")
+	assert.Contains(t, f.stdout.String(), "storage engine: tiered")
 	assert.Contains(t, f.stdout.String(), legacyFlag)
 }
 

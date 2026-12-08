@@ -26,6 +26,14 @@ func (m Mode) String() string {
 	}
 }
 
+// engine is the --storage-engine value that selects m.
+func (m Mode) engine() string {
+	if m == ModeRPCv2 {
+		return EngineTiered
+	}
+	return EngineLegacy
+}
+
 // howToSwitch tells an operator how to select the other mode.
 func (m Mode) howToSwitch() string {
 	if m == ModeRPCv2 {

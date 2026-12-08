@@ -99,11 +99,7 @@ func (e *Entry) rootCommand(mode Mode, runErr *error) (*cobra.Command, error) {
 	// SelectMode already read this flag from the raw arguments. It is
 	// registered here so cobra accepts it and --help lists it.
 	flags := root.PersistentFlags()
-	engine := EngineLegacy
-	if mode == ModeRPCv2 {
-		engine = EngineTiered
-	}
-	flags.String(StorageEngineFlag, engine,
+	flags.String(StorageEngineFlag, mode.engine(),
 		EngineLegacy+" (the default) or "+EngineTiered+", the full-history daemon ("+StorageEngineEnv+")")
 	root.AddCommand(e.versionCommand(mode))
 	return root, nil
@@ -112,7 +108,12 @@ func (e *Entry) rootCommand(mode Mode, runErr *error) (*cobra.Command, error) {
 func (e *Entry) versionCommand(mode Mode) *cobra.Command {
 	cmd := version.NewCommand()
 	cmd.PostRun = func(cmd *cobra.Command, _ []string) {
-		fmt.Fprintf(cmd.OutOrStdout(), "mode: %s%s\n", mode, " ("+mode.howToSwitch()+")")
+		other := ModeRPCv2
+		if mode == ModeRPCv2 {
+			other = ModeRPCv1
+		}
+		fmt.Fprintf(cmd.OutOrStdout(), "storage engine: %s (pass --%s=%s to switch)\n",
+			mode.engine(), StorageEngineFlag, other.engine())
 	}
 	return cmd
 }

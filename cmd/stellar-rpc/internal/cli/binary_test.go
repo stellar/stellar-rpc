@@ -70,16 +70,16 @@ func TestBinaryVersion(t *testing.T) {
 	code, out := runBinary(t, nil, "version")
 	assert.Equal(t, 0, code, out)
 	assert.True(t, strings.HasPrefix(out, "stellar-rpc "), out)
-	assert.Contains(t, out, "mode: rpcv1")
+	assert.Contains(t, out, "storage engine: legacy (pass --storage-engine=tiered to switch)")
 
 	code, out = runBinary(t, nil, "--storage-engine=tiered", "version")
 	assert.Equal(t, 0, code, out)
 	assert.True(t, strings.HasPrefix(out, "stellar-rpc "), out)
-	assert.Contains(t, out, "mode: rpcv2")
+	assert.Contains(t, out, "storage engine: tiered (pass --storage-engine=legacy to switch)")
 
 	code, out = runBinary(t, []string{StorageEngineEnv + "=tiered"}, "version")
 	assert.Equal(t, 0, code, out)
-	assert.Contains(t, out, "mode: rpcv2")
+	assert.Contains(t, out, "storage engine: tiered (pass --storage-engine=legacy to switch)")
 }
 
 func TestBinaryHelp(t *testing.T) {
