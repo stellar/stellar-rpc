@@ -449,7 +449,7 @@ func createHTTPHandler(logger *supportlog.Entry, jsonRPCHandler *rpcv1.Handler) 
 
 func (d *Daemon) setupAdminServer(cfg *config.Config) {
 	var err error
-	adminMux := jsonrpc.NewAdminMux(d.logger, d.metricsRegistry)
+	adminMux := jsonrpc.NewAdminMux(d.logger, host.AliasStellarNamespace(d.metricsRegistry))
 	var listenConfig net.ListenConfig
 	d.adminListener, err = listenConfig.Listen(context.Background(), "tcp", cfg.AdminEndpoint)
 	if err != nil {
