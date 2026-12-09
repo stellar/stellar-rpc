@@ -10,6 +10,8 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/stellar/go-stellar-sdk/xdr"
+
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/chunk"
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/rocksdb"
 )
@@ -39,6 +41,13 @@ func buildFreezeFixtureSealing(
 	t *testing.T, chunkID chunk.ID, total, ledgerEvents int, blockLastSeal bool, dataLedgers int,
 ) *freezeFixture {
 	t.Helper()
+	return ingestFreezeFixture(t, chunkID, freezeLedgers(t, total, ledgerEvents), blockLastSeal, dataLedgers)
+}
+
+// freezeLedgers cuts a corpus of total events into ledgers of ledgerEvents
+// events, the last ledger taking the remainder.
+func freezeLedgers(t *testing.T, total, ledgerEvents int) [][]Payload {
+	t.Helper()
 	corpus := newDiffCorpus(t, rand.New(rand.NewSource(int64(total))), newDiffVocab(t), total)
 	var ledgers [][]Payload
 	for from := 0; from < total; from += ledgerEvents {
@@ -61,6 +70,15 @@ func buildFreezeFixtureSealing(
 		ledgers = append(ledgers, payloads)
 		from = to - ledgerEvents
 	}
+	return ledgers
+}
+
+// ingestFreezeFixture ingests a complete chunk ending in ledgers, with data
+// windows of dataLedgers ledgers and blockLastSeal as in buildFreezeFixture.
+func ingestFreezeFixture(
+	t *testing.T, chunkID chunk.ID, ledgers [][]Payload, blockLastSeal bool, dataLedgers int,
+) *freezeFixture {
+	t.Helper()
 	empty := int(chunk.LedgersPerChunk) - len(ledgers)
 	first := chunkID.FirstLedger() + uint32(empty)
 
@@ -260,4 +278,52 @@ func testTail(raw *rocksdb.Store) func(from uint32) ([]LedgerEvents, error) {
 	return func(from uint32) ([]LedgerEvents, error) {
 		return testLedgerEvents(raw, from, MarshalLedgerEvents)
 	}
+}
+
+// TestFreezeColdFromStore_KeepsInnerTxHash tests that the freeze keeps each
+// event's inner transaction hash on both the raw-copy and the decode path.
+func TestFreezeColdFromStore_KeepsInnerTxHash(t *testing.T) {
+	const chunkID = chunk.ID(7)
+	ledgers := freezeLedgers(t, hotSlabEvents+1234, 9000)
+	var id int
+	for _, payloads := range ledgers {
+		for j := range payloads {
+			if id%2 == 0 {
+				payloads[j].InnerTxHash = xdr.Hash{0xfb, byte(id), byte(id >> 8), byte(id >> 16)}
+			}
+			id++
+		}
+	}
+	// Short data windows seal DataCF rows, which the freeze copies raw.
+	f := ingestFreezeFixture(t, chunkID, ledgers, false, 3)
+	raw := f.openReadOnly(t)
+	slabs, sealed, err := sealedCounts(raw, uint32(f.total()))
+	require.NoError(t, err)
+	indexFrom := slabs << indexSlabShift
+	t.Logf("sealed DataCF events %d, decode from event %d, total %d", sealed, indexFrom, f.total())
+	require.Positive(t, sealed, "no event is a sealed DataCF row")
+	require.Less(t, indexFrom, uint32(f.total()), "no event is decoded")
+	require.Positive(t, indexFrom, "every event is decoded")
+
+	dirs := freezeDirs(t)
+	n, err := FreezeColdFromStore(context.Background(), chunkID, raw, testTail(raw),
+		dirs, ColdIndexSecret(testCatalogSecret[:], chunkID), ColdWriterOptions{})
+	require.NoError(t, err)
+	require.Equal(t, uint32(f.total()), n)
+	cr, err := OpenColdReader(chunkID, dirs, ColdReaderOptions{})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = cr.Close() })
+
+	var want []Payload
+	for _, payloads := range f.ledgers {
+		want = append(want, payloads...)
+	}
+	var i uint32
+	for p, err := range cr.FetchRange(context.Background(), 0, n) {
+		require.NoError(t, err)
+		require.Equal(t, want[i].TxHash, p.TxHash, "event %d", i)
+		require.Equal(t, want[i].InnerTxHash, p.InnerTxHash, "event %d", i)
+		i++
+	}
+	require.Equal(t, n, i)
 }

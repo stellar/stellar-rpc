@@ -7,11 +7,11 @@
 // time. Backfill writers use the same format. Choosing one format
 // here means no re-serialization happens anywhere downstream.
 //
-// Format (version 0x01):
+// Format:
 //
 //	offset  size  field
-//	0       1     version            (0x01)
-//	1       32    txHash             (xdr.Hash)
+//	0       1     flags              (bit 0 = innerTxHash present)
+//	1       32    txHash             (xdr.Hash; the fee-bump hash if bit 0 is set)
 //	33      4     ledgerSequence     (uint32 BE)
 //	37      4     txIdx              (uint32 BE)
 //	41      4     opIdx              (uint32 BE; MaxUint32 = -1 sentinel)
@@ -19,6 +19,11 @@
 //	53      4     eventIdx           (uint32 BE)
 //	57      4     contractEventLen N (uint32 BE)
 //	61      N     contractEvent      (xdr.ContractEvent.MarshalBinary)
+//	61+N    32    innerTxHash        (xdr.Hash; present only if bit 0 is set)
+//
+// Optional fields follow contractEvent in flag-bit order, so the fixed
+// header is the same for every event. The writer sets bit 0 exactly when the
+// inner hash is non-zero.
 //
 // eventIdx is the per-event index within its (ledger, txIdx, opIdx) cursor
 // group: an operation event's position within its operation, and a V4 stage
@@ -33,16 +38,15 @@
 // order, every (txIdx, opIdx) group is contiguous in stream order, so eventIdx
 // could be reconstructed positionally at read time. It is stored explicitly
 // anyway: that keeps the public ID format byte-stable without a payload
-// version bump and reingestion of already-frozen cold chunks if the cursor
+// format change and reingestion of already-frozen cold chunks if the cursor
 // scheme is ever changed (the field can simply be ignored). See
 // stellar/stellar-rpc#779.
 //
-// The leading version byte exists so that already-frozen Chunks remain
-// readable when the metadata schema evolves. Unmarshal additionally requires a
-// record's declared ContractEvent length to consume every remaining byte:
-// records are stored and read back whole, so any slack means the bytes were
-// not written by this layout, and the mismatch fails loudly rather than
-// silently aliasing the wrong event slice.
+// Unmarshal rejects a flags byte with an unknown bit set, and requires a
+// record's declared ContractEvent length and its optional fields to consume
+// every remaining byte: records are stored and read back whole, so any slack
+// means the bytes were not written by this layout, and the mismatch fails
+// loudly rather than silently aliasing the wrong event slice.
 
 package event
 
@@ -50,15 +54,20 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/stellar/go-stellar-sdk/xdr"
 )
 
-// PayloadVersion is the current event payload format version.
-const PayloadVersion byte = 0x01
+const (
+	// flagInnerTxHash marks a payload whose innerTxHash follows contractEvent.
+	flagInnerTxHash byte = 1 << 0
+	// knownPayloadFlags is the set of flag bits this build can decode.
+	knownPayloadFlags = flagInnerTxHash
+)
 
 const (
-	versionLen        = 1
+	flagsLen          = 1
 	txHashLen         = 32
 	ledgerSeqLen      = 4
 	txIdxLen          = 4
@@ -69,24 +78,24 @@ const (
 
 	// headerLen is the size of the fixed-width prefix that precedes
 	// the variable-length ContractEvent XDR bytes.
-	headerLen = versionLen + txHashLen + ledgerSeqLen + txIdxLen + opIdxLen +
+	headerLen = flagsLen + txHashLen + ledgerSeqLen + txIdxLen + opIdxLen +
 		ledgerClosedAtLen + eventIdxLen + contractEventLen
 )
 
-// ErrUnknownPayloadVersion is returned by Unmarshal when the leading
-// version byte is not recognized by this binary.
-var ErrUnknownPayloadVersion = errors.New("events: unknown format version")
+// ErrUnknownPayloadFlags is returned by Unmarshal when the flags byte has a
+// bit this build does not know.
+var ErrUnknownPayloadFlags = errors.New("events: unknown payload flags")
 
 // ErrShortPayloadBuffer is returned when the encoded payload is shorter
 // than the header or its declared ContractEvent length.
 var ErrShortPayloadBuffer = errors.New("events: buffer too short")
 
 // ErrPayloadLengthMismatch is returned when a record's declared ContractEvent
-// length does not account for every remaining byte. Records are stored and
-// read back whole (one RocksDB value / one packfile item per payload), so any
-// slack means the record was not written by this layout (e.g. a header of a
-// different width), and is rejected instead of silently shifting the event
-// bytes.
+// length and optional fields do not account for every remaining byte. Records
+// are stored and read back whole (one RocksDB value / one packfile item per
+// payload), so any slack means the record was not written by this layout
+// (e.g. a header of a different width), and is rejected instead of silently
+// shifting the event bytes.
 var ErrPayloadLengthMismatch = errors.New("events: payload length mismatch")
 
 // Payload is the in-memory form of one stored event. Every field is
@@ -95,7 +104,10 @@ var ErrPayloadLengthMismatch = errors.New("events: payload length mismatch")
 // keeps the reader path self-contained: no inverse-lookup against
 // events_offsets at fetch time.
 type Payload struct {
-	TxHash         xdr.Hash
+	TxHash xdr.Hash
+	// InnerTxHash is the inner transaction hash of a fee-bump transaction
+	// (CAP-15). It is zero when the result has no inner result pair.
+	InnerTxHash    xdr.Hash
 	LedgerSequence uint32
 	TxIdx          uint32
 	OpIdx          uint32
@@ -129,39 +141,27 @@ func (p *Payload) MarshalInto(dst []byte) ([]byte, error) {
 	}
 	eventBytes := p.ContractEventBytes
 
-	need := headerLen + len(eventBytes)
-	buf := dst[:0]
-	if cap(buf) < need {
-		buf = make([]byte, need)
-	} else {
-		buf = buf[:need]
+	buf := slices.Grow(dst[:0], p.encodedLen())
+	flags := p.flags()
+	buf = append(buf, flags)
+	buf = append(buf, p.TxHash[:]...)
+	buf = binary.BigEndian.AppendUint32(buf, p.LedgerSequence)
+	buf = binary.BigEndian.AppendUint32(buf, p.TxIdx)
+	buf = binary.BigEndian.AppendUint32(buf, p.OpIdx)
+	buf = binary.BigEndian.AppendUint64(buf, uint64(p.LedgerClosedAt)) //nolint:gosec // ledger close-time fits in int64
+	buf = binary.BigEndian.AppendUint32(buf, p.EventIdx)
+	buf = binary.BigEndian.AppendUint32(buf, uint32(len(eventBytes))) //nolint:gosec // bounded by protocol limits
+	buf = append(buf, eventBytes...)
+	if flags&flagInnerTxHash != 0 {
+		buf = append(buf, p.InnerTxHash[:]...)
 	}
-	off := 0
-	buf[off] = PayloadVersion
-	off += versionLen
-	copy(buf[off:off+txHashLen], p.TxHash[:])
-	off += txHashLen
-	binary.BigEndian.PutUint32(buf[off:], p.LedgerSequence)
-	off += ledgerSeqLen
-	binary.BigEndian.PutUint32(buf[off:], p.TxIdx)
-	off += txIdxLen
-	binary.BigEndian.PutUint32(buf[off:], p.OpIdx)
-	off += opIdxLen
-	binary.BigEndian.PutUint64(buf[off:], uint64(p.LedgerClosedAt)) //nolint:gosec // ledger close-time fits in int64
-	off += ledgerClosedAtLen
-	binary.BigEndian.PutUint32(buf[off:], p.EventIdx)
-	off += eventIdxLen
-	binary.BigEndian.PutUint32(buf[off:], uint32(len(eventBytes))) //nolint:gosec // event size bounded by protocol limits
-	off += contractEventLen
-	copy(buf[off:], eventBytes)
 	return buf, nil
 }
 
 // Unmarshal parses a wire-form payload into p: it reads the fixed-width
 // header into p's scalar fields and aliases the raw ContractEvent XDR
-// bytes into p.ContractEventBytes (no copy, no XDR decode). It rejects any
-// unknown version byte (returning ErrUnknownPayloadVersion) so older
-// binaries fail loudly rather than silently misinterpreting newer records.
+// bytes into p.ContractEventBytes (no copy, no XDR decode). It rejects a flags
+// byte with an unknown bit (returning ErrUnknownPayloadFlags).
 //
 // IMPORTANT — buffer-lifetime contract: the returned ContractEventBytes
 // slice ALIASES into data and is valid only as long as data is. The
@@ -184,21 +184,50 @@ func (p *Payload) Unmarshal(data []byte) error {
 	return nil
 }
 
-// unmarshalHeader parses the fixed-width header out of data into p's
-// scalar fields and returns the raw ContractEvent XDR bytes (a slice
-// into data).
+// encodedLen returns the length of p's wire form.
+func (p *Payload) encodedLen() int {
+	return headerLen + len(p.ContractEventBytes) + optionalLen(p.flags())
+}
+
+// flags returns the flags byte p encodes with; it is the one place that
+// chooses the layout.
+func (p *Payload) flags() byte {
+	if p.InnerTxHash != (xdr.Hash{}) {
+		return flagInnerTxHash
+	}
+	return 0
+}
+
+// hasUnknownFlags reports whether flags has a bit this build cannot decode.
+func hasUnknownFlags(flags byte) bool {
+	return flags&^knownPayloadFlags != 0
+}
+
+// optionalLen returns the length of the optional fields after contractEvent
+// for a known flags byte.
+func optionalLen(flags byte) int {
+	if flags&flagInnerTxHash != 0 {
+		return txHashLen
+	}
+	return 0
+}
+
+// unmarshalHeader parses the fixed-width header and the optional fields out
+// of data into p's scalar fields and returns the raw ContractEvent XDR bytes
+// (a slice into data).
 func (p *Payload) unmarshalHeader(data []byte) ([]byte, error) {
-	if len(data) < versionLen {
+	if len(data) < flagsLen {
 		return nil, ErrShortPayloadBuffer
 	}
-	if data[0] != PayloadVersion {
-		return nil, fmt.Errorf("%w: 0x%02x", ErrUnknownPayloadVersion, data[0])
+	flags := data[0]
+	if hasUnknownFlags(flags) {
+		return nil, fmt.Errorf("%w: 0x%02x", ErrUnknownPayloadFlags, flags)
 	}
 	if len(data) < headerLen {
 		return nil, ErrShortPayloadBuffer
 	}
 
-	off := versionLen
+	off := flagsLen
 	copy(p.TxHash[:], data[off:off+txHashLen])
 	off += txHashLen
 	p.LedgerSequence = binary.BigEndian.Uint32(data[off:])
@@ -211,16 +240,23 @@ func (p *Payload) unmarshalHeader(data []byte) ([]byte, error) {
 	off += ledgerClosedAtLen
 	p.EventIdx = binary.BigEndian.Uint32(data[off:])
 	off += eventIdxLen
-	eventLen := binary.BigEndian.Uint32(data[off:])
+	eventLen := int(binary.BigEndian.Uint32(data[off:]))
 	off += contractEventLen
 
-	if uint64(len(data)-off) < uint64(eventLen) { //nolint:gosec // len-int diff is non-negative; bounded above by len
+	end := off + eventLen
+	want := end + optionalLen(flags)
+	if len(data) < want {
 		return nil, ErrShortPayloadBuffer
 	}
 	// Records are read back whole, so the declared length must consume every
 	// remaining byte (see the package doc and ErrPayloadLengthMismatch).
-	if uint64(len(data)-off) != uint64(eventLen) { //nolint:gosec // same bounds as above
-		return nil, fmt.Errorf("%w: %d trailing bytes", ErrPayloadLengthMismatch, len(data)-off-int(eventLen))
+	if len(data) != want {
+		return nil, fmt.Errorf("%w: %d trailing bytes", ErrPayloadLengthMismatch, len(data)-want)
 	}
-	return data[off : off+int(eventLen)], nil
+	// Clear it when the bit is unset too: callers reuse one Payload across records.
+	p.InnerTxHash = xdr.Hash{}
+	if flags&flagInnerTxHash != 0 {
+		copy(p.InnerTxHash[:], data[end:])
+	}
+	return data[off:end], nil
 }

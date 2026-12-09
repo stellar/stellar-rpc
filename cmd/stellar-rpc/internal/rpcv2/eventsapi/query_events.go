@@ -529,6 +529,9 @@ func eventInfo(p *event.Payload, format string) (protocol.EventInfo, error) {
 	if err != nil {
 		return protocol.EventInfo{}, fmt.Errorf("rpcv2: %w", err)
 	}
+	if p.InnerTxHash != (xdr.Hash{}) {
+		info.InnerTransactionHash = p.InnerTxHash.HexString()
+	}
 	// Stricter than v1, which also renders diagnostic events.
 	if err := checkResponseEventType(info.EventType); err != nil {
 		return protocol.EventInfo{}, err

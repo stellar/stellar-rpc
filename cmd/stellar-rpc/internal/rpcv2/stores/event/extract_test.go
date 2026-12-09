@@ -731,3 +731,47 @@ func TestExtractEvents_TopLevelEventsAliasViewBuffer(t *testing.T) {
 	assert.GreaterOrEqual(t, evBase, rawBase, "top-level event bytes must alias the view buffer")
 	assert.Less(t, evBase, rawEnd, "top-level event bytes must alias the view buffer")
 }
+
+// TestExtractEvents_FeeBumpInnerHash tests that every payload of a fee-bump
+// transaction carries its inner hash and that payloads of a normal
+// transaction do not.
+func TestExtractEvents_FeeBumpInnerHash(t *testing.T) {
+	feeBumpMeta := cap67FeeTx("feebump")
+	feeBumpMeta.V4.Events = append(feeBumpMeta.V4.Events, xdr.TransactionEvent{
+		Stage: xdr.TransactionEventStageTransactionEventStageAfterAllTxs, Event: buildContractEvent("feebump-after"),
+	})
+	lcm := buildLCM(t, 4203, 1_700_001_113, []xdr.TransactionMeta{feeBumpMeta, stagedTxAllStages("plain")})
+
+	// Only the result decides the inner hash, so a fee-bump result on a
+	// plain envelope is enough here.
+	innerHash := xdr.Hash{0x1e}
+	processing := &lcm.V2.TxProcessing[0]
+	ops := []xdr.OperationResult{}
+	processing.Result.Result.Result = xdr.TransactionResultResult{
+		Code: xdr.TransactionResultCodeTxFeeBumpInnerSuccess,
+		InnerResultPair: &xdr.InnerTransactionResultPair{
+			TransactionHash: innerHash,
+			Result: xdr.InnerTransactionResult{Result: xdr.InnerTransactionResultResult{
+				Code: xdr.TransactionResultCodeTxSuccess, Results: &ops,
+			}},
+		},
+	}
+	feeBumpHash := processing.Result.TransactionHash
+	raw, err := lcm.MarshalBinary()
+	require.NoError(t, err)
+
+	payloads, err := lcmViewToPayloads(xdr.LedgerCloseMetaView(raw))
+	require.NoError(t, err)
+	// Fee-bump tx: fee, op, refund, after-all. Plain tx: three stage events.
+	require.Len(t, payloads, 7)
+	var feeBumpCount int
+	for _, p := range payloads {
+		if p.TxHash == feeBumpHash {
+			feeBumpCount++
+			assert.Equal(t, innerHash, p.InnerTxHash, "event at (%d, %d)", p.TxIdx, p.OpIdx)
+		} else {
+			assert.Equal(t, xdr.Hash{}, p.InnerTxHash, "event at (%d, %d)", p.TxIdx, p.OpIdx)
+		}
+	}
+	assert.Equal(t, 4, feeBumpCount)
+}

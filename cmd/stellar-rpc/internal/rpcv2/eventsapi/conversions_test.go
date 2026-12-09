@@ -401,6 +401,23 @@ func TestEventInfoJSON(t *testing.T) {
 	assert.Empty(t, info.ValueXDR)
 }
 
+// TestEventInfoInnerTxHash tests that innerTxHash is set only for a payload
+// with an inner transaction hash.
+func TestEventInfoInnerTxHash(t *testing.T) {
+	contractID := xdr.ContractId(testContractRaw(0xAB))
+	payload, _, _ := testPayload(t, &contractID)
+
+	info, err := eventInfo(&payload, protocol.FormatBase64)
+	require.NoError(t, err)
+	assert.Empty(t, info.InnerTransactionHash)
+
+	payload.InnerTxHash = xdr.Hash(testContractRaw(0xEF))
+	info, err = eventInfo(&payload, protocol.FormatBase64)
+	require.NoError(t, err)
+	assert.Equal(t, payload.InnerTxHash.HexString(), info.InnerTransactionHash)
+	assert.Equal(t, payload.TxHash.HexString(), info.TransactionHash)
+}
+
 // A system event carries no contract, so contractId comes back empty, not a
 // strkey over zero bytes.
 func TestEventInfoWithoutContract(t *testing.T) {
