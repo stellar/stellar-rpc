@@ -99,7 +99,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        protocol: ['29', '30']
+        protocol: ['30']
         daemon: [rpcv1, rpcv2]
     uses: ./.github/workflows/integration-tests.yml
     with:

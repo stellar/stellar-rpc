@@ -305,17 +305,6 @@ dependencies = [
 
 [[package]]
 name = "crate-git-revision"
-version = "0.0.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c521bf1f43d31ed2f73441775ed31935d77901cb3451e44b38a1c1612fcbaf98"
-dependencies = [
- "serde",
- "serde_derive",
- "serde_json",
-]
-
-[[package]]
-name = "crate-git-revision"
 version = "0.0.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "54851b5b3f24621804b1cded2820975623c205e3055d2d44031cdb1237339ac8"
@@ -1033,9 +1022,9 @@ dependencies = [
  "rand",
  "serde_json",
  "sha2",
- "soroban-env-host 29.0.2",
+ "soroban-env-host 30.0.0",
  "soroban-env-host 31.0.0",
- "soroban-simulation 29.0.2",
+ "soroban-simulation 30.0.0",
  "soroban-simulation 31.0.0",
 ]
 
@@ -1342,9 +1331,9 @@ checksum = "67b1b7a3b5fe4f1376887184045fcf45c69e92af734b7aaddc05fb777b6fbd03"
 
 [[package]]
 name = "soroban-builtin-sdk-macros"
-version = "29.0.2"
+version = "30.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "74ee37d78ea8e413937ff6a18ef4273482b58213d4410ac536414a911ccc7b6d"
+checksum = "8a8169a705af029de69847302b4e5487305e62b17d9940cb31dd17f20cbab1ec"
 dependencies = [
  "itertools",
  "proc-macro2",
@@ -1365,18 +1354,18 @@ dependencies = [
 
 [[package]]
 name = "soroban-env-common"
-version = "29.0.2"
+version = "30.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d3a2513d92576bdd08710a93682949e4026759a7d24f94b1fe1c089d524df114"
+checksum = "64b509d5fdbbf7a8061fb42f92ea62798b1e8ae7c6f007f36474578a4ac31938"
 dependencies = [
- "crate-git-revision 0.0.9",
+ "crate-git-revision",
  "ethnum",
  "num-derive",
  "num-traits",
- "soroban-env-macros 29.0.2",
+ "soroban-env-macros 30.0.0",
  "soroban-wasmi",
  "static_assertions",
- "stellar-xdr 28.0.0",
+ "stellar-xdr",
  "wasmparser",
 ]
 
@@ -1385,22 +1374,22 @@ name = "soroban-env-common"
 version = "31.0.0"
 source = "git+https://github.com/stellar/rs-soroban-env?rev=cacb0a9324ec193ea66926e8eb5cc921b06a0066#cacb0a9324ec193ea66926e8eb5cc921b06a0066"
 dependencies = [
- "crate-git-revision 0.0.9",
+ "crate-git-revision",
  "ethnum",
  "num-derive",
  "num-traits",
  "soroban-env-macros 31.0.0",
  "soroban-wasmi",
  "static_assertions",
- "stellar-xdr 30.0.0",
+ "stellar-xdr",
  "wasmparser",
 ]
 
 [[package]]
 name = "soroban-env-host"
-version = "29.0.2"
+version = "30.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "04997ca846c78e92904739d3bbf4b6c335a9e2c5c206a1408f1f8cca80a4f74b"
+checksum = "136f5fa76934f7ad340b57c038ed5da5574a028bedff4ae55bbaf5e3d77fd1dc"
 dependencies = [
  "ark-bls12-381",
  "ark-bn254",
@@ -1416,6 +1405,7 @@ dependencies = [
  "hex-literal",
  "hmac",
  "k256",
+ "ml-dsa",
  "num-derive",
  "num-integer",
  "num-traits",
@@ -1425,11 +1415,11 @@ dependencies = [
  "sec1",
  "sha2",
  "sha3",
- "soroban-builtin-sdk-macros 29.0.2",
- "soroban-env-common 29.0.2",
+ "soroban-builtin-sdk-macros 30.0.0",
+ "soroban-env-common 30.0.0",
  "soroban-wasmi",
  "static_assertions",
- "stellar-strkey 0.0.13",
+ "stellar-strkey",
  "wasmparser",
 ]
 
@@ -1466,22 +1456,22 @@ dependencies = [
  "soroban-env-common 31.0.0",
  "soroban-wasmi",
  "static_assertions",
- "stellar-strkey 1.0.0",
+ "stellar-strkey",
  "wasmparser",
 ]
 
 [[package]]
 name = "soroban-env-macros"
-version = "29.0.2"
+version = "30.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ea54a31b7e2aac95bb2cde3e11f1a72ded1b8548671d93a548b933d72022d8d5"
+checksum = "4d3bd3ac123246c3cf1b28a01003b99684e7eaf00ec569ee5e420fe04715b73c"
 dependencies = [
  "itertools",
  "proc-macro2",
  "quote",
  "serde",
  "serde_json",
- "stellar-xdr 28.0.0",
+ "stellar-xdr",
  "syn",
 ]
 
@@ -1495,19 +1485,19 @@ dependencies = [
  "quote",
  "serde",
  "serde_json",
- "stellar-xdr 30.0.0",
+ "stellar-xdr",
  "syn",
 ]
 
 [[package]]
 name = "soroban-simulation"
-version = "29.0.2"
+version = "30.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eec832795a230769c684f6aea29e37de839c74965f1c7c5002554ec16580bd3f"
+checksum = "f06e64f1d6756c9a46e5c5376065bb487d55883ab6504f14370fc7aba1e5b9b2"
 dependencies = [
  "anyhow",
  "rand",
- "soroban-env-host 29.0.2",
+ "soroban-env-host 30.0.0",
  "static_assertions",
  "thiserror",
 ]
@@ -1583,39 +1573,14 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
 name = "stellar-strkey"
-version = "0.0.13"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ee1832fb50c651ad10f734aaf5d31ca5acdfb197a6ecda64d93fcdb8885af913"
-dependencies = [
- "crate-git-revision 0.0.6",
- "data-encoding",
-]
-
-[[package]]
-name = "stellar-strkey"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5038ed2bf4e11842210d118f65791d8ca4747622daddd222338b3d06b6051bc1"
 dependencies = [
- "crate-git-revision 0.0.9",
+ "crate-git-revision",
  "data-encoding",
  "heapless",
  "zeroize",
-]
-
-[[package]]
-name = "stellar-xdr"
-version = "28.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f93d09ff8b9f919b084f664003c4c546ac66a76affd5429460dbe29f4b326f8e"
-dependencies = [
- "base64",
- "crate-git-revision 0.0.9",
- "escape-bytes",
- "ethnum",
- "hex",
- "sha2",
- "stellar-strkey 0.0.13",
 ]
 
 [[package]]
@@ -1626,7 +1591,7 @@ checksum = "56f2fb2008b42fc746c0f6b46e375600068dd91f07748e9f1737c6341a2255f2"
 dependencies = [
  "base64",
  "cfg_eval",
- "crate-git-revision 0.0.9",
+ "crate-git-revision",
  "escape-bytes",
  "ethnum",
  "hex",
@@ -1634,7 +1599,7 @@ dependencies = [
  "serde_json",
  "serde_with",
  "sha2",
- "stellar-strkey 1.0.0",
+ "stellar-strkey",
 ]
 
 [[package]]
@@ -1901,7 +1866,7 @@ dependencies = [
  "rand",
  "serde_json",
  "sha2",
- "stellar-xdr 30.0.0",
+ "stellar-xdr",
 ]
 
 [[package]]
