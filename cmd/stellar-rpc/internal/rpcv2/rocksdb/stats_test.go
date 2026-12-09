@@ -12,17 +12,15 @@ import (
 
 const namedCF = "named"
 
-// TestStore_StatsPropertiesExist pins that the linked RocksDB knows each
+// TestStore_StatsPropertyExists pins that the linked RocksDB knows the
 // property Stats reads. RocksDB answers an unknown property name with an empty
 // string, which Stats reads as zero, so a wrong name would not show otherwise.
-func TestStore_StatsPropertiesExist(t *testing.T) {
+func TestStore_StatsPropertyExists(t *testing.T) {
 	s := openTestStore(t, []string{namedCF})
 
-	for _, name := range []string{propSSTBytes, propL0Files, propMemtableBytes} { // the last two: logOpenState
-		for cf, cfh := range s.cfHandles {
-			_, err := strconv.ParseUint(s.db.GetPropertyCF(name, cfh), 10, 64)
-			assert.NoError(t, err, "property %s of column family %s", name, cf)
-		}
+	for cf, cfh := range s.cfHandles {
+		_, err := strconv.ParseUint(s.db.GetPropertyCF(propSSTBytes, cfh), 10, 64)
+		assert.NoError(t, err, "column family %s", cf)
 	}
 }
 

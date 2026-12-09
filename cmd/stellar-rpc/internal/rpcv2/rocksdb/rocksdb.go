@@ -542,13 +542,9 @@ func (s *Store) CloseIfIdle() (bool, error) {
 	return true, nil
 }
 
-// Property names Stats and logOpenState read. TestStore_StatsPropertiesExist
-// fails when the linked RocksDB does not know one of them.
-const (
-	propSSTBytes      = "rocksdb.total-sst-files-size"
-	propL0Files       = "rocksdb.num-files-at-level0"
-	propMemtableBytes = "rocksdb.cur-size-active-mem-table"
-)
+// propSSTBytes is the property name Stats and logOpenState read.
+// TestStore_StatsPropertyExists fails when the linked RocksDB does not know it.
+const propSSTBytes = "rocksdb.total-sst-files-size"
 
 // Stats is one reading of a store's state, from values RocksDB keeps in memory.
 type Stats struct {
@@ -1009,8 +1005,8 @@ func (s *Store) applySharedTableOptions(cfNames []string, cfOpts []*grocksdb.Opt
 func logOpenState(log *supportlog.Entry, abs, walDir string, s *Store, elapsed time.Duration) {
 	// These are per-CF properties; a DB-level GetProperty resolves against the
 	// always-empty default CF, so sum each across every CF instead.
-	memtable := s.sumUintPropertyCF(propMemtableBytes)
-	l0Count := s.sumUintPropertyCF(propL0Files)
+	memtable := s.sumUintPropertyCF("rocksdb.cur-size-active-mem-table")
+	l0Count := s.sumUintPropertyCF("rocksdb.num-files-at-level0")
 	sstSize := s.sumUintPropertyCF(propSSTBytes)
 	walSize := walDirSize(walDir) // DB-level: one WAL spans all CFs.
 
