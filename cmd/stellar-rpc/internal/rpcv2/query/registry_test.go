@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/assert"
@@ -555,6 +556,34 @@ func TestRocksDBStats_NoPartialSum(t *testing.T) {
 
 	_, ok := r.RocksDBStats()
 	assert.False(t, ok)
+}
+
+// TestRocksDBStats_DoesNotWaitForRegistry pins that a reading returns at once
+// with no reading while the registry lock is busy. Close holds that lock at
+// shutdown for as long as the databases take to close, and a reading that
+// waited would hold up the whole metrics scrape.
+func TestRocksDBStats_DoesNotWaitForRegistry(t *testing.T) {
+	cat := openTestCatalog(t, silentLogger())
+	r := NewRegistry(cat, geometry.NewRetention(0, 0))
+	t.Cleanup(r.Close)
+	publishReadyHandle(t, r, cat, 5)
+
+	r.mu.Lock()
+	result := make(chan bool, 1)
+	go func() {
+		_, ok := r.RocksDBStats()
+		result <- ok
+	}()
+	select {
+	case ok := <-result:
+		assert.False(t, ok)
+	case <-time.After(5 * time.Second):
+		t.Error("RocksDBStats waits for the registry lock")
+	}
+	r.mu.Unlock()
+
+	_, ok := r.RocksDBStats()
+	assert.True(t, ok, "the lock is free again")
 }
 
 // TestRocksDBStats_DoesNotBlockDeletion pins that a reading never makes the

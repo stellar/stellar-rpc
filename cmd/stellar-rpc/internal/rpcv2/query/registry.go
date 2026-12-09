@@ -58,7 +58,7 @@ type Registry struct {
 
 	// mu serializes handle updates (publish/discard/close) so a lost update cannot
 	// drop a concurrently published handle. Also guards closing. RocksDBStats
-	// holds it for a reading at each metrics scrape. The ingestion loop takes
+	// holds it for a reading at each metrics scrape, if it is free. The ingestion loop takes
 	// mu at each chunk boundary, so the time under mu must stay short.
 	mu sync.Mutex
 
@@ -250,13 +250,20 @@ func (r *Registry) TryCloseHandle(c chunk.ID) bool {
 // them gave no reading: a sum without that database would read as a real
 // value. That is the case from the time the ingestion loop closes the live
 // database, at shutdown or after an ingestion error, until the process exits.
+// It also returns false when mu is busy.
 func (r *Registry) RocksDBStats() (hotchunk.Stats, bool) {
 	// A reading holds its database's lifecycle lock, and TryCloseHandle gives
 	// up on a database whose lock is held. Reading under mu, which
 	// TryCloseHandle also takes, makes it wait for the reading instead. The
 	// time under mu stays short: a reading does no disk I/O and does not wait
 	// for a database's lock.
-	r.mu.Lock()
+	//
+	// The reading does not wait for mu. Close holds it at shutdown until the
+	// queries in flight end and each database has flushed, and a metrics
+	// scrape must not wait that long.
+	if !r.mu.TryLock() {
+		return hotchunk.Stats{}, false
+	}
 	defer r.mu.Unlock()
 
 	var sum hotchunk.Stats
