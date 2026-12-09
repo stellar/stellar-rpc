@@ -244,23 +244,16 @@ func (r *Registry) TryCloseHandle(c chunk.ID) bool {
 	return true
 }
 
-// RocksDBStats returns the sum of the RocksDB state of every open hot database:
-// the published ones and the ones that wait for their close. It returns false
-// when there is no database, which is the case after Close, and when one of
-// them gave no reading: a sum without that database would read as a real
-// value. That is the case from the time the ingestion loop closes the live
-// database, at shutdown or after an ingestion error, until the process exits.
-// It also returns false when mu is busy.
+// RocksDBStats returns the sum of the RocksDB state of all open hot databases.
+// It returns false when the sum would not be complete: no database is open,
+// one database gave no reading, or mu is busy.
 func (r *Registry) RocksDBStats() (hotchunk.Stats, bool) {
-	// A reading holds its database's lifecycle lock, and TryCloseHandle gives
-	// up on a database whose lock is held. Reading under mu, which
-	// TryCloseHandle also takes, makes it wait for the reading instead. The
-	// time under mu stays short: a reading does no disk I/O and does not wait
-	// for a database's lock.
+	// The reading runs under mu so that it cannot make TryCloseHandle fail.
+	// TryCloseHandle also takes mu, and it gives up on a database that has a
+	// reader.
 	//
-	// The reading does not wait for mu. Close holds it at shutdown until the
-	// queries in flight end and each database has flushed, and a metrics
-	// scrape must not wait that long.
+	// The reading does not wait for mu. At shutdown, Close holds mu for a
+	// long time, and a metrics scrape must not wait that long.
 	if !r.mu.TryLock() {
 		return hotchunk.Stats{}, false
 	}
