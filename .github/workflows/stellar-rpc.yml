@@ -99,15 +99,27 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        protocol: ['29', '30']
+        protocol: ['30']
         daemon: [rpcv1, rpcv2]
     uses: ./.github/workflows/integration-tests.yml
     with:
       protocol_version: ${{ matrix.protocol }}
       daemon: ${{ matrix.daemon }}
-      # Every leg runs stellar-core 30.0.0; the P29 legs check it at protocol 29.
+      # These legs run released stellar-core 30.0.0; integration-next covers 31.
       core_deb_version: '30.0.0-3642.0e49751aa.noble'
       core_docker_img: 'stellar/stellar-core:30.0.0-3642.0e49751aa.noble'
+    secrets:
+      INTERNAL_GO_MODULES_GH_APP_CLIENT_ID: ${{ secrets.INTERNAL_GO_MODULES_GH_APP_CLIENT_ID }}
+      INTERNAL_GO_MODULES_GH_APP_PRIVATE_KEY: ${{ secrets.INTERNAL_GO_MODULES_GH_APP_PRIVATE_KEY }}
+
+  integration-next:
+    name: Integration tests (P31, rpcv1, core from source)
+    uses: ./.github/workflows/integration-tests.yml
+    with:
+      protocol_version: '31'
+      daemon: rpcv1
+      # Core's docker/Dockerfile.testing builds with the next protocol enabled.
+      core_git_ref: 'master'
     secrets:
       INTERNAL_GO_MODULES_GH_APP_CLIENT_ID: ${{ secrets.INTERNAL_GO_MODULES_GH_APP_CLIENT_ID }}
       INTERNAL_GO_MODULES_GH_APP_PRIVATE_KEY: ${{ secrets.INTERNAL_GO_MODULES_GH_APP_PRIVATE_KEY }}
