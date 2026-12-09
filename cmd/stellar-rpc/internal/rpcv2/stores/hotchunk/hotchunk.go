@@ -408,8 +408,8 @@ func (s *Stats) Add(o Stats) {
 	s.EventsSSTBytes += o.EventsSSTBytes
 }
 
-// Stats reads the DB's RocksDB state. It does no disk I/O and does not wait.
-// It returns false when it has no reading: see rocksdb.Store.Stats.
+// Stats reads the DB's RocksDB state. It returns false when it has no
+// reading. For what it can wait for, see rocksdb.Store.Stats.
 func (d *DB) Stats() (Stats, bool) {
 	raw, ok := d.store.Stats()
 	if !ok {

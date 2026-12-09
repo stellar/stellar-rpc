@@ -559,7 +559,8 @@ type Stats struct {
 // could not tear down yet still gives a reading: its files are on disk.
 //
 // Stats does no disk I/O and does not wait for the lifecycle lock, so a
-// caller can hold a lock of its own across the call.
+// caller can hold a lock of its own across the call. The only lock it waits
+// for is RocksDB's own mutex, which each property read takes.
 func (s *Store) Stats() (Stats, bool) {
 	if !s.mu.TryRLock() {
 		return Stats{}, false

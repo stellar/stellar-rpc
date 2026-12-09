@@ -872,3 +872,30 @@ func TestStats_Add(t *testing.T) {
 	sum.Add(Stats{LedgersSSTBytes: 10, TxhashSSTBytes: 20, EventsSSTBytes: 30})
 	assert.Equal(t, Stats{LedgersSSTBytes: 11, TxhashSSTBytes: 22, EventsSSTBytes: 33}, sum)
 }
+
+// TestStats_CoversAllColumnFamilies pins that each column family of the DB is
+// in one data type of a reading. A column family in none of them would use
+// disk that no series shows. The default column family is not in a reading:
+// it holds one small key, the txhash secret.
+func TestStats_CoversAllColumnFamilies(t *testing.T) {
+	db := openTestDB(t)
+	for _, cf := range ColumnFamilies() {
+		require.NoError(t, db.store.Put(cf, []byte("k"), []byte("v")))
+	}
+	require.NoError(t, db.store.Flush())
+
+	raw, ok := db.store.Stats()
+	require.True(t, ok)
+	var onDisk uint64
+	for cf, size := range raw.SSTBytes {
+		if cf == "default" {
+			continue
+		}
+		require.Positive(t, size, "column family %s", cf)
+		onDisk += size
+	}
+
+	stats, ok := db.Stats()
+	require.True(t, ok)
+	assert.Equal(t, onDisk, stats.LedgersSSTBytes+stats.TxhashSSTBytes+stats.EventsSSTBytes)
+}
