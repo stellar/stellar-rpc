@@ -2,6 +2,7 @@ package query
 
 import (
 	"bytes"
+	"sync"
 	"testing"
 
 	"github.com/sirupsen/logrus"
@@ -484,4 +485,112 @@ func TestOpenRegistry_ErrorClosesOpenedHandles(t *testing.T) {
 
 	_, _, err = live.MaxCommittedSeq()
 	require.NoError(t, err, "the live handle was not closed by the failed constructor")
+}
+
+// publishHandleWithData publishes a ready hot DB for c that has a data file,
+// and returns the size of the ledger data in it.
+func publishHandleWithData(t *testing.T, r *Registry, cat *catalog.Catalog, c chunk.ID) uint64 {
+	t.Helper()
+	makeReadyHotChunk(t, cat, c)
+	dirs := cat.Layout().HotChunkDirs(c)
+	db, err := hotchunk.OpenExisting(dirs, c, cat, silentLogger())
+	require.NoError(t, err)
+	rpcv2test.IngestLedger(t, db, c.FirstLedger(), rpcv2test.ZeroTxLCMBytes(t, c.FirstLedger()))
+	require.NoError(t, db.Close()) // a clean close flushes
+
+	db, err = hotchunk.OpenExisting(dirs, c, cat, silentLogger())
+	require.NoError(t, err)
+	r.PublishHandle(c, db)
+	stats, ok := db.Stats()
+	require.True(t, ok)
+	require.Positive(t, stats.LedgersSSTBytes)
+	return stats.LedgersSSTBytes
+}
+
+// TestRocksDBStats pins which databases a reading covers: the published ones
+// and the ones that wait for their close, and none once they are closed.
+func TestRocksDBStats(t *testing.T) {
+	cat := openTestCatalog(t, silentLogger())
+	r := NewRegistry(cat, geometry.NewRetention(0, 0))
+	t.Cleanup(r.Close)
+
+	_, ok := r.RocksDBStats()
+	assert.False(t, ok, "no database, no reading")
+
+	size5 := publishHandleWithData(t, r, cat, 5)
+	size6 := publishHandleWithData(t, r, cat, 6)
+
+	stats, ok := r.RocksDBStats()
+	require.True(t, ok)
+	assert.Equal(t, size5+size6, stats.LedgersSSTBytes, "the sum over the published databases")
+
+	r.DiscardHandle(5)
+	stats, ok = r.RocksDBStats()
+	require.True(t, ok)
+	assert.Equal(t, size5+size6, stats.LedgersSSTBytes, "a database that waits for its close is still on disk")
+
+	require.True(t, r.TryCloseHandle(5))
+	stats, ok = r.RocksDBStats()
+	require.True(t, ok)
+	assert.Equal(t, size6, stats.LedgersSSTBytes, "a closed database is not read")
+
+	r.Close()
+	_, ok = r.RocksDBStats()
+	assert.False(t, ok, "no reading after Close")
+}
+
+// TestRocksDBStats_NoPartialSum pins that a database with no reading gives no
+// reading at all. The ingestion loop closes the live database at shutdown
+// while it is still published, and a sum of the others would read as a real,
+// lower value.
+func TestRocksDBStats_NoPartialSum(t *testing.T) {
+	cat := openTestCatalog(t, silentLogger())
+	r := NewRegistry(cat, geometry.NewRetention(0, 0))
+	t.Cleanup(r.Close)
+	publishHandleWithData(t, r, cat, 5)
+	publishHandleWithData(t, r, cat, 6)
+
+	live, _ := r.Handle(6)
+	require.NoError(t, live.Close())
+
+	_, ok := r.RocksDBStats()
+	assert.False(t, ok)
+}
+
+// TestRocksDBStats_DoesNotBlockDeletion pins that a reading never makes the
+// close of a discarded database fail. TryCloseHandle gives up when the
+// database's lock is held, and a reading holds it. Readings run here without a
+// stop, so a reading outside the registry lock would hold that lock for most
+// of the time and fail one of the closes.
+func TestRocksDBStats_DoesNotBlockDeletion(t *testing.T) {
+	cat := openTestCatalog(t, silentLogger())
+	r := NewRegistry(cat, geometry.NewRetention(0, 0))
+	t.Cleanup(r.Close)
+
+	const chunks = 20
+	for c := range chunk.ID(chunks) {
+		publishReadyHandle(t, r, cat, c)
+	}
+
+	stop := make(chan struct{})
+	var readers sync.WaitGroup
+	for range 8 {
+		readers.Go(func() {
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					r.RocksDBStats()
+				}
+			}
+		})
+	}
+
+	for c := range chunk.ID(chunks) {
+		r.DiscardHandle(c)
+		assert.True(t, r.TryCloseHandle(c), "chunk %s: no query is in flight", c)
+	}
+	close(stop)
+	readers.Wait()
 }

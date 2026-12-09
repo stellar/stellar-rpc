@@ -57,7 +57,9 @@ type Registry struct {
 	handles atomic.Pointer[handleSet]
 
 	// mu serializes handle updates (publish/discard/close) so a lost update cannot
-	// drop a concurrently published handle. Also guards closing.
+	// drop a concurrently published handle. Also guards closing. RocksDBStats
+	// holds it for a reading at each metrics scrape. The ingestion loop takes
+	// mu at each chunk boundary, so the time under mu must stay short.
 	mu sync.Mutex
 
 	// closing holds handles unpublished by DiscardHandle but not yet closed because
@@ -242,11 +244,50 @@ func (r *Registry) TryCloseHandle(c chunk.ID) bool {
 	return true
 }
 
+// RocksDBStats returns the sum of the RocksDB state of every open hot database:
+// the published ones and the ones that wait for their close. It returns false
+// when there is no database, which is the case after Close, and when one of
+// them gave no reading: a sum without that database would read as a real
+// value. That is the case from the time the ingestion loop closes the live
+// database, at shutdown or after an ingestion error, until the process exits.
+func (r *Registry) RocksDBStats() (hotchunk.Stats, bool) {
+	// A reading holds its database's lifecycle lock, and TryCloseHandle gives
+	// up on a database whose lock is held: it takes that for a query in
+	// flight and leaves the deletion to the next lifecycle run. Reading under
+	// mu, which TryCloseHandle also takes, makes it wait for the reading
+	// instead. The ingestion loop takes mu at each chunk boundary, so the
+	// time under mu must stay short: these readings do no disk I/O and do
+	// not wait for a database's lock. They do take RocksDB's own mutex.
+	//
+	// The reading does wait for mu, also while TryCloseHandle or Close tears
+	// a database down under it. The ingestion loop waits for mu in the same
+	// way, so that time is short, and a late scrape is better than a scrape
+	// with no value.
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	var sum hotchunk.Stats
+	read := 0
+	for _, dbs := range []map[chunk.ID]*hotchunk.DB{r.handles.Load().byChunk, r.closing} {
+		for _, db := range dbs {
+			stats, ok := db.Stats()
+			if !ok {
+				return hotchunk.Stats{}, false
+			}
+			sum.Add(stats)
+			read++
+		}
+	}
+	return sum, read > 0
+}
+
 // Close closes every hot handle — both published and awaiting-close — and clears
 // the sets. Called once on clean shutdown, after ingestion and lifecycle have
-// stopped, so nothing races it; handle Close is idempotent, so the live chunk
-// (also closed by the ingestion loop) double-closes harmlessly. The catalog is
-// caller-owned and is not closed here.
+// stopped. A metrics scrape can still call RocksDBStats beside it, which is
+// safe: both hold mu for the sets, and each handle's own lock orders a reading
+// and the close. Handle Close is idempotent, so the live chunk (also closed by
+// the ingestion loop) double-closes harmlessly. The catalog is caller-owned and
+// is not closed here.
 func (r *Registry) Close() {
 	r.mu.Lock()
 	defer r.mu.Unlock()

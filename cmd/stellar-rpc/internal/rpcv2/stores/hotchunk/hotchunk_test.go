@@ -835,3 +835,40 @@ func tempDirs(t *testing.T) geometry.HotDirs {
 	t.Helper()
 	return geometry.NewLayout(t.TempDir()).HotChunkDirs(0)
 }
+
+// TestStats pins what a reading holds for each data type. The per-ledger
+// commit writes the ledger and its event count. Transaction hashes and event
+// payloads reach their column families only at a seal, as loaded files, so one
+// flushed ledger gives the transaction hashes no data file.
+func TestStats(t *testing.T) {
+	first := chunk.ID(0).FirstLedger()
+	db := openTestDB(t)
+
+	stats, ok := db.Stats()
+	require.True(t, ok)
+	assert.Equal(t, Stats{}, stats, "a fresh DB has no data file")
+
+	raw, _, _ := lcmWithEvent(t, first)
+	_, err := ingestRaw(t, db, first, raw)
+	require.NoError(t, err)
+	stats, ok = db.Stats()
+	require.True(t, ok)
+	assert.Equal(t, Stats{}, stats, "not flushed yet")
+
+	require.NoError(t, db.store.Flush())
+	stats, ok = db.Stats()
+	require.True(t, ok)
+	assert.Positive(t, stats.LedgersSSTBytes)
+	assert.Positive(t, stats.EventsSSTBytes, "the event count of the ledger")
+	assert.Zero(t, stats.TxhashSSTBytes, "nothing sealed")
+
+	require.NoError(t, db.Close())
+	_, ok = db.Stats()
+	assert.False(t, ok, "a closed DB gives no reading")
+}
+
+func TestStats_Add(t *testing.T) {
+	sum := Stats{LedgersSSTBytes: 1, TxhashSSTBytes: 2, EventsSSTBytes: 3}
+	sum.Add(Stats{LedgersSSTBytes: 10, TxhashSSTBytes: 20, EventsSSTBytes: 30})
+	assert.Equal(t, Stats{LedgersSSTBytes: 11, TxhashSSTBytes: 22, EventsSSTBytes: 33}, sum)
+}

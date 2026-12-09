@@ -56,6 +56,8 @@ func TestRunDaemon_ExposesProcessMetrics(t *testing.T) {
 	// So does the control-plane sink, in the ingest and storage groups.
 	assert.Contains(t, body, "stellar_rpc_ingest_local_latest_ledger ")
 	assert.Contains(t, body, "stellar_rpc_storage_rocksdb_chunks 1")
+	// The RocksDB gauges read the databases of the node that serves.
+	assert.Contains(t, body, `stellar_rpc_storage_rocksdb_sst_bytes{data_type="ledgers"} `)
 	// This node has no chunk to backfill, so no plan sets the remaining work.
 	assert.Contains(t, body, "stellar_rpc_ingest_ledgers_remaining 0")
 	assert.Contains(t, body, "stellar_rpc_ingest_txhash_indexes_remaining 0")
