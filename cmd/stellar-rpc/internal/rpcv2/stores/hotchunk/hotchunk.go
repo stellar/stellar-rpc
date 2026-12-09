@@ -402,7 +402,6 @@ type Stats struct {
 	LedgersSSTBytes, TxhashSSTBytes, EventsSSTBytes uint64
 }
 
-// Add adds o to s.
 func (s *Stats) Add(o Stats) {
 	s.LedgersSSTBytes += o.LedgersSSTBytes
 	s.TxhashSSTBytes += o.TxhashSSTBytes

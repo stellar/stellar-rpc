@@ -558,18 +558,12 @@ type Stats struct {
 }
 
 // Stats reads the store's state. It returns false when the store is torn
-// down, or when a Close holds or waits for the lifecycle lock. That is a normal
-// result for a caller that reads on a timer, so it does not count as an
-// operation after a deferred close. A store that CloseIfIdle could not tear
-// down yet still gives a reading: its files are on disk until the retry.
+// down, or when a Close holds or waits for the lifecycle lock. It does not
+// count as an operation after a deferred close. A store that CloseIfIdle
+// could not tear down yet still gives a reading: its files are on disk.
 //
-// Stats holds the lifecycle lock as any read does, so CloseIfIdle fails while
-// it runs. That time is short: Stats does no disk I/O, only property reads
-// that take RocksDB's own mutex.
-//
-// Stats does not wait for the lifecycle lock. A caller can hold a lock of its
-// own across the call, and behind a Close that waits for a long read, Stats
-// would wait as long with that lock held.
+// Stats does no disk I/O and does not wait for the lifecycle lock, so a
+// caller can hold a lock of its own across the call.
 func (s *Store) Stats() (Stats, bool) {
 	if !s.mu.TryRLock() {
 		return Stats{}, false

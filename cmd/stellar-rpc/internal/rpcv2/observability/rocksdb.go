@@ -34,14 +34,10 @@ func NewRocksDBStats(registry *prometheus.Registry, namespace string) *RocksDBSt
 	r := &RocksDBStats{
 		sstBytes: desc("rocksdb_sst_bytes",
 			"size on disk of the RocksDB data files, by data type, "+
-				"summed over the RocksDB databases the node has open for ledger data; "+
-				"a database that is closed and waits for its deletion is not included, "+
-				"and the catalog database is not; "+
-				"a value counts written files only: the newest ledgers and their event counts are in memory "+
-				"until RocksDB writes a file, and transaction hashes and event contents "+
-				"go to their files in groups of ledgers "+
-				"(no value until startup backfill ends and the node starts to serve, "+
-				"and none after ingestion stops, at shutdown or on an ingestion error)",
+				"summed over the databases the node has open for ledger data; "+
+				"not included: a closed database that waits for its deletion, the catalog database, "+
+				"and data not yet written to a file "+
+				"(no value until the node starts to serve, and none after ingestion stops)",
 			"data_type"),
 	}
 	registry.MustRegister(r)

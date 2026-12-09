@@ -252,17 +252,10 @@ func (r *Registry) TryCloseHandle(c chunk.ID) bool {
 // database, at shutdown or after an ingestion error, until the process exits.
 func (r *Registry) RocksDBStats() (hotchunk.Stats, bool) {
 	// A reading holds its database's lifecycle lock, and TryCloseHandle gives
-	// up on a database whose lock is held: it takes that for a query in
-	// flight and leaves the deletion to the next lifecycle run. Reading under
-	// mu, which TryCloseHandle also takes, makes it wait for the reading
-	// instead. The ingestion loop takes mu at each chunk boundary, so the
-	// time under mu must stay short: these readings do no disk I/O and do
-	// not wait for a database's lock. They do take RocksDB's own mutex.
-	//
-	// The reading does wait for mu, also while TryCloseHandle or Close tears
-	// a database down under it. The ingestion loop waits for mu in the same
-	// way, so that time is short, and a late scrape is better than a scrape
-	// with no value.
+	// up on a database whose lock is held. Reading under mu, which
+	// TryCloseHandle also takes, makes it wait for the reading instead. The
+	// time under mu stays short: a reading does no disk I/O and does not wait
+	// for a database's lock.
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
