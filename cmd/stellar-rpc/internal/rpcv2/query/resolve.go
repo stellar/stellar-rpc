@@ -56,13 +56,8 @@ var ledgerStoreReads, eventStoreReads storeReads
 
 // StoreReads returns the process-wide count of reads of kind k that RocksDB
 // served and that the immutable files served, in that order. One read is one
-// time that a view starts to read a chunk, for any number of ledgers or events
-// in it: one request can read a chunk more than one time. Ledgers and Events
-// count when they give the reader to the caller, so a caller that takes a
-// reader and reads nothing still counts. A read that fails after its start
-// still counts. Only reads through a view count: the reads of
-// backfill and of the freeze do not. Only ledgers and events have a count: a
-// transaction hash lookup does not go through routing.
+// time that a view starts to read a chunk. Only ledgers and events have a
+// count: a transaction hash lookup does not go through routing.
 func StoreReads(k geometry.Kind) (uint64, uint64) {
 	reads := storeReadsOf(k)
 	if reads == nil {
@@ -85,8 +80,6 @@ func storeReadsOf(k geometry.Kind) *storeReads {
 // countStoreRead counts one read of kind k from the store of tier t. The
 // caller counts when the read starts and not when routing resolves the chunk:
 // ScanLedgers resolves one chunk ahead, and the walk can stop before it.
-// Ledgers and Events count when they give the reader to the caller, which
-// then reads from it.
 func countStoreRead(t tier, k geometry.Kind) {
 	reads := storeReadsOf(k)
 	if reads == nil {

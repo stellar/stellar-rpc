@@ -67,8 +67,7 @@ func (a *ReadView) ScanLedgers(lo, hi uint32) (iter.Seq2[ledger.Entry, error], e
 			// error here is deliberately dropped — the walk retries when it
 			// reaches the chunk, surfacing the failure at its own position.
 			_ = w.open(i + 1)
-			// The read of this chunk starts here. The chunk that the walk
-			// opened ahead has no count until the walk gets to it.
+			// The read of this chunk starts here: the chunk opened ahead has no count yet.
 			countStoreRead(w.tiers[i], geometry.KindLedgers)
 
 			from := max(lo, c.FirstLedger())

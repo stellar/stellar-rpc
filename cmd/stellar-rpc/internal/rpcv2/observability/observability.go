@@ -114,7 +114,6 @@ const (
 	reasonHotStoreClosed         = "db_closed"
 )
 
-// labelDataType is the label that holds the data type of a storage series.
 const labelDataType = "data_type"
 
 // Values of the store label on storage_reads_total.
@@ -264,15 +263,10 @@ func storeReadCollectors(
 	series := func(store string, kind geometry.Kind, value func() uint64) prometheus.Collector {
 		return prometheus.NewCounterFunc(prometheus.CounterOpts{
 			Namespace: namespace, Subsystem: subsystemStorage, Name: "reads_total",
-			Help: "reads of stored ledgers and events, by the store that served them " +
+			Help: "reads of stored ledgers and events, by store " +
 				"(rocksdb holds the newest ledgers, immutable_files the older ones) and by data type; " +
-				"one read is one time that a request starts to read a chunk " +
-				"(10,000 consecutive ledgers), for any number of ledgers or events in it: " +
-				"one request can read a chunk more than one time; " +
-				"a read that fails after its start still counts; " +
-				"the reads that build the immutable files are not counted, " +
-				"but the few reads of the node itself at its start are; " +
-				"a transaction hash lookup is not counted, but the ledger read that follows it is",
+				"one read is one time that a request starts to read a chunk (10,000 consecutive ledgers); " +
+				"a transaction hash lookup is not counted",
 			ConstLabels: prometheus.Labels{"store": store, labelDataType: string(kind)},
 		}, func() float64 { return float64(value()) })
 	}
