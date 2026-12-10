@@ -1,6 +1,7 @@
 package observability
 
 import (
+	"slices"
 	"testing"
 	"time"
 
@@ -41,11 +42,11 @@ func gather(t *testing.T, reg *prometheus.Registry) map[string]float64 {
 	for _, mf := range families {
 		for _, metric := range mf.GetMetric() {
 			name := mf.GetName()
-			if labels := metric.GetLabel(); len(labels) == 1 &&
-				(labels[0].GetName() == "reason" || labels[0].GetName() == "task") {
+			if labels := metric.GetLabel(); len(labels) == 1 && slices.Contains(
+				[]string{"reason", "task", "data_type"}, labels[0].GetName()) {
 				name += "{" + labels[0].GetValue() + "}"
 			} else {
-				require.Empty(t, labels, "%s: only the reason and task labels are expected", name)
+				require.Empty(t, labels, "%s: only the reason, task and data_type labels are expected", name)
 			}
 			switch {
 			case metric.GetGauge() != nil:

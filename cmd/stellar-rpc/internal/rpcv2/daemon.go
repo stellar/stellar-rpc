@@ -317,6 +317,8 @@ func runDaemonWith(ctx context.Context, configPath string, opts daemonOptions) e
 		})
 	}
 
+	serveReads = withRocksDBStats(serveReads, registry)
+
 	// --- Assemble the StartConfig and run the daemon body once. ---
 	start := startConfig(
 		cfg, cat, logger, backend, core.live, serveReads, metrics, sink, retention)
@@ -454,6 +456,19 @@ func newPreflightPool(
 		CoreRequestTimeout: deref(cfg.CaptiveCore.Timeout),
 		MemoryLimit:        uint64(deref(p.MemoryLimit)),
 	})
+}
+
+// withRocksDBStats registers the RocksDB gauges and returns serve with one step
+// added: it gives the gauges their source. They read the open databases through
+// the query registry, which exists only from the time the node serves.
+func withRocksDBStats(
+	serve func(context.Context, *query.Registry, net.Listener) error, registry *prometheus.Registry,
+) func(context.Context, *query.Registry, net.Listener) error {
+	stats := observability.NewRocksDBStats(registry, host.StellarPrometheusNamespace)
+	return func(ctx context.Context, reg *query.Registry, listener net.Listener) error {
+		stats.SetSource(reg.RocksDBStats)
+		return serve(ctx, reg, listener)
+	}
 }
 
 // buildSinks resolves the control-plane Metrics + per-type ingest sink, defaulting

@@ -57,7 +57,9 @@ type Registry struct {
 	handles atomic.Pointer[handleSet]
 
 	// mu serializes handle updates (publish/discard/close) so a lost update cannot
-	// drop a concurrently published handle. Also guards closing.
+	// drop a concurrently published handle. Also guards closing. RocksDBStats
+	// holds it for a reading at each metrics scrape, if it is free. The ingestion loop takes
+	// mu at each chunk boundary, so the time under mu must stay short.
 	mu sync.Mutex
 
 	// closing holds handles unpublished by DiscardHandle but not yet closed because
@@ -242,11 +244,43 @@ func (r *Registry) TryCloseHandle(c chunk.ID) bool {
 	return true
 }
 
+// RocksDBStats returns the sum of the RocksDB state of all open hot databases.
+// It returns false when the sum would not be complete: no database is open,
+// one database gave no reading, or mu is busy.
+func (r *Registry) RocksDBStats() (hotchunk.Stats, bool) {
+	// The reading runs under mu so that it cannot make TryCloseHandle fail.
+	// TryCloseHandle also takes mu, and it gives up on a database that has a
+	// reader.
+	//
+	// The reading does not wait for mu. At shutdown, Close holds mu for a
+	// long time, and a metrics scrape must not wait that long.
+	if !r.mu.TryLock() {
+		return hotchunk.Stats{}, false
+	}
+	defer r.mu.Unlock()
+
+	var sum hotchunk.Stats
+	read := 0
+	for _, dbs := range []map[chunk.ID]*hotchunk.DB{r.handles.Load().byChunk, r.closing} {
+		for _, db := range dbs {
+			stats, ok := db.Stats()
+			if !ok {
+				return hotchunk.Stats{}, false
+			}
+			sum.Add(stats)
+			read++
+		}
+	}
+	return sum, read > 0
+}
+
 // Close closes every hot handle — both published and awaiting-close — and clears
 // the sets. Called once on clean shutdown, after ingestion and lifecycle have
-// stopped, so nothing races it; handle Close is idempotent, so the live chunk
-// (also closed by the ingestion loop) double-closes harmlessly. The catalog is
-// caller-owned and is not closed here.
+// stopped. A metrics scrape can still call RocksDBStats beside it, which is
+// safe: both hold mu for the sets, and each handle's own lock orders a reading
+// and the close. Handle Close is idempotent, so the live chunk (also closed by
+// the ingestion loop) double-closes harmlessly. The catalog is caller-owned and
+// is not closed here.
 func (r *Registry) Close() {
 	r.mu.Lock()
 	defer r.mu.Unlock()

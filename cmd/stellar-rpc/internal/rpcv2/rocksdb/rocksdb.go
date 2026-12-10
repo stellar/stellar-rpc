@@ -542,6 +542,40 @@ func (s *Store) CloseIfIdle() (bool, error) {
 	return true, nil
 }
 
+// propSSTBytes is the property name Stats and logOpenState read.
+// TestStore_StatsPropertyExists fails when the linked RocksDB does not know it.
+const propSSTBytes = "rocksdb.total-sst-files-size"
+
+// Stats is one reading of a store's state, from values RocksDB keeps in memory.
+type Stats struct {
+	// SSTBytes is the size on disk of each column family's SST files, by
+	// column family name. Data still in a memtable is not in it.
+	SSTBytes map[string]uint64
+}
+
+// Stats reads the store's state. It returns false when the store is torn
+// down, or when a Close holds or waits for the lifecycle lock. It does not
+// count as an operation after a deferred close. A store that CloseIfIdle
+// could not tear down yet still gives a reading: its files are on disk.
+//
+// Stats does no disk I/O and does not wait for the lifecycle lock, so a
+// caller can hold a lock of its own across the call. The only lock it waits
+// for is RocksDB's own mutex, which each property read takes.
+func (s *Store) Stats() (Stats, bool) {
+	if !s.mu.TryRLock() {
+		return Stats{}, false
+	}
+	defer s.mu.RUnlock()
+	if s.db == nil {
+		return Stats{}, false
+	}
+	stats := Stats{SSTBytes: make(map[string]uint64, len(s.cfHandles))}
+	for name, cfh := range s.cfHandles {
+		stats.SSTBytes[name] = s.uintPropertyCF(propSSTBytes, cfh)
+	}
+	return stats, true
+}
+
 // multiGetInto reads one share of a BatchMultiGet's keys in one batched call
 // and copies each value found into results at the key's position.
 func (s *Store) multiGetInto(cfh *grocksdb.ColumnFamilyHandle, keys, results [][]byte) (err error) {
@@ -974,7 +1008,7 @@ func logOpenState(log *supportlog.Entry, abs, walDir string, s *Store, elapsed t
 	// always-empty default CF, so sum each across every CF instead.
 	memtable := s.sumUintPropertyCF("rocksdb.cur-size-active-mem-table")
 	l0Count := s.sumUintPropertyCF("rocksdb.num-files-at-level0")
-	sstSize := s.sumUintPropertyCF("rocksdb.total-sst-files-size")
+	sstSize := s.sumUintPropertyCF(propSSTBytes)
 	walSize := walDirSize(walDir) // DB-level: one WAL spans all CFs.
 
 	log.Infof(
@@ -996,11 +1030,19 @@ func logOpenState(log *supportlog.Entry, abs, walDir string, s *Store, elapsed t
 func (s *Store) sumUintPropertyCF(name string) uint64 {
 	var total uint64
 	for _, cfh := range s.cfHandles {
-		if n, err := strconv.ParseUint(s.db.GetPropertyCF(name, cfh), 10, 64); err == nil {
-			total += n
-		}
+		total += s.uintPropertyCF(name, cfh)
 	}
 	return total
+}
+
+// uintPropertyCF reads an unsigned-integer RocksDB property of one CF.
+// An empty or unparseable value counts as zero.
+func (s *Store) uintPropertyCF(name string, cfh *grocksdb.ColumnFamilyHandle) uint64 {
+	n, err := strconv.ParseUint(s.db.GetPropertyCF(name, cfh), 10, 64)
+	if err != nil {
+		return 0
+	}
+	return n
 }
 
 // walDirSize sums *.log file sizes in dir (RocksDB exposes no
