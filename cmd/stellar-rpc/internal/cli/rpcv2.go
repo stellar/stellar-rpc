@@ -55,6 +55,9 @@ func (e *Entry) runRPCv2(cmd *cobra.Command, configPath string, printRuntimeConf
 	if configPath == "" {
 		return errors.New("tiered storage needs a new config file: pass --" + ConfigPathFlag + " or set " + ConfigPathEnv)
 	}
+	if err := refuseRPCv1File(configPath); err != nil {
+		return err
+	}
 	if printRuntimeConfig {
 		cfg, err := v2config.LoadConfigWithFlags(configPath, cmd.Flags())
 		if err != nil {

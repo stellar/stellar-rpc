@@ -181,6 +181,24 @@ func TestRPCv2RequiresConfigFile(t *testing.T) {
 	assert.Contains(t, f.stderr.String(), ConfigPathEnv)
 }
 
+func TestRPCv2RefusesRPCv1Config(t *testing.T) {
+	path := writeFile(t, "v1.toml", "ENDPOINT = \"localhost:8000\"\nNETWORK_PASSPHRASE = \"x\"\n")
+	for name, args := range map[string][]string{
+		"run":                  {enableFlag, configPathFlag, path},
+		"print-runtime-config": {enableFlag, configPathFlag, path, "--print-runtime-config"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := &fakeEntry{}
+			require.Equal(t, 1, f.run(args, nil))
+			assert.Equal(t, 0, f.v2calls, "tiered storage must not start")
+
+			out := f.stderr.String()
+			assert.Contains(t, out, "appears to be for --storage-engine=legacy")
+			assert.Contains(t, out, path)
+		})
+	}
+}
+
 func TestRPCv2IgnoresRPCv1EnvVars(t *testing.T) {
 	path := writeFile(t, "v2.toml", "[storage]\ndata_path = \"/tmp/x\"\n")
 	env := map[string]string{
