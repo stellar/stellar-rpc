@@ -16,7 +16,7 @@ const (
 )
 
 func (d *Daemon) registerMetrics() {
-	host.RegisterProcessMetrics(d.metricsRegistry, d.logger)
+	host.RegisterProcessMetrics(d.metricsRegistry, d.logger, host.PrometheusNamespace)
 }
 
 func (d *Daemon) MetricsRegistry() *prometheus.Registry {

@@ -9,13 +9,14 @@ import (
 	"github.com/stellar/go-stellar-sdk/xdr"
 )
 
-// PrometheusNamespace is the metrics namespace used by the RPC service.
-// TODO: deprecate and rename to stellar_rpc
+// PrometheusNamespace is the old metrics namespace, which the rpcv1 metrics
+// use. rpcv1 serves each of these metrics under StellarPrometheusNamespace
+// too (see AliasStellarNamespace). A later release removes the soroban_rpc
+// names.
 const PrometheusNamespace = "soroban_rpc"
 
-// StellarPrometheusNamespace is the namespace for new metrics. The metrics
-// under PrometheusNamespace keep that name, which operators' dashboards
-// use, until they move here too.
+// StellarPrometheusNamespace is the namespace of all rpcv2 metrics, of new
+// rpcv1 metrics, and of the second name of each old rpcv1 metric.
 const StellarPrometheusNamespace = "stellar_rpc"
 
 // Daemon defines the interface that the Daemon would be implementing.
