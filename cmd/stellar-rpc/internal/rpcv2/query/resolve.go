@@ -21,8 +21,8 @@ import (
 // Within the serving model this is unreachable for an in-window read: coverage
 // is published before the old store is discarded, routing prefers cold, and
 // the window gates keep below-floor and above-latest reads out. Every
-// occurrence is therefore counted and logged (see unavailable) so a violated
-// invariant is visible to operators instead of silent.
+// occurrence that a caller gets is therefore counted and logged (see
+// unavailable) so a violated invariant is visible to operators instead of silent.
 var ErrUnavailable = errors.New("query: chunk has no serving store")
 
 // unavailableResolves counts reads that found no serving store for a chunk.
