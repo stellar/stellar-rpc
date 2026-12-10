@@ -266,7 +266,7 @@ func storeReadCollectors(
 			Help: "reads of stored ledgers and events, by store " +
 				"(rocksdb holds the newest ledgers, immutable_files the older ones) and by data type; " +
 				"one read is one time that a request starts to read a chunk (10,000 consecutive ledgers); " +
-				"a transaction hash lookup is not counted",
+				"a transaction hash lookup is not counted, but the ledger read after it is",
 			ConstLabels: prometheus.Labels{"store": store, labelDataType: string(kind)},
 		}, func() float64 { return float64(value()) })
 	}
