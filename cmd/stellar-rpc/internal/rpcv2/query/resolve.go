@@ -45,6 +45,15 @@ func (a *ReadView) unavailable(c chunk.ID, k geometry.Kind) error {
 	return ErrUnavailable
 }
 
+// ledgersUnavailable is unavailable for an error of resolveLedgers: it counts
+// and logs when err is ErrUnavailable, and returns err in each case.
+func (a *ReadView) ledgersUnavailable(c chunk.ID, err error) error {
+	if errors.Is(err, ErrUnavailable) {
+		return a.unavailable(c, geometry.KindLedgers)
+	}
+	return err
+}
+
 // storeReads counts, for one kind, the reads that each store serves.
 type storeReads struct{ rocksDB, immutableFiles atomic.Uint64 }
 
@@ -148,7 +157,7 @@ func (a *ReadView) resolveTier(c chunk.ID, k geometry.Kind) (tier, *hotchunk.DB,
 func (a *ReadView) Ledgers(c chunk.ID) (LedgerReader, error) {
 	r, closeFn, t, err := a.resolveLedgers(c)
 	if err != nil {
-		return nil, err
+		return nil, a.ledgersUnavailable(c, err)
 	}
 	countStoreRead(t, geometry.KindLedgers)
 	if closeFn != nil {
@@ -174,8 +183,11 @@ func (a *ReadView) WithLedger(seq uint32, fn func(raw []byte) error) error {
 // resolveLedgers is Ledgers without the view registration: the returned close is
 // the CALLER's to run (nil for the registry-owned hot facade). ScanLedgers uses
 // it to close each cold reader as the walk passes its chunk instead of holding
-// every reader until Release. It also returns the tier and counts no read:
-// the caller counts one (countStoreRead) when it starts to read the chunk.
+// every reader until Release. It also returns the tier and counts nothing:
+// the caller counts one read (countStoreRead) when it starts to read the
+// chunk, and counts a chunk with no store (ledgersUnavailable) when it gives
+// the error to its own caller. ScanLedgers resolves one chunk ahead and drops
+// that error, so a count here would be for a chunk that no read got to.
 func (a *ReadView) resolveLedgers(c chunk.ID) (LedgerReader, func() error, tier, error) {
 	t, db, err := a.resolveTier(c, geometry.KindLedgers)
 	if err != nil {
@@ -191,7 +203,7 @@ func (a *ReadView) resolveLedgers(c chunk.ID) (LedgerReader, func() error, tier,
 	case tierHot:
 		return db.Ledgers(), nil, t, nil
 	default:
-		return nil, nil, tierNone, a.unavailable(c, geometry.KindLedgers)
+		return nil, nil, tierNone, ErrUnavailable
 	}
 }
 
