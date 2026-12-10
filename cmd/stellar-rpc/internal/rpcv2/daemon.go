@@ -265,6 +265,18 @@ func runDaemonWith(ctx context.Context, configPath string, opts daemonOptions) e
 	registry := prometheus.NewRegistry()
 	host.RegisterProcessMetrics(registry, logger, host.StellarPrometheusNamespace)
 	metrics, sink := buildSinks(opts, registry)
+	// Only the admin server serves the registry, so with no admin server
+	// there is no reader for the sizes. The task holds no state that needs a
+	// clean stop, so nothing waits for it: a stalled disk would then block the
+	// exit. It starts here and not with the serving, because the files grow
+	// fastest in the startup backfill.
+	if cfg.Service.AdminEndpoint != "" {
+		measureCtx, stopMeasure := context.WithCancel(ctx)
+		defer stopMeasure()
+		go observability.NewImmutableFiles(registry, host.StellarPrometheusNamespace, cat.Layout().Roots(),
+			captiveCoreStoragePath(cfg.CaptiveCore, cfg.Storage.DataPath)).
+			Run(measureCtx, immutableFilesInterval, logger)
+	}
 
 	// --- Captive-core state access for the three endpoints that need it, plus
 	// simulateTransaction's preflight pool. Built once, before the daemon body:
@@ -456,6 +468,19 @@ func newPreflightPool(
 	})
 }
 
+// immutableFilesInterval is the time between two measurements of the immutable
+// files. One measurement lists each directory of the five trees.
+const immutableFilesInterval = 5 * time.Minute
+
+// captiveCoreStoragePath is the directory where captive core makes the
+// directories for its files.
+func captiveCoreStoragePath(ing config.CaptiveCoreConfig, dataDir string) string {
+	if ing.StoragePath != "" {
+		return ing.StoragePath
+	}
+	return filepath.Join(dataDir, "captive-core")
+}
+
 // buildSinks resolves the control-plane Metrics + per-type ingest sink, defaulting
 // each to a Prometheus implementation on the shared registry when unset.
 func buildSinks(opts daemonOptions, registry *prometheus.Registry) (observability.Metrics, ingest.MetricSink) {
@@ -604,10 +629,7 @@ func newCaptiveCoreOpeners(
 		binaryPath = found
 	}
 
-	storagePath := ing.StoragePath
-	if storagePath == "" {
-		storagePath = filepath.Join(dataDir, "captive-core")
-	}
+	storagePath := captiveCoreStoragePath(ing, dataDir)
 
 	// One set of params for both openers; the HTTP settings are applied per toml
 	// below, not passed here.
