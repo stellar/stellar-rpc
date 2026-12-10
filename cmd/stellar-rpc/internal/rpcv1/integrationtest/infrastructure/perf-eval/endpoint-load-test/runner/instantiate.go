@@ -131,9 +131,6 @@ func instantiate(ctx context.Context) error {
 	return nil
 }
 
-// blasterImageBin is the binary's path inside the blaster image.
-const blasterImageBin = "/usr/local/bin/stellar-rpc-blaster"
-
 // fetchBlaster pulls the blaster image from ECR and copies its binary into dir,
 // returning the binary's path and the commit the image was built from.
 func fetchBlaster(ctx context.Context, dir, image, region string) (string, string, error) {
@@ -167,13 +164,20 @@ func fetchBlaster(ctx context.Context, dir, image, region string) (string, strin
 		return "", "", fmt.Errorf("blaster image %s has no revision label", image)
 	}
 
+	// the entrypoint is the binary's path inside the image
+	entrypoint, err := harness.Output(ctx, nil, "docker", "inspect", "--format",
+		`{{ index .Config.Entrypoint 0 }}`, image)
+	if err != nil {
+		return "", "", fmt.Errorf("reading blaster image entrypoint: %w", err)
+	}
+
 	container, err := harness.Output(ctx, nil, "docker", "create", image)
 	if err != nil {
 		return "", "", fmt.Errorf("creating blaster container: %w", err)
 	}
 	defer func() { _, _ = harness.Output(context.WithoutCancel(ctx), nil, "docker", "rm", container) }()
 	bin := filepath.Join(dir, "stellar-rpc-blaster")
-	if _, err := harness.Output(ctx, nil, "docker", "cp", container+":"+blasterImageBin, bin); err != nil {
+	if _, err := harness.Output(ctx, nil, "docker", "cp", container+":"+entrypoint, bin); err != nil {
 		return "", "", fmt.Errorf("copying blaster binary out of the image: %w", err)
 	}
 	logger.Infof("stellar-rpc-blaster at %s", sha)
