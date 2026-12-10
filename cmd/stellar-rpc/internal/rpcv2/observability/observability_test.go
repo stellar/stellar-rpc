@@ -8,6 +8,8 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/geometry"
 )
 
 // ---------------------------------------------------------------------------
@@ -45,8 +47,11 @@ func gather(t *testing.T, reg *prometheus.Registry) map[string]float64 {
 			if labels := metric.GetLabel(); len(labels) == 1 && slices.Contains(
 				[]string{"reason", "task", "data_type"}, labels[0].GetName()) {
 				name += "{" + labels[0].GetValue() + "}"
+			} else if len(labels) == 2 && labels[0].GetName() == "data_type" && labels[1].GetName() == "store" {
+				name += "{" + labels[1].GetValue() + "," + labels[0].GetValue() + "}" // sorted by name
 			} else {
-				require.Empty(t, labels, "%s: only the reason, task and data_type labels are expected", name)
+				require.Empty(t, labels,
+					"%s: only one of the reason, task and data_type labels, or the store and data_type labels, are expected", name)
 			}
 			switch {
 			case metric.GetGauge() != nil:
@@ -90,6 +95,14 @@ func TestPrometheusMetrics_RegistersAndRecords(t *testing.T) {
 	} {
 		series := integrity + "{" + reason + "}"
 		require.Contains(t, values, series, "every reason is exported, zero included")
+		delete(values, series)
+	}
+	// The read counts are process-wide tallies too.
+	for _, series := range []string{
+		"{rocksdb,ledgers}", "{immutable_files,ledgers}", "{rocksdb,events}", "{immutable_files,events}",
+	} {
+		series = "test_ns_storage_reads_total" + series
+		require.Contains(t, values, series, "each store and data type is exported, zero included")
 		delete(values, series)
 	}
 	mismatch := integrity + "{" + reasonHotTxIndexMismatch + "}"
@@ -149,4 +162,22 @@ func TestPrometheusMetrics_DoubleRegisterPanics(t *testing.T) {
 	NewPrometheusMetrics(reg, "test_ns")
 	assert.Panics(t, func() { NewPrometheusMetrics(reg, "test_ns") },
 		"re-registering the same collectors must panic (one sink per registry)")
+}
+
+// TestStoreReadCollectors pins which tally each storage_reads_total series
+// exports: the store and the data type of the series are the ones of the tally.
+func TestStoreReadCollectors(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	reg.MustRegister(storeReadCollectors("test_ns", func(kind geometry.Kind) (uint64, uint64) {
+		if kind == geometry.KindLedgers {
+			return 1, 2
+		}
+		return 3, 4
+	})...)
+	assert.Equal(t, map[string]float64{
+		"test_ns_storage_reads_total{rocksdb,ledgers}":         1,
+		"test_ns_storage_reads_total{immutable_files,ledgers}": 2,
+		"test_ns_storage_reads_total{rocksdb,events}":          3,
+		"test_ns_storage_reads_total{immutable_files,events}":  4,
+	}, gather(t, reg))
 }

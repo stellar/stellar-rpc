@@ -38,7 +38,7 @@ func NewRocksDBStats(registry *prometheus.Registry, namespace string) *RocksDBSt
 				"not included: a closed database that waits for its deletion, the catalog database, "+
 				"and data not yet written to a file "+
 				"(no value until the node starts to serve, and none after ingestion stops)",
-			"data_type"),
+			labelDataType),
 	}
 	registry.MustRegister(r)
 	return r

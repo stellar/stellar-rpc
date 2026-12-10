@@ -250,6 +250,75 @@ func TestUnavailableResolves_CountsNoServingStore(t *testing.T) {
 	assert.Equal(t, before+2, UnavailableResolves())
 }
 
+// storeReadCounts is the four read tallies. They are process-wide, so a test
+// compares them with their values at its start.
+type storeReadCounts struct{ ledgersDB, ledgersFiles, eventsDB, eventsFiles uint64 }
+
+func readStoreReadCounts() storeReadCounts {
+	var c storeReadCounts
+	c.ledgersDB, c.ledgersFiles = StoreReads(geometry.KindLedgers)
+	c.eventsDB, c.eventsFiles = StoreReads(geometry.KindEvents)
+	return c
+}
+
+// TestStoreReads pins that each start of a read of a chunk counts one read
+// for the store that serves the chunk and for the kind of the read, and that
+// a chunk with no store counts nothing.
+func TestStoreReads(t *testing.T) {
+	const cold, hot, none chunk.ID = 9, 10, 11
+	a, _ := viewFor(t, func(cat *catalog.Catalog, r *Registry) {
+		require.NoError(t, cat.FlipChunkFrozen(cold, geometry.KindLedgers))
+		require.NoError(t, cat.FlipChunkFrozen(cold, geometry.KindEvents))
+		db, err := hotchunk.Open(cat.Layout().HotChunkDirs(hot), hot, cat, silentLogger())
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = db.Close() })
+		require.NoError(t, cat.FlipHotReady(hot))
+		r.PublishHandle(hot, db)
+	})
+	want := readStoreReadCounts()
+	check := func(what string) {
+		t.Helper()
+		require.Equal(t, want, readStoreReadCounts(), what)
+	}
+
+	_, err := a.Ledgers(cold)
+	require.NoError(t, err)
+	want.ledgersFiles++
+	check("ledgers from the immutable files")
+
+	_, err = a.Ledgers(hot)
+	require.NoError(t, err)
+	want.ledgersDB++
+	check("ledgers from RocksDB")
+
+	_, err = a.Events(cold)
+	require.NoError(t, err)
+	want.eventsFiles++
+	check("events from the immutable files")
+
+	_, err = a.Events(hot)
+	require.NoError(t, err)
+	want.eventsDB++
+	check("events from RocksDB")
+
+	// The file is not on disk, so the read fails after its start. The read
+	// still counts, and the missing file has its own counter.
+	err = a.WithLedger(cold.FirstLedger(), func([]byte) error { return nil })
+	require.Error(t, err)
+	want.ledgersFiles++
+	check("a point read")
+
+	_, err = a.Ledgers(none)
+	require.ErrorIs(t, err, ErrUnavailable)
+	check("no store for ledgers")
+	_, err = a.Events(none)
+	require.ErrorIs(t, err, ErrUnavailable)
+	check("no store for events")
+
+	db, files := StoreReads(geometry.KindTxHash)
+	assert.Zero(t, db+files, "a transaction hash lookup does not go through routing")
+}
+
 // TestReadViewWithLedger_SubGenesisIsNotFound pins the guard that keeps corrupt
 // input from crashing the process: chunk.IDFromLedger panics below the genesis
 // ledger, so a sequence naming one must be rejected before routing sees it, with

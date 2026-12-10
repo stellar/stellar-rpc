@@ -58,6 +58,13 @@ func TestRunDaemon_ExposesProcessMetrics(t *testing.T) {
 	assert.Contains(t, body, "stellar_rpc_storage_rocksdb_chunks 1")
 	// The RocksDB gauges read the databases of the node that serves.
 	assert.Contains(t, body, `stellar_rpc_storage_rocksdb_sst_bytes{data_type="ledgers"} `)
+	// The read counts have a series for each store and data type from the start.
+	for _, labels := range []string{
+		`data_type="ledgers",store="rocksdb"`, `data_type="ledgers",store="immutable_files"`,
+		`data_type="events",store="rocksdb"`, `data_type="events",store="immutable_files"`,
+	} {
+		assert.Contains(t, body, "stellar_rpc_storage_reads_total{"+labels+"} ")
+	}
 	// This node has no chunk to backfill, so no plan sets the remaining work.
 	assert.Contains(t, body, "stellar_rpc_ingest_ledgers_remaining 0")
 	assert.Contains(t, body, "stellar_rpc_ingest_txhash_indexes_remaining 0")

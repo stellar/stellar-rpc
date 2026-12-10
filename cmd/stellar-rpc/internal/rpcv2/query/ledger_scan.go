@@ -4,6 +4,7 @@ import (
 	"iter"
 
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/chunk"
+	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/geometry"
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/stores/ledger"
 )
 
@@ -66,6 +67,9 @@ func (a *ReadView) ScanLedgers(lo, hi uint32) (iter.Seq2[ledger.Entry, error], e
 			// error here is deliberately dropped — the walk retries when it
 			// reaches the chunk, surfacing the failure at its own position.
 			_ = w.open(i + 1)
+			// The read of this chunk starts here. The chunk that the walk
+			// opened ahead has no count until the walk gets to it.
+			countStoreRead(w.tiers[i], geometry.KindLedgers)
 
 			from := max(lo, c.FirstLedger())
 			to := min(hi, c.LastLedger())
@@ -86,6 +90,7 @@ type ledgerWalk struct {
 	view    *ReadView
 	chunks  []chunk.ID
 	readers map[int]LedgerReader
+	tiers   map[int]tier
 	closers map[int]func() error
 }
 
@@ -97,16 +102,18 @@ func (w *ledgerWalk) open(i int) error {
 	}
 	if w.readers == nil {
 		w.readers = map[int]LedgerReader{}
+		w.tiers = map[int]tier{}
 		w.closers = map[int]func() error{}
 	}
 	if _, ok := w.readers[i]; ok {
 		return nil
 	}
-	r, closeFn, err := w.view.resolveLedgers(w.chunks[i])
+	r, closeFn, t, err := w.view.resolveLedgers(w.chunks[i])
 	if err != nil {
 		return err
 	}
 	w.readers[i] = r
+	w.tiers[i] = t
 	if closeFn != nil {
 		w.closers[i] = closeFn
 	}
@@ -117,6 +124,7 @@ func (w *ledgerWalk) open(i int) error {
 // closed) as the walk passes it.
 func (w *ledgerWalk) closeChunk(i int) {
 	delete(w.readers, i)
+	delete(w.tiers, i)
 	if closeFn, ok := w.closers[i]; ok {
 		delete(w.closers, i)
 		if err := closeFn(); err != nil {

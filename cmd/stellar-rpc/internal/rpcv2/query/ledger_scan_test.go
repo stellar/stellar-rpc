@@ -171,6 +171,54 @@ func TestScanLedgers_ColdHotBorder(t *testing.T) {
 	assert.Equal(t, rpcv2test.ZeroTxLCMBytes(t, c1.FirstLedger()+1), payloads[3])
 }
 
+// TestScanLedgers_CountsOnlyChunksItReads pins that a scan counts a read for
+// a chunk when it starts to read it, and not for the chunk that it opens
+// ahead: a scan that stops in its first chunk counts one read.
+func TestScanLedgers_CountsOnlyChunksItReads(t *testing.T) {
+	cat := openTestCatalog(t, silentLogger())
+	r := NewRegistry(cat, geometry.NewRetention(0, 0))
+	const c0, c1 = chunk.ID(5), chunk.ID(6)
+
+	// c0 is in an immutable file, c1 is in RocksDB.
+	packPath := cat.Layout().LedgerPackPath(c0)
+	require.NoError(t, os.MkdirAll(filepath.Dir(packPath), 0o755))
+	cw, err := ledger.NewColdWriter(packPath, c0.LastLedger()-1, ledger.ColdWriterOptions{})
+	require.NoError(t, err)
+	require.NoError(t, cw.AppendLedger(c0.LastLedger()-1, []byte("a")))
+	require.NoError(t, cw.AppendLedger(c0.LastLedger(), []byte("b")))
+	require.NoError(t, cw.Commit())
+	require.NoError(t, cat.FlipChunkFrozen(c0, geometry.KindLedgers))
+	seedHotLedgers(t, cat, r, c1, c1.FirstLedger(), c1.FirstLedger()+1)
+	r.SetLatestLedger(c1.FirstLedger()+1, CloseTimeAt(0))
+
+	scan := func(stopAfter int) {
+		t.Helper()
+		a, err := r.NewReadView()
+		require.NoError(t, err)
+		defer a.Release()
+		entries, err := a.ScanLedgers(c0.LastLedger()-1, c1.FirstLedger()+1)
+		require.NoError(t, err)
+		n := 0
+		for _, ierr := range entries {
+			require.NoError(t, ierr)
+			if n++; n == stopAfter {
+				break
+			}
+		}
+		require.Equal(t, stopAfter, n)
+	}
+	want := readStoreReadCounts()
+
+	scan(1) // stops in c0, with c1 open ahead
+	want.ledgersFiles++
+	require.Equal(t, want, readStoreReadCounts(), "the chunk that the scan opened ahead has no count")
+
+	scan(4) // reads both chunks
+	want.ledgersFiles++
+	want.ledgersDB++
+	require.Equal(t, want, readStoreReadCounts(), "each chunk that the scan reads has one count")
+}
+
 // coldMarkerPack writes a one-entry cold pack for chunk c at its first ledger
 // and freezes the ledgers kind, so the chunk routes cold.
 func coldMarkerPack(t *testing.T, cat *catalog.Catalog, c chunk.ID) {

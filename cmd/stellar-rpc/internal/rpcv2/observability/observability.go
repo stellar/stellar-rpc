@@ -7,6 +7,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/chunk"
+	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/geometry"
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/query"
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/rocksdb"
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/stores"
@@ -111,6 +112,15 @@ const (
 	reasonFileCorrupt            = "file_corrupt"
 	reasonHotTxIndexMismatch     = "db_txhash_mismatch"
 	reasonHotStoreClosed         = "db_closed"
+)
+
+// labelDataType is the label that holds the data type of a storage series.
+const labelDataType = "data_type"
+
+// Values of the store label on storage_reads_total.
+const (
+	storeRocksDB        = "rocksdb"
+	storeImmutableFiles = "immutable_files"
 )
 
 // Values of the task label on ingest_task_retries_total.
@@ -242,7 +252,39 @@ func NewPrometheusMetrics(registry *prometheus.Registry, namespace string) *Prom
 		integrityErrorsFunc(reasonFileCorrupt, stores.CorruptFileReads),
 		integrityErrorsFunc(reasonHotStoreClosed, rocksdb.DeferredCloseOps),
 	)
+	registry.MustRegister(storeReadCollectors(namespace, query.StoreReads)...)
 	return m
+}
+
+// storeReadCollectors returns the storage_reads_total series: one for each
+// store and data type. read gives the two tallies of a data type.
+func storeReadCollectors(
+	namespace string, read func(geometry.Kind) (rocksDB, immutableFiles uint64),
+) []prometheus.Collector {
+	series := func(store string, kind geometry.Kind, value func() uint64) prometheus.Collector {
+		return prometheus.NewCounterFunc(prometheus.CounterOpts{
+			Namespace: namespace, Subsystem: subsystemStorage, Name: "reads_total",
+			Help: "reads of stored ledgers and events, by the store that served them " +
+				"(rocksdb holds the newest ledgers, immutable_files the older ones) and by data type; " +
+				"one read is one time that a request starts to read a chunk " +
+				"(10,000 consecutive ledgers), for any number of ledgers or events in it: " +
+				"one request can read a chunk more than one time; " +
+				"a read that fails after its start still counts; " +
+				"the reads that build the immutable files are not counted, " +
+				"but the few reads of the node itself at its start are; " +
+				"a transaction hash lookup is not counted, but the ledger read that follows it is",
+			ConstLabels: prometheus.Labels{"store": store, labelDataType: string(kind)},
+		}, func() float64 { return float64(value()) })
+	}
+	kinds := []geometry.Kind{geometry.KindLedgers, geometry.KindEvents}
+	collectors := make([]prometheus.Collector, 0, 2*len(kinds))
+	for _, kind := range kinds {
+		collectors = append(collectors,
+			series(storeRocksDB, kind, func() uint64 { rocksDB, _ := read(kind); return rocksDB }),
+			series(storeImmutableFiles, kind, func() uint64 { _, files := read(kind); return files }),
+		)
+	}
+	return collectors
 }
 
 func (m *PrometheusMetrics) LastCommitted(lastCommitted uint32) {

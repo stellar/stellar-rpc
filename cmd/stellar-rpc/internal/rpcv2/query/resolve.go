@@ -45,6 +45,62 @@ func (a *ReadView) unavailable(c chunk.ID, k geometry.Kind) error {
 	return ErrUnavailable
 }
 
+// storeReads counts, for one kind, the reads that each store serves.
+type storeReads struct{ rocksDB, immutableFiles atomic.Uint64 }
+
+// The counts of the two kinds that routing resolves. Process-wide by design —
+// the metrics exporter reads them via StoreReads.
+//
+//nolint:gochecknoglobals // one tally across all views; read-only outside this file
+var ledgerStoreReads, eventStoreReads storeReads
+
+// StoreReads returns the process-wide count of reads of kind k that RocksDB
+// served and that the immutable files served, in that order. One read is one
+// time that a view starts to read a chunk, for any number of ledgers or events
+// in it: one request can read a chunk more than one time. Ledgers and Events
+// count when they give the reader to the caller, so a caller that takes a
+// reader and reads nothing still counts. A read that fails after its start
+// still counts. Only reads through a view count: the reads of
+// backfill and of the freeze do not. Only ledgers and events have a count: a
+// transaction hash lookup does not go through routing.
+func StoreReads(k geometry.Kind) (uint64, uint64) {
+	reads := storeReadsOf(k)
+	if reads == nil {
+		return 0, 0
+	}
+	return reads.rocksDB.Load(), reads.immutableFiles.Load()
+}
+
+func storeReadsOf(k geometry.Kind) *storeReads {
+	switch k {
+	case geometry.KindLedgers:
+		return &ledgerStoreReads
+	case geometry.KindEvents:
+		return &eventStoreReads
+	default:
+		return nil
+	}
+}
+
+// countStoreRead counts one read of kind k from the store of tier t. The
+// caller counts when the read starts and not when routing resolves the chunk:
+// ScanLedgers resolves one chunk ahead, and the walk can stop before it.
+// Ledgers and Events count when they give the reader to the caller, which
+// then reads from it.
+func countStoreRead(t tier, k geometry.Kind) {
+	reads := storeReadsOf(k)
+	if reads == nil {
+		return
+	}
+	switch t {
+	case tierCold:
+		reads.immutableFiles.Add(1)
+	case tierHot:
+		reads.rocksDB.Add(1)
+	case tierNone:
+	}
+}
+
 // LedgerReader is the per-chunk ledger read surface the range queries consume,
 // satisfied by both the hot store and the cold pack reader. It deliberately omits
 // LastSeq (the two tiers' signatures differ) since routing reads within an
@@ -97,10 +153,11 @@ func (a *ReadView) resolveTier(c chunk.ID, k geometry.Kind) (tier, *hotchunk.DB,
 // view-owned — Release closes it; the hot facade is registry-owned. Returns
 // ErrUnavailable when c has no serving home.
 func (a *ReadView) Ledgers(c chunk.ID) (LedgerReader, error) {
-	r, closeFn, err := a.resolveLedgers(c)
+	r, closeFn, t, err := a.resolveLedgers(c)
 	if err != nil {
 		return nil, err
 	}
+	countStoreRead(t, geometry.KindLedgers)
 	if closeFn != nil {
 		a.closers = append(a.closers, closeFn)
 	}
@@ -124,23 +181,24 @@ func (a *ReadView) WithLedger(seq uint32, fn func(raw []byte) error) error {
 // resolveLedgers is Ledgers without the view registration: the returned close is
 // the CALLER's to run (nil for the registry-owned hot facade). ScanLedgers uses
 // it to close each cold reader as the walk passes its chunk instead of holding
-// every reader until Release.
-func (a *ReadView) resolveLedgers(c chunk.ID) (LedgerReader, func() error, error) {
+// every reader until Release. It also returns the tier and counts no read:
+// the caller counts one (countStoreRead) when it starts to read the chunk.
+func (a *ReadView) resolveLedgers(c chunk.ID) (LedgerReader, func() error, tier, error) {
 	t, db, err := a.resolveTier(c, geometry.KindLedgers)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, tierNone, err
 	}
 	switch t {
 	case tierCold:
 		cr, err := ledger.OpenColdReader(a.catalog.Layout().LedgerPackPath(c), a.catalog.Logger())
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, tierNone, err
 		}
-		return cr, cr.Close, nil
+		return cr, cr.Close, t, nil
 	case tierHot:
-		return db.Ledgers(), nil, nil
+		return db.Ledgers(), nil, t, nil
 	default:
-		return nil, nil, a.unavailable(c, geometry.KindLedgers)
+		return nil, nil, tierNone, a.unavailable(c, geometry.KindLedgers)
 	}
 }
 
@@ -167,8 +225,10 @@ func (a *ReadView) Events(c chunk.ID) (event.Reader, error) {
 			return nil, err
 		}
 		a.closers = append(a.closers, cr.Close)
+		countStoreRead(t, geometry.KindEvents)
 		return cr, nil
 	case tierHot:
+		countStoreRead(t, geometry.KindEvents)
 		return db.Events(), nil
 	default:
 		return nil, a.unavailable(c, geometry.KindEvents)
