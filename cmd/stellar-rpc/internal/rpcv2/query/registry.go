@@ -9,6 +9,7 @@ import (
 	"maps"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	supportlog "github.com/stellar/go-stellar-sdk/support/log"
 
@@ -35,6 +36,10 @@ type Registry struct {
 	// Held here rather than in a package var so a test shrinking the window
 	// cannot leak into another test's pages.
 	maxScanLedgers uint32
+
+	// observeRead gets the time of each read of a view. Nil until
+	// SetReadObserver: reads are then not timed.
+	observeRead atomic.Pointer[ReadObserver]
 
 	// latest is the newest fully ingested ledger visible to queries, paired with
 	// its close time so both publish atomically. The ingest loop advances it as
@@ -156,6 +161,12 @@ func NewRegistry(cat *catalog.Catalog, retention geometry.Retention) *Registry {
 	r.handles.Store(&handleSet{byChunk: map[chunk.ID]*hotchunk.DB{}})
 	r.SetLatestLedger(0, UnknownCloseTime())
 	return r
+}
+
+// SetReadObserver makes every view acquired from now on report the time of
+// its reads to observe. See ReadObserver.
+func (r *Registry) SetReadObserver(observe ReadObserver) {
+	r.observeRead.Store(&observe)
 }
 
 // SetLatestLedger publishes seq together with its close time, which callers
@@ -319,10 +330,17 @@ type ReadView struct {
 	// so a view built without it still bounds its pages.
 	maxScanLedgers uint32
 
+	// observeRead is the registry's read observer, copied at acquisition. Nil
+	// means that this view does not time its reads.
+	observeRead ReadObserver
+	// now is the clock of the read timers. Nil means time.Now: only a test
+	// sets it.
+	now func() time.Time
+
 	// closers releases every cold reader this view opened (hot facades are
-	// registry-owned and never appear here). Appended by the resolve methods and
-	// by ScanLedgers' walk backstop, drained by Release — a view's resources live
-	// exactly as long as the view.
+	// registry-owned and never appear here) and reports the time of each read.
+	// Appended by the resolve methods and by ScanLedgers' walk backstop, drained
+	// by Release — a view's resources live exactly as long as the view.
 	closers []func() error
 }
 
@@ -361,6 +379,9 @@ func (r *Registry) NewReadView() (*ReadView, error) {
 		snap:           snap,
 		catalog:        r.catalog,
 		oldest:         &r.oldest,
+	}
+	if observe := r.observeRead.Load(); observe != nil {
+		view.observeRead = *observe
 	}
 	// The oldest-close-time cache rides along outside the three-load order: it
 	// is a pure optimization whose staleness the seq check in OldestCloseTime

@@ -4,7 +4,6 @@ import (
 	"iter"
 
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/chunk"
-	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/geometry"
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/stores/ledger"
 )
 
@@ -64,8 +63,6 @@ func (a *ReadView) ScanLedgers(lo, hi uint32) (iter.Seq2[ledger.Entry, error], e
 			// error here is deliberately dropped — the walk retries when it
 			// reaches the chunk, surfacing the failure at its own position.
 			w.openAhead(i + 1)
-			// The read of this chunk starts here: the chunk opened ahead has no count yet.
-			countStoreRead(cur.tier, geometry.KindLedgers)
 
 			from := max(lo, c.FirstLedger())
 			to := min(hi, c.LastLedger())
@@ -88,10 +85,10 @@ type ledgerWalk struct {
 }
 
 // openChunk is one chunk that the walk holds open. One value holds all three
-// parts, so a reader cannot be there without its tier.
+// parts, so a reader cannot be there without its timer.
 type openChunk struct {
-	reader LedgerReader
-	tier   tier
+	reader LedgerReader // timed by timer
+	timer  *readTimer   // nil when the view has no observer
 	close  func() error // the walk's to run; nil for a hot reader
 }
 
@@ -121,14 +118,14 @@ func (w *ledgerWalk) resolve(i int) error {
 	if _, ok := w.open[i]; ok {
 		return nil
 	}
-	r, closeFn, t, err := w.view.resolveLedgers(w.chunks[i])
+	r, closeFn, timer, err := w.view.resolveLedgers(w.chunks[i])
 	if err != nil {
 		return err
 	}
 	if w.open == nil {
 		w.open = map[int]openChunk{}
 	}
-	w.open[i] = openChunk{reader: r, tier: t, close: closeFn}
+	w.open[i] = openChunk{reader: r, timer: timer, close: closeFn}
 	return nil
 }
 
@@ -137,6 +134,7 @@ func (w *ledgerWalk) resolve(i int) error {
 func (w *ledgerWalk) closeChunk(i int) {
 	c, ok := w.open[i]
 	delete(w.open, i)
+	c.timer.finish()
 	if ok && c.close != nil {
 		if err := c.close(); err != nil {
 			w.view.catalog.Logger().WithError(err).Warn("query: close scanned chunk reader")
