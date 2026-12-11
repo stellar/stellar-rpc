@@ -106,8 +106,8 @@ jobs:
       protocol_version: ${{ matrix.protocol }}
       daemon: ${{ matrix.daemon }}
       # Every leg runs stellar-core 30.0.0; the P29 legs check it at protocol 29.
-      core_deb_version: '30.0.0-3642.0e49751aa.noble'
-      core_docker_img: 'stellar/stellar-core:30.0.0-3642.0e49751aa.noble'
+      core_deb_version: '30.0.1-3715.489e7872b1.noble'
+      core_docker_img: 'stellar/stellar-core:30.0.1-3715.489e7872b1.noble'
     secrets:
       INTERNAL_GO_MODULES_GH_APP_CLIENT_ID: ${{ secrets.INTERNAL_GO_MODULES_GH_APP_CLIENT_ID }}
       INTERNAL_GO_MODULES_GH_APP_PRIVATE_KEY: ${{ secrets.INTERNAL_GO_MODULES_GH_APP_PRIVATE_KEY }}
