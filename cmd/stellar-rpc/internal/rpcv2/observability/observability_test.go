@@ -8,6 +8,9 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/geometry"
+	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/query"
 )
 
 // ---------------------------------------------------------------------------
@@ -45,8 +48,11 @@ func gather(t *testing.T, reg *prometheus.Registry) map[string]float64 {
 			if labels := metric.GetLabel(); len(labels) == 1 && slices.Contains(
 				[]string{"reason", "task", "data_type"}, labels[0].GetName()) {
 				name += "{" + labels[0].GetValue() + "}"
+			} else if len(labels) == 2 && labels[0].GetName() == "data_type" && labels[1].GetName() == "store" {
+				name += "{" + labels[1].GetValue() + "," + labels[0].GetValue() + "}" // sorted by name
 			} else {
-				require.Empty(t, labels, "%s: only the reason, task and data_type labels are expected", name)
+				require.Empty(t, labels,
+					"%s: only one of the reason, task and data_type labels, or the store and data_type labels, are expected", name)
 			}
 			switch {
 			case metric.GetGauge() != nil:
@@ -149,4 +155,39 @@ func TestPrometheusMetrics_DoubleRegisterPanics(t *testing.T) {
 	NewPrometheusMetrics(reg, "test_ns")
 	assert.Panics(t, func() { NewPrometheusMetrics(reg, "test_ns") },
 		"re-registering the same collectors must panic (one sink per registry)")
+}
+
+// TestStoreReadTime pins that each store and data type has a series from the
+// start, and that a read goes to the series of its store and data type with
+// its time in seconds.
+func TestStoreReadTime(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	readTime := NewStoreReadTime(reg, "test_ns")
+	readTime.Observe(query.StoreRocksDB, geometry.KindLedgers, 1*time.Second)
+	readTime.Observe(query.StoreImmutableFiles, geometry.KindLedgers, 2*time.Second)
+	readTime.Observe(query.StoreImmutableFiles, geometry.KindLedgers, 2*time.Second)
+	readTime.Observe(query.StoreRocksDB, geometry.KindEvents, 3*time.Second)
+	readTime.Observe(query.StoreRocksDB, geometry.KindTxHash, time.Second) // no series: dropped
+
+	type series struct {
+		count uint64
+		sum   float64
+	}
+	got := map[string]series{}
+	families, err := reg.Gather()
+	require.NoError(t, err)
+	require.Len(t, families, 1)
+	require.Equal(t, "test_ns_storage_read_duration_seconds", families[0].GetName())
+	for _, metric := range families[0].GetMetric() {
+		labels := metric.GetLabel() // sorted by name: data_type, store
+		require.Len(t, labels, 2)
+		h := metric.GetHistogram()
+		got[labels[1].GetValue()+","+labels[0].GetValue()] = series{h.GetSampleCount(), h.GetSampleSum()}
+	}
+	assert.Equal(t, map[string]series{
+		"rocksdb,ledgers":         {1, 1},
+		"immutable_files,ledgers": {2, 4},
+		"rocksdb,events":          {1, 3},
+		"immutable_files,events":  {0, 0},
+	}, got)
 }

@@ -45,31 +45,28 @@ func (a *ReadView) ScanLedgers(lo, hi uint32) (iter.Seq2[ledger.Entry, error], e
 	a.closers = append(a.closers, w.closeAll)
 	// Open the walk's first window (chunks 0 and 1) now, so their failures
 	// surface to the caller rather than mid-stream.
-	if err := w.open(0); err != nil {
+	if err := w.openAt(0); err != nil {
 		return nil, err
 	}
-	if err := w.open(1); err != nil {
+	if err := w.openAt(1); err != nil {
 		return nil, err
 	}
 
 	return func(yield func(ledger.Entry, error) bool) {
 		for i, c := range chunks {
-			r, ok := w.readers[i]
-			if !ok {
-				if oerr := w.open(i); oerr != nil {
-					yield(ledger.Entry{}, oerr)
-					return
-				}
-				r = w.readers[i]
+			if oerr := w.openAt(i); oerr != nil {
+				yield(ledger.Entry{}, oerr)
+				return
 			}
+			cur := w.open[i]
 			// One-ahead: start the next chunk's open while this one streams. An
 			// error here is deliberately dropped — the walk retries when it
 			// reaches the chunk, surfacing the failure at its own position.
-			_ = w.open(i + 1)
+			w.openAhead(i + 1)
 
 			from := max(lo, c.FirstLedger())
 			to := min(hi, c.LastLedger())
-			for e, ierr := range r.IterateLedgers(from, to) {
+			for e, ierr := range cur.reader.IterateLedgers(from, to) {
 				if !yield(e, ierr) || ierr != nil {
 					return
 				}
@@ -79,47 +76,67 @@ func (a *ReadView) ScanLedgers(lo, hi uint32) (iter.Seq2[ledger.Entry, error], e
 	}, nil
 }
 
-// ledgerWalk is ScanLedgers' reader window: the open readers by chunk index and
-// the cold closers the walk still owes. A ReadView serves one request on one
-// goroutine, so the walk needs no locking.
+// ledgerWalk is ScanLedgers' reader window: the open chunks by chunk index. A
+// ReadView serves one request on one goroutine, so the walk needs no locking.
 type ledgerWalk struct {
-	view    *ReadView
-	chunks  []chunk.ID
-	readers map[int]LedgerReader
-	closers map[int]func() error
+	view   *ReadView
+	chunks []chunk.ID
+	open   map[int]openChunk
 }
 
-// open resolves chunk index i and caches its reader; already-open and
-// out-of-range indexes are no-ops. Cold closers are the walk's to run.
-func (w *ledgerWalk) open(i int) error {
+// openChunk is one chunk that the walk holds open. One value holds all three
+// parts, so a reader cannot be there without its timer.
+type openChunk struct {
+	reader LedgerReader // timed by timer
+	timer  *readTimer   // nil when the view has no observer
+	close  func() error // the walk's to run; nil for a hot reader
+}
+
+// openAt opens chunk index i for the walk's own position, or for the first
+// window at call time: its error goes to the caller, so a chunk with no store
+// counts here. Already-open and out-of-range indexes are no-ops.
+func (w *ledgerWalk) openAt(i int) error {
+	err := w.resolve(i)
+	if err != nil {
+		return w.view.ledgersUnavailable(w.chunks[i], err)
+	}
+	return nil
+}
+
+// openAhead opens chunk index i before the walk gets to it. It drops the
+// error and counts nothing: openAt tries again at the chunk's own position.
+func (w *ledgerWalk) openAhead(i int) {
+	_ = w.resolve(i)
+}
+
+// resolve resolves chunk index i and caches its reader; already-open and
+// out-of-range indexes are no-ops.
+func (w *ledgerWalk) resolve(i int) error {
 	if i >= len(w.chunks) {
 		return nil
 	}
-	if w.readers == nil {
-		w.readers = map[int]LedgerReader{}
-		w.closers = map[int]func() error{}
-	}
-	if _, ok := w.readers[i]; ok {
+	if _, ok := w.open[i]; ok {
 		return nil
 	}
-	r, closeFn, err := w.view.resolveLedgers(w.chunks[i])
+	r, closeFn, timer, err := w.view.resolveLedgers(w.chunks[i])
 	if err != nil {
 		return err
 	}
-	w.readers[i] = r
-	if closeFn != nil {
-		w.closers[i] = closeFn
+	if w.open == nil {
+		w.open = map[int]openChunk{}
 	}
+	w.open[i] = openChunk{reader: r, timer: timer, close: closeFn}
 	return nil
 }
 
 // closeChunk closes chunk index i's cold reader (a no-op for hot or already
 // closed) as the walk passes it.
 func (w *ledgerWalk) closeChunk(i int) {
-	delete(w.readers, i)
-	if closeFn, ok := w.closers[i]; ok {
-		delete(w.closers, i)
-		if err := closeFn(); err != nil {
+	c, ok := w.open[i]
+	delete(w.open, i)
+	c.timer.finish()
+	if ok && c.close != nil {
+		if err := c.close(); err != nil {
 			w.view.catalog.Logger().WithError(err).Warn("query: close scanned chunk reader")
 		}
 	}
@@ -127,7 +144,7 @@ func (w *ledgerWalk) closeChunk(i int) {
 
 // closeAll is the Release backstop: close whatever the walk still holds.
 func (w *ledgerWalk) closeAll() error {
-	for i := range w.closers {
+	for i := range w.open {
 		w.closeChunk(i)
 	}
 	return nil

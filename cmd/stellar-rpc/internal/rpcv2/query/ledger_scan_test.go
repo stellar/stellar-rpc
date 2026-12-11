@@ -171,6 +171,58 @@ func TestScanLedgers_ColdHotBorder(t *testing.T) {
 	assert.Equal(t, rpcv2test.ZeroTxLCMBytes(t, c1.FirstLedger()+1), payloads[3])
 }
 
+// TestScanLedgers_ReportsOnlyChunksItReads pins that a scan reports a read
+// for a chunk that it starts to read, when it leaves the chunk, and not for
+// the chunk that it opens ahead: a scan that stops in its first chunk reports
+// one read.
+func TestScanLedgers_ReportsOnlyChunksItReads(t *testing.T) {
+	cat := openTestCatalog(t, silentLogger())
+	r := NewRegistry(cat, geometry.NewRetention(0, 0))
+	const c0, c1 = chunk.ID(5), chunk.ID(6)
+
+	// c0 is in an immutable file, c1 is in RocksDB.
+	packPath := cat.Layout().LedgerPackPath(c0)
+	require.NoError(t, os.MkdirAll(filepath.Dir(packPath), 0o755))
+	cw, err := ledger.NewColdWriter(packPath, c0.LastLedger()-1, ledger.ColdWriterOptions{})
+	require.NoError(t, err)
+	require.NoError(t, cw.AppendLedger(c0.LastLedger()-1, []byte("a")))
+	require.NoError(t, cw.AppendLedger(c0.LastLedger(), []byte("b")))
+	require.NoError(t, cw.Commit())
+	require.NoError(t, cat.FlipChunkFrozen(c0, geometry.KindLedgers))
+	seedHotLedgers(t, cat, r, c1, c1.FirstLedger(), c1.FirstLedger()+1)
+	r.SetLatestLedger(c1.FirstLedger()+1, CloseTimeAt(0))
+	reads := recordReads(r)
+	files := observedRead{StoreImmutableFiles, geometry.KindLedgers}
+	rocksDB := observedRead{StoreRocksDB, geometry.KindLedgers}
+
+	scan := func(stopAfter int) {
+		t.Helper()
+		*reads = nil
+		a, err := r.NewReadView()
+		require.NoError(t, err)
+		defer a.Release()
+		entries, err := a.ScanLedgers(c0.LastLedger()-1, c1.FirstLedger()+1)
+		require.NoError(t, err)
+		n := 0
+		for e, ierr := range entries {
+			require.NoError(t, ierr)
+			if e.Seq == c1.FirstLedger() {
+				require.Equal(t, []observedRead{files}, *reads, "the scan reports c0 when it leaves it")
+			}
+			if n++; n == stopAfter {
+				break
+			}
+		}
+		require.Equal(t, stopAfter, n)
+	}
+
+	scan(1) // stops in c0, with c1 open ahead
+	require.Equal(t, []observedRead{files}, *reads, "the chunk that the scan opened ahead has no read")
+
+	scan(4) // reads both chunks
+	require.Equal(t, []observedRead{files, rocksDB}, *reads, "each chunk that the scan reads has one read")
+}
+
 // coldMarkerPack writes a one-entry cold pack for chunk c at its first ledger
 // and freezes the ledgers kind, so the chunk routes cold.
 func coldMarkerPack(t *testing.T, cat *catalog.Catalog, c chunk.ID) {
@@ -214,6 +266,46 @@ func TestScanLedgers_LateChunkFailureSurfacesAtPosition(t *testing.T) {
 	require.ErrorIs(t, scanErr, ErrUnavailable, "the failure surfaces at the chunk's own position")
 }
 
+// TestScanLedgers_CountsUnavailableOnce pins that a chunk with no store counts
+// one time, at its own position, and not also when the walk opens it ahead:
+// a scan that stops before the chunk counts nothing for it.
+func TestScanLedgers_CountsUnavailableOnce(t *testing.T) {
+	cat := openTestCatalog(t, silentLogger())
+	r := NewRegistry(cat, geometry.NewRetention(0, 0))
+	const c0, c1, c2 = chunk.ID(5), chunk.ID(6), chunk.ID(7)
+	seedHotLedgers(t, cat, r, c0, c0.FirstLedger(), c0.FirstLedger()+1)
+	seedHotLedgers(t, cat, r, c1, c1.FirstLedger(), c1.FirstLedger()+1)
+	// c2 has no store. The walk opens it ahead while it reads c1.
+	r.SetLatestLedger(c2.FirstLedger(), CloseTimeAt(0))
+
+	// scan reads up to stopAfter ledgers and returns the error of the scan.
+	scan := func(stopAfter int) error {
+		t.Helper()
+		a, err := r.NewReadView()
+		require.NoError(t, err)
+		defer a.Release()
+		entries, err := a.ScanLedgers(c0.FirstLedger(), c2.FirstLedger())
+		require.NoError(t, err)
+		n := 0
+		for _, ierr := range entries {
+			if ierr != nil {
+				return ierr
+			}
+			if n++; n == stopAfter {
+				break
+			}
+		}
+		return nil
+	}
+
+	before := UnavailableResolves()
+	require.NoError(t, scan(3), "the scan stops in c1, after it opened c2 ahead")
+	assert.Equal(t, before, UnavailableResolves(), "no read got to the chunk with no store")
+
+	require.ErrorIs(t, scan(100), ErrUnavailable)
+	assert.Equal(t, before+1, UnavailableResolves(), "one chunk with no store counts one time")
+}
+
 // TestLedgerWalk_WindowAndBackstop pins the walker's reader window directly: at
 // most two chunks are open at any step, passing a chunk closes its cold reader,
 // and closeAll (the Release backstop) drains whatever is still held — proven
@@ -226,23 +318,25 @@ func TestLedgerWalk_WindowAndBackstop(t *testing.T) {
 	})
 
 	w := &ledgerWalk{view: a, chunks: []chunk.ID{5, 6, 7}}
-	require.NoError(t, w.open(0))
-	require.NoError(t, w.open(1))
-	assert.Len(t, w.readers, 2, "the window holds two readers")
-	assert.Len(t, w.closers, 2, "both are cold, both owed a close")
+	require.NoError(t, w.openAt(0))
+	require.NoError(t, w.openAt(1))
+	require.Len(t, w.open, 2, "the window holds two readers")
+	for i, c := range w.open {
+		assert.NotNil(t, c.close, "chunk index %d is cold and owed a close", i)
+	}
 
 	// Advance past chunk index 0: its reader closes, the window slides.
 	w.closeChunk(0)
-	require.NoError(t, w.open(2))
-	assert.Len(t, w.readers, 2, "the window never exceeds two readers")
+	require.NoError(t, w.openAt(2))
+	assert.Len(t, w.open, 2, "the window never exceeds two readers")
 
 	// The backstop drains everything still held; the sentinel proves the
 	// closers actually run, and a second closeAll is a no-op.
 	closed := false
-	w.closers[9] = func() error { closed = true; return nil } //nolint:unparam // sentinel matches the closer signature
+	w.open[9] = openChunk{close: func() error { closed = true; return nil }}
 	require.NoError(t, w.closeAll())
 	assert.True(t, closed, "closeAll runs the held closers")
-	assert.Empty(t, w.closers, "the walk owes nothing after closeAll")
+	assert.Empty(t, w.open, "the walk owes nothing after closeAll")
 	require.NoError(t, w.closeAll())
 }
 

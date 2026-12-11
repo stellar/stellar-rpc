@@ -2,6 +2,7 @@ package query
 
 import (
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -248,6 +249,104 @@ func TestUnavailableResolves_CountsNoServingStore(t *testing.T) {
 	_, err = a.Events(0)
 	require.ErrorIs(t, err, ErrUnavailable)
 	assert.Equal(t, before+2, UnavailableResolves())
+}
+
+// observedRead is one call of a ReadObserver.
+type observedRead struct {
+	store Store
+	kind  geometry.Kind
+}
+
+// recordReads makes r report its reads to the returned list.
+func recordReads(r *Registry) *[]observedRead {
+	var reads []observedRead
+	r.SetReadObserver(func(store Store, kind geometry.Kind, _ time.Duration) {
+		reads = append(reads, observedRead{store, kind})
+	})
+	return &reads
+}
+
+// TestReadObserver pins that each read of a chunk is reported one time, at
+// Release, with the store that serves the chunk and the kind of the read, and
+// that a reader with no read and a chunk with no store report nothing.
+func TestReadObserver(t *testing.T) {
+	const cold, hot, none chunk.ID = 9, 10, 11
+	var reads *[]observedRead
+	a, _ := viewFor(t, func(cat *catalog.Catalog, r *Registry) {
+		require.NoError(t, cat.FlipChunkFrozen(cold, geometry.KindLedgers))
+		require.NoError(t, cat.FlipChunkFrozen(cold, geometry.KindEvents))
+		db, err := hotchunk.Open(cat.Layout().HotChunkDirs(hot), hot, cat, silentLogger())
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = db.Close() })
+		require.NoError(t, cat.FlipHotReady(hot))
+		r.PublishHandle(hot, db)
+		reads = recordReads(r)
+	})
+
+	noop := func([]byte) error { return nil }
+	// The files of the cold chunk are not on disk, so its reads fail after
+	// their start. A read that fails is still reported, and the missing file
+	// has its own counter.
+	ledgers, err := a.Ledgers(cold)
+	require.NoError(t, err)
+	require.Error(t, ledgers.WithLedger(cold.FirstLedger(), noop))
+	ledgers, err = a.Ledgers(hot)
+	require.NoError(t, err)
+	require.Error(t, ledgers.WithLedger(hot.FirstLedger(), noop), "the database has no ledger")
+	events, err := a.Events(cold)
+	require.NoError(t, err)
+	_, err = events.EventCount()
+	require.Error(t, err)
+	events, err = a.Events(hot)
+	require.NoError(t, err)
+	_, err = events.EventCount()
+	require.NoError(t, err)
+	require.Error(t, a.WithLedger(cold.FirstLedger(), noop))
+
+	// A reader that nobody reads is no read.
+	_, err = a.Ledgers(hot)
+	require.NoError(t, err)
+	_, err = a.Events(hot)
+	require.NoError(t, err)
+
+	_, err = a.Ledgers(none)
+	require.ErrorIs(t, err, ErrUnavailable)
+	_, err = a.Events(none)
+	require.ErrorIs(t, err, ErrUnavailable)
+
+	require.Empty(t, *reads, "a read is reported when the view releases it")
+	a.Release()
+	want := []observedRead{
+		{StoreImmutableFiles, geometry.KindLedgers},
+		{StoreRocksDB, geometry.KindLedgers},
+		{StoreImmutableFiles, geometry.KindEvents},
+		{StoreRocksDB, geometry.KindEvents},
+		{StoreImmutableFiles, geometry.KindLedgers}, // the point read
+	}
+	require.Equal(t, want, *reads)
+	a.Release()
+	require.Equal(t, want, *reads, "a second release reports nothing")
+}
+
+// TestReadView_NoObserverNoWrapper pins that a view with no observer gives
+// the store's own reader: the timer costs nothing when nobody reads it.
+func TestReadView_NoObserverNoWrapper(t *testing.T) {
+	const hot chunk.ID = 10
+	a, _ := viewFor(t, func(cat *catalog.Catalog, r *Registry) {
+		db, err := hotchunk.Open(cat.Layout().HotChunkDirs(hot), hot, cat, silentLogger())
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = db.Close() })
+		require.NoError(t, cat.FlipHotReady(hot))
+		r.PublishHandle(hot, db)
+	})
+	ledgers, err := a.Ledgers(hot)
+	require.NoError(t, err)
+	_, timed := ledgers.(timedLedgers)
+	assert.False(t, timed)
+	events, err := a.Events(hot)
+	require.NoError(t, err)
+	_, timed = events.(timedEvents)
+	assert.False(t, timed)
 }
 
 // TestReadViewWithLedger_SubGenesisIsNotFound pins the guard that keeps corrupt
