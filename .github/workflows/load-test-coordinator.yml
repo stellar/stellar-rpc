@@ -11,8 +11,7 @@ defaults:
 
 on:
   push:
-    # TEMP: update-endpoint-perf-eval-test; remove before merge
-    branches: [release/**, update-endpoint-perf-eval-test]
+    branches: [release/**]
   workflow_dispatch:
     inputs:
       target_ref:
