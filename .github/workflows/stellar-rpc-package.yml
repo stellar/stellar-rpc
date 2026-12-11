@@ -1,0 +1,160 @@
+name: stellar-rpc package
+
+# Builds stellar-rpc's .deb from a branch or tag and publishes it to apt.stellar.org (jammy and
+# noble, `unstable` and, unless turned off, `testing`) with stellar/actions' deb-s3-publish.
+#
+# The same file runs in stellar-rpc and stellar-rpc-internal. Run it from main: the staging
+# role and the publisher only trust main. The `ref` input picks what to build. Which repo,
+# distros and components the package goes to is set in the publisher's policy, not here.
+#
+# The package revision is the build time in Unix seconds: every build, in either repo or on a
+# re-run, gets a new version that sorts above the builds before it.
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch or tag to build, for example v30.0.1 or release/v31.0.0
+        required: true
+      version:
+        description: >-
+          Package version, for example 31.0.0~rc1. Leave empty to take it from a v<version> tag
+          or a release/v<version> branch.
+        default: ''
+      promote_to_testing:
+        description: Also publish to testing (off publishes to unstable only)
+        type: boolean
+        default: true
+
+permissions: {}
+
+jobs:
+  build:
+    # The one .deb is published for jammy and noble, and installs on both: the Dockerfile's
+    # build stage compiles the binary on ubuntu:22.04
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      deb-version: ${{ steps.package.outputs.deb-version }}
+    steps:
+      # This workflow's own commit, for the local actions; the code to build goes in src/
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          ref: ${{ inputs.ref }}
+          path: src
+          persist-credentials: false
+      # The debian/ packaging lives in stellar/packages
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          repository: stellar/packages
+          path: packages
+          persist-credentials: false
+
+      - name: Work out the version
+        id: version
+        env:
+          REF: ${{ inputs.ref }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if [ -z "${VERSION}" ]; then
+            # v30.0.1 or release/v30.0.1-rc1 becomes 30.0.1 or 30.0.1~rc1
+            name=${REF##*/}
+            [[ "${name}" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)(-([a-z0-9]+))?$ ]] ||
+              { echo "::error::Set version: ${REF} isn't a v<version> tag or release/v<version> branch"; exit 1; }
+            VERSION=${BASH_REMATCH[1]}${BASH_REMATCH[3]:+~${BASH_REMATCH[3]}}
+          fi
+          # Hyphens would break Debian's version ordering
+          [[ "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(~[a-z0-9~]+)?$ ]] ||
+            { echo "::error::Version ${VERSION} doesn't match X.Y.Z or X.Y.Z~tag"; exit 1; }
+          # vnext builds have their own pipeline, and a build here would sort above its builds
+          [[ "${VERSION}" != *~vnext* ]] || { echo "::error::Don't build vnext versions here"; exit 1; }
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+
+      # The toolchain line in go.mod sets the Go version. Older tags set it in the Dockerfile.
+      - name: Pick the Go version
+        id: go
+        run: |
+          set -euo pipefail
+          v=$(sed -n 's/^toolchain go//p' src/go.mod)
+          [ -n "${v}" ] || v=$(sed -n 's/^ARG GO_VERSION=//p' src/cmd/stellar-rpc/docker/Dockerfile)
+          [ -n "${v}" ] || { echo "::error::No Go version in go.mod or the Dockerfile"; exit 1; }
+          echo "version=${v}" >> "${GITHUB_OUTPUT}"
+
+      # Does nothing in the public repo. In the internal one, a release may pin a Go SDK version
+      # that only the internal SDK repo has.
+      - uses: ./.github/actions/internal-go-modules
+        id: internal
+        with:
+          client-id: ${{ secrets.INTERNAL_GO_MODULES_GH_APP_CLIENT_ID }}
+          private-key: ${{ secrets.INTERNAL_GO_MODULES_GH_APP_PRIVATE_KEY }}
+
+      # The image build can't reach the internal SDK repo, so vendor the modules with the
+      # redirect first. The build then compiles from vendor/ without fetching.
+      - name: Vendor the Go modules
+        if: steps.internal.outputs.gitconfig != ''
+        env:
+          GITCONFIG: ${{ steps.internal.outputs.gitconfig }}
+          GO_VERSION: ${{ steps.go.outputs.version }}
+        run: |
+          set -euo pipefail
+          docker run --rm --user "$(id -u):$(id -g)" --env HOME=/tmp --env GONOSUMDB \
+            -v "${PWD}/src:/src" -w /src -v "${GITCONFIG}:/etc/gitconfig:ro" \
+            "golang:${GO_VERSION}-bookworm" go mod vendor
+
+      - name: Build stellar-rpc
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          GO_VERSION: ${{ steps.go.outputs.version }}
+        run: |
+          set -euo pipefail
+          docker build -t stellar-rpc:build -f src/cmd/stellar-rpc/docker/Dockerfile --target build \
+            --build-arg REPOSITORY_VERSION="${VERSION}-$(git -C src rev-parse HEAD)" \
+            --build-arg GO_VERSION="${GO_VERSION}" src
+          id=$(docker create stellar-rpc:build)
+          docker cp "${id}:/bin/stellar-rpc" stellar-rpc
+          docker rm -f -v "${id}" > /dev/null
+          sha256sum stellar-rpc
+          ./stellar-rpc version
+
+      - name: Package
+        id: package
+        env:
+          DEBFULLNAME: Package Maintainer
+          DEBEMAIL: packages@stellar.org
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends debhelper build-essential
+          REVISION=$(date +%s)
+          DEB_VERSION="${VERSION}-${REVISION}"
+          # The changelog is a template
+          sed -i -e "s/_VERSION_/${VERSION}/" -e "s/_BUILD_VERSION_/${REVISION}/" -e 's/) stable;/) jammy;/' \
+            packages/stellar-rpc/debian/changelog
+          mv packages/stellar-rpc "stellar-rpc-${VERSION}"
+          mv stellar-rpc "stellar-rpc-${VERSION}/stellar-rpc"
+          # -d: debian/control still asks for dh-systemd, which is part of debhelper now
+          (cd "stellar-rpc-${VERSION}" && dpkg-buildpackage -b -us -uc -d)
+          mkdir debs && mv "stellar-rpc_${DEB_VERSION}_amd64.deb" debs/
+          dpkg-deb --info "debs/stellar-rpc_${DEB_VERSION}_amd64.deb"
+          dpkg-deb --contents "debs/stellar-rpc_${DEB_VERSION}_amd64.deb"
+          echo "deb-version=${DEB_VERSION}" >> "${GITHUB_OUTPUT}"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: debs
+          path: debs/*.deb
+          if-no-files-found: error
+
+  # publish:
+  #   needs: build
+  #   permissions:
+  #     id-token: write
+  #   uses: stellar/actions/.github/workflows/deb-s3-publish.yml@main
+  #   with:
+  #     artifact-name: debs
+  #     staging-role: arn:aws:iam::746476062914:role/github-actions-deb-s3-staging
+  #     targets: ${{ !inputs.promote_to_testing && 'jammy/unstable noble/unstable' || '' }}
