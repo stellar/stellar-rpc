@@ -835,3 +835,67 @@ func tempDirs(t *testing.T) geometry.HotDirs {
 	t.Helper()
 	return geometry.NewLayout(t.TempDir()).HotChunkDirs(0)
 }
+
+// TestStats pins what a reading holds for each data type. The per-ledger
+// commit writes the ledger and its event count. Transaction hashes and event
+// payloads reach their column families only at a seal, as loaded files, so one
+// flushed ledger gives the transaction hashes no data file.
+func TestStats(t *testing.T) {
+	first := chunk.ID(0).FirstLedger()
+	db := openTestDB(t)
+
+	stats, ok := db.Stats()
+	require.True(t, ok)
+	assert.Equal(t, Stats{}, stats, "a fresh DB has no data file")
+
+	raw, _, _ := lcmWithEvent(t, first)
+	_, err := ingestRaw(t, db, first, raw)
+	require.NoError(t, err)
+	stats, ok = db.Stats()
+	require.True(t, ok)
+	assert.Equal(t, Stats{}, stats, "not flushed yet")
+
+	require.NoError(t, db.store.Flush())
+	stats, ok = db.Stats()
+	require.True(t, ok)
+	assert.Positive(t, stats.LedgersSSTBytes)
+	assert.Positive(t, stats.EventsSSTBytes, "the event count of the ledger")
+	assert.Zero(t, stats.TxhashSSTBytes, "nothing sealed")
+
+	require.NoError(t, db.Close())
+	_, ok = db.Stats()
+	assert.False(t, ok, "a closed DB gives no reading")
+}
+
+func TestStats_Add(t *testing.T) {
+	sum := Stats{LedgersSSTBytes: 1, TxhashSSTBytes: 2, EventsSSTBytes: 3}
+	sum.Add(Stats{LedgersSSTBytes: 10, TxhashSSTBytes: 20, EventsSSTBytes: 30})
+	assert.Equal(t, Stats{LedgersSSTBytes: 11, TxhashSSTBytes: 22, EventsSSTBytes: 33}, sum)
+}
+
+// TestStats_CoversAllColumnFamilies pins that each column family of the DB is
+// in one data type of a reading. A column family in none of them would use
+// disk that no series shows. The default column family is not in a reading:
+// it holds one small key, the txhash secret.
+func TestStats_CoversAllColumnFamilies(t *testing.T) {
+	db := openTestDB(t)
+	for _, cf := range ColumnFamilies() {
+		require.NoError(t, db.store.Put(cf, []byte("k"), []byte("v")))
+	}
+	require.NoError(t, db.store.Flush())
+
+	raw, ok := db.store.Stats()
+	require.True(t, ok)
+	var onDisk uint64
+	for cf, size := range raw.SSTBytes {
+		if cf == "default" {
+			continue
+		}
+		require.Positive(t, size, "column family %s", cf)
+		onDisk += size
+	}
+
+	stats, ok := db.Stats()
+	require.True(t, ok)
+	assert.Equal(t, onDisk, stats.LedgersSSTBytes+stats.TxhashSSTBytes+stats.EventsSSTBytes)
+}

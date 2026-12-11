@@ -433,8 +433,10 @@ func TestOpenMPHF_RejectsMissingOrMalformedMetadata(t *testing.T) {
 }
 
 // index.pack's format id must differ from events.pack's, and stay past 0xB,
-// whose fingerprints this code cannot read.
+// whose fingerprints this code cannot read. events.pack's must stay past 0xC,
+// whose payloads began with a version byte instead of a flags byte.
 func TestPackFormatsAreDistinct(t *testing.T) {
 	require.NotEqual(t, eventsPackFormat, indexPackFormat)
 	require.Equal(t, indexPackFormat, packfile.Format(0xFE1E000D))
+	require.Equal(t, eventsPackFormat, packfile.Format(0xFE1E000E))
 }

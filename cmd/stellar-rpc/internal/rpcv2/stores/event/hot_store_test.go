@@ -750,3 +750,35 @@ func ingestLedgerEvents(h *HotStore, ledgerSeq uint32, payloads []Payload) error
 	}
 	return h.Apply(e)
 }
+
+// TestHotStore_MixedPayloadFlags tests that records with and without an inner
+// hash in one ledger read back through FetchEvents and All with their own
+// inner hashes.
+func TestHotStore_MixedPayloadFlags(t *testing.T) {
+	h := openHotStoreForTest(t, chunk.ID(0))
+	p1, _ := makePayload("a")
+	p1.InnerTxHash = xdr.Hash{0x0a}
+	p2, _ := makePayload("b")
+	p3, _ := makePayload("c")
+	p3.InnerTxHash = xdr.Hash{0x0c}
+	want := []Payload{p1, p2, p3}
+	for i := range want {
+		want[i].LedgerSequence = 2
+	}
+	require.NoError(t, ingestLedgerEvents(h.store, 2, want))
+
+	fetched, err := h.store.FetchEvents(context.Background(), []uint32{0, 1, 2})
+	require.NoError(t, err)
+	require.Len(t, fetched, len(want))
+	for i := range want {
+		assert.Equal(t, want[i].InnerTxHash, fetched[i].InnerTxHash, "FetchEvents %d", i)
+	}
+	i := 0
+	for p, err := range h.store.All(context.Background()) {
+		require.NoError(t, err)
+		assert.Equal(t, want[i].InnerTxHash, p.InnerTxHash, "All %d", i)
+		assert.Equal(t, dataSym(t, want[i]), dataSym(t, p), "All %d", i)
+		i++
+	}
+	assert.Equal(t, len(want), i)
+}

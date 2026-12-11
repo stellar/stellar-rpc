@@ -17,6 +17,10 @@ const (
 	dataTypeEvents  = "events"
 )
 
+// DataTypes returns the data_type label values, for a package that exports its
+// own metric with this label to test that its values are the same.
+func DataTypes() []string { return []string{dataTypeLedgers, dataTypeTxhash, dataTypeEvents} }
+
 // Cold stage labels reported via MetricSink.IngestStage. These sit at the seams
 // the rpc-hack bench collectors measured (per-stage term-index / store-write
 // samples plus a per-chunk finish), so a CSV sink can reproduce those reports

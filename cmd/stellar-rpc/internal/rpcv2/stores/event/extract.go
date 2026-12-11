@@ -51,8 +51,9 @@ func PayloadsFromLedgerEvents(
 	txParts []ingest.LedgerTxParts, ledgerSeq uint32, ledgerClosedAt int64,
 ) ([]Payload, error) {
 	var err error
-	at := func(i int) (uint32, xdr.Hash) {
-		return uint32(i) + 1, xdr.Hash(txParts[i].Hash) //nolint:gosec // 1-based, matching ingest reader's tx.Index
+	at := func(i int) (uint32, txHashes) {
+		hashes := txHashes{outer: txParts[i].Hash, inner: txParts[i].InnerHash}
+		return uint32(i) + 1, hashes //nolint:gosec // 1-based, matching ingest reader's tx.Index
 	}
 	// Every top-level TransactionEvent emits exactly one payload (in whichever
 	// pass matches its stage) and every per-op event one more, so the total is
@@ -63,10 +64,10 @@ func PayloadsFromLedgerEvents(
 	// whole ledger).
 	var beforeIdx uint32
 	for i := range txParts {
-		applyIdx, txHash := at(i)
+		applyIdx, hashes := at(i)
 		payloads, err = appendStageEventPayloads(payloads, txParts[i].Events.TransactionEvents,
 			xdr.TransactionEventStageTransactionEventStageBeforeAllTxs,
-			txHash, applyIdx, ledgerSeq, ledgerClosedAt, &beforeIdx)
+			hashes, applyIdx, ledgerSeq, ledgerClosedAt, &beforeIdx)
 		if err != nil {
 			return nil, err
 		}
@@ -74,12 +75,13 @@ func PayloadsFromLedgerEvents(
 	// Pass 2 — per tx: op events, then the tx's AfterTx events (whose
 	// (txIdx, OperationMask) cursor sorts after every op event of the tx).
 	for i := range txParts {
-		applyIdx, txHash := at(i)
+		applyIdx, hashes := at(i)
 		for opIdx, opEvents := range txParts[i].Events.OperationEvents {
 			// eventIdx is the event's position within its operation.
 			for evIdx, evRaw := range opEvents {
 				payloads = append(payloads, Payload{
-					TxHash:             txHash,
+					TxHash:             hashes.outer,
+					InnerTxHash:        hashes.inner,
 					LedgerSequence:     ledgerSeq,
 					TxIdx:              applyIdx,
 					OpIdx:              uint32(opIdx),
@@ -94,7 +96,7 @@ func PayloadsFromLedgerEvents(
 		var afterTxIdx uint32
 		payloads, err = appendStageEventPayloads(payloads, txParts[i].Events.TransactionEvents,
 			xdr.TransactionEventStageTransactionEventStageAfterTx,
-			txHash, applyIdx, ledgerSeq, ledgerClosedAt, &afterTxIdx)
+			hashes, applyIdx, ledgerSeq, ledgerClosedAt, &afterTxIdx)
 		if err != nil {
 			return nil, err
 		}
@@ -104,15 +106,21 @@ func PayloadsFromLedgerEvents(
 	// apply order, like BeforeAllTxs).
 	var afterAllIdx uint32
 	for i := range txParts {
-		applyIdx, txHash := at(i)
+		applyIdx, hashes := at(i)
 		payloads, err = appendStageEventPayloads(payloads, txParts[i].Events.TransactionEvents,
 			xdr.TransactionEventStageTransactionEventStageAfterAllTxs,
-			txHash, applyIdx, ledgerSeq, ledgerClosedAt, &afterAllIdx)
+			hashes, applyIdx, ledgerSeq, ledgerClosedAt, &afterAllIdx)
 		if err != nil {
 			return nil, err
 		}
 	}
 	return payloads, nil
+}
+
+// txHashes holds a transaction's hash and, for a fee-bump, its inner hash
+// (zero otherwise).
+type txHashes struct {
+	outer, inner xdr.Hash
 }
 
 // countPayloads sums the per-tx top-level event + per-op event counts — the
@@ -147,7 +155,7 @@ func countPayloads(txParts []ingest.LedgerTxParts) int {
 // event's position within its cursor group.
 func appendStageEventPayloads(
 	dst []Payload, txEvents []xdr.TransactionEventView, wantStage xdr.TransactionEventStage,
-	txHash xdr.Hash, applyIdx, ledgerSeq uint32, ledgerClosedAt int64, eventIdx *uint32,
+	hashes txHashes, applyIdx, ledgerSeq uint32, ledgerClosedAt int64, eventIdx *uint32,
 ) ([]Payload, error) {
 	for _, tev := range txEvents {
 		stageView, err := tev.Stage()
@@ -176,7 +184,8 @@ func appendStageEventPayloads(
 			return nil, fmt.Errorf("events: tx ContractEvent.Raw: %w", err)
 		}
 		dst = append(dst, Payload{
-			TxHash:             txHash,
+			TxHash:             hashes.outer,
+			InnerTxHash:        hashes.inner,
 			LedgerSequence:     ledgerSeq,
 			TxIdx:              txIdx,
 			OpIdx:              opIdx,

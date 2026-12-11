@@ -391,6 +391,46 @@ func (d *DB) FreezeTxhashCold(
 	return txhash.FreezeColdFromStore(ctx, d.store, unsealed, path, bin, bytesPerSync)
 }
 
+// Stats is one reading of a chunk DB's RocksDB state. Stats values add up, so
+// one Stats can hold the sum over many DBs.
+type Stats struct {
+	// SST bytes on disk of each data type's column families. Each value
+	// counts written files only. A ledger and its event count are in a
+	// memtable until RocksDB flushes it. Transaction hashes and event
+	// payloads reach their column families only when a window of ledgers is
+	// sealed.
+	LedgersSSTBytes, TxhashSSTBytes, EventsSSTBytes uint64
+}
+
+func (s *Stats) Add(o Stats) {
+	s.LedgersSSTBytes += o.LedgersSSTBytes
+	s.TxhashSSTBytes += o.TxhashSSTBytes
+	s.EventsSSTBytes += o.EventsSSTBytes
+}
+
+// Stats reads the DB's RocksDB state. It returns false when it has no
+// reading. For what it can wait for, see rocksdb.Store.Stats.
+func (d *DB) Stats() (Stats, bool) {
+	raw, ok := d.store.Stats()
+	if !ok {
+		return Stats{}, false
+	}
+	var stats Stats
+	for _, group := range []struct {
+		sstBytes *uint64
+		cfs      []string
+	}{
+		{&stats.LedgersSSTBytes, ledger.CFNames()},
+		{&stats.TxhashSSTBytes, txhash.CFNames()},
+		{&stats.EventsSSTBytes, event.CFNames()},
+	} {
+		for _, cf := range group.cfs {
+			*group.sstBytes += raw.SSTBytes[cf]
+		}
+	}
+	return stats, true
+}
+
 // Close releases the shared store exactly once. Idempotent, and safe against
 // in-flight reads/writes: the store drains them under its lock before freeing,
 // and any operation arriving after gets ErrStoreClosed.

@@ -91,11 +91,13 @@ func parityLCMs(t *testing.T) [][]byte {
 
 // parityTx is one transaction of the sentinel fixture ledger. A failed
 // transaction carries fee events and no operations, the shape the ledger
-// stream actually produces.
+// stream actually produces. A feeBump transaction wraps its inner
+// transaction in a fee-bump envelope.
 type parityTx struct {
 	txEvents []xdr.TransactionEvent
 	opEvents []xdr.ContractEvent
 	failed   bool
+	feeBump  bool
 }
 
 func stageEvent(stage xdr.TransactionEventStage, label string) xdr.TransactionEvent {
@@ -118,41 +120,69 @@ func multiTxLCMBytes(t *testing.T, seq uint32, closeTime int64, txs []parityTx) 
 		if len(tx.opEvents) > 0 {
 			meta.V4.Operations = []xdr.OperationMetaV2{{Events: tx.opEvents}}
 		}
-		envelope := xdr.TransactionEnvelope{
-			Type: xdr.EnvelopeTypeEnvelopeTypeTx,
-			V1: &xdr.TransactionV1Envelope{
-				Tx: xdr.Transaction{
-					SourceAccount: xdr.MustMuxedAddress(keypair.MustRandom().Address()),
-					Ext: xdr.TransactionExt{
-						V:           1,
-						SorobanData: &xdr.SorobanTransactionData{},
-					},
-				},
-			},
-		}
-		hash, err := network.HashTransactionInEnvelope(envelope, network.PublicNetworkPassphrase)
-		require.NoError(t, err)
-		code := xdr.TransactionResultCodeTxSuccess
-		if tx.failed {
-			code = xdr.TransactionResultCodeTxFailed
-		}
-		opResults := []xdr.OperationResult{}
+		envelope, result := parityTxResult(t, tx)
 		envelopes = append(envelopes, envelope)
-		processing = append(processing, xdr.TransactionResultMetaV1{
-			TxApplyProcessing: meta,
-			Result: xdr.TransactionResultPair{
-				TransactionHash: hash,
-				Result: xdr.TransactionResult{
-					FeeCharged: 100,
-					Result: xdr.TransactionResultResult{
-						Code:    code,
-						Results: &opResults,
-					},
-				},
-			},
-		})
+		processing = append(processing, xdr.TransactionResultMetaV1{TxApplyProcessing: meta, Result: result})
 	}
 	return rpcv2test.V2LCMBytes(t, seq, closeTime, envelopes, processing)
+}
+
+// parityTxResult builds tx's envelope and its result pair. A fee-bump result
+// pair carries the outer hash and an inner result pair with the inner hash.
+func parityTxResult(t *testing.T, tx parityTx) (xdr.TransactionEnvelope, xdr.TransactionResultPair) {
+	t.Helper()
+	envelope := xdr.TransactionEnvelope{
+		Type: xdr.EnvelopeTypeEnvelopeTypeTx,
+		V1: &xdr.TransactionV1Envelope{
+			Tx: xdr.Transaction{
+				SourceAccount: xdr.MustMuxedAddress(keypair.MustRandom().Address()),
+				Ext: xdr.TransactionExt{
+					V:           1,
+					SorobanData: &xdr.SorobanTransactionData{},
+				},
+			},
+		},
+	}
+	hash, err := network.HashTransactionInEnvelope(envelope, network.PublicNetworkPassphrase)
+	require.NoError(t, err)
+	code := xdr.TransactionResultCodeTxSuccess
+	if tx.failed {
+		code = xdr.TransactionResultCodeTxFailed
+	}
+	opResults := []xdr.OperationResult{}
+	result := xdr.TransactionResultResult{Code: code, Results: &opResults}
+	if !tx.feeBump {
+		return envelope, xdr.TransactionResultPair{
+			TransactionHash: hash,
+			Result:          xdr.TransactionResult{FeeCharged: 100, Result: result},
+		}
+	}
+	outer := xdr.TransactionEnvelope{
+		Type: xdr.EnvelopeTypeEnvelopeTypeTxFeeBump,
+		FeeBump: &xdr.FeeBumpTransactionEnvelope{Tx: xdr.FeeBumpTransaction{
+			Fee:       200,
+			FeeSource: xdr.MustMuxedAddress(keypair.MustRandom().Address()),
+			InnerTx:   xdr.FeeBumpTransactionInnerTx{Type: xdr.EnvelopeTypeEnvelopeTypeTx, V1: envelope.V1},
+		}},
+	}
+	outerHash, err := network.HashTransactionInEnvelope(outer, network.PublicNetworkPassphrase)
+	require.NoError(t, err)
+	innerCode := xdr.TransactionResultCodeTxFeeBumpInnerSuccess
+	if tx.failed {
+		innerCode = xdr.TransactionResultCodeTxFeeBumpInnerFailed
+	}
+	return outer, xdr.TransactionResultPair{
+		TransactionHash: outerHash,
+		Result: xdr.TransactionResult{FeeCharged: 200, Result: xdr.TransactionResultResult{
+			Code: innerCode,
+			InnerResultPair: &xdr.InnerTransactionResultPair{
+				TransactionHash: hash,
+				Result: xdr.InnerTransactionResult{Result: xdr.InnerTransactionResultResult{
+					Code: code, Results: &opResults,
+				}},
+			},
+		}},
+	}
 }
 
 func newLocalClient(t *testing.T, h jrpc2.Handler) *jrpc2.Client {
