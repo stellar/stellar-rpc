@@ -1,11 +1,11 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	_ "embed"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -38,8 +38,11 @@ type blasterEnv struct {
 	TargetRPC      string        `env:"TARGET_RPC"`
 	CatchupTimeout time.Duration `env:"CATCHUP_TIMEOUT" envDefault:"60m"`
 	BudgetMinutes  int           `env:"BUDGET_MINUTES"`
-	BlasterRepo    string        `env:"BLASTER_REPO"    envDefault:"stellar/stellar-rpc-blaster"`
+	BlasterImage   string        `env:"BLASTER_IMAGE"` // default: defaultBlasterImage
 }
+
+// defaultBlasterImage is published by stellar-rpc-blaster's push-blaster-image workflow.
+const defaultBlasterImage = "746476062914.dkr.ecr.us-east-1.amazonaws.com/dev/stellar-rpc-blaster:latest"
 
 // instantiate is the instance's blast task: it receives the chained peer's serving
 // RPC, generates seed data, runs the endpoint blast, and publishes the stats.
@@ -64,9 +67,9 @@ func instantiate(ctx context.Context) error {
 		return leg.Bail("TARGET_RPC unset; nothing to blast")
 	}
 
-	// fetch + build overlap the target box's catchup
+	// fetch overlaps the target box's catchup
 	blasterDir := filepath.Join(leg.WorkDir, "stellar-rpc-blaster")
-	blasterBin, blasterSHA, err := fetchBlaster(ctx, blasterDir, cfg.BlasterRepo)
+	blasterBin, blasterSHA, err := fetchBlaster(ctx, blasterDir, cmp.Or(cfg.BlasterImage, defaultBlasterImage), leg.Region)
 	if err != nil {
 		return leg.Bail("%v", err)
 	}
@@ -128,28 +131,57 @@ func instantiate(ctx context.Context) error {
 	return nil
 }
 
-// fetchBlaster clones and builds stellar-rpc-blaster at dev HEAD.
-func fetchBlaster(ctx context.Context, dir, repo string) (string, string, error) {
-	// TEMP: restore to @dev before merge
-	logger.Infof("fetching stellar-rpc-blaster (%s@dev)", repo)
+// fetchBlaster pulls the blaster image from ECR and copies its binary into dir,
+// returning the binary's path and the commit the image was built from.
+func fetchBlaster(ctx context.Context, dir, image, region string) (string, string, error) {
+	logger.Infof("fetching stellar-rpc-blaster (%s)", image)
 	if err := os.RemoveAll(dir); err != nil {
 		return "", "", err
 	}
-	if err := harness.RunStreaming(ctx, "", nil, 20, "git", "clone", "-q", "--depth", "1",
-		"--branch", "dev", "https://github.com/"+repo+".git", dir); err != nil {
-		return "", "", fmt.Errorf("git clone failed: %w", err)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", "", err
 	}
-	out, err := exec.CommandContext(ctx, "git", "-C", dir, "rev-parse", "HEAD").Output()
-	if err != nil {
-		return "", "", fmt.Errorf("resolving blaster commit: %w", err)
-	}
-	sha := strings.TrimSpace(string(out))
 
-	logger.Infof("building stellar-rpc-blaster at %s", sha)
-	if err := harness.RunStreaming(ctx, dir, nil, 40, "make", "build"); err != nil {
-		return "", "", fmt.Errorf("blaster build failed: %w", err)
+	token, err := harness.Output(ctx, nil, "aws", "ecr", "get-login-password", "--region", region)
+	if err != nil {
+		return "", "", fmt.Errorf("fetching ECR login token: %w", err)
 	}
-	return filepath.Join(dir, "stellar-rpc-blaster"), sha, nil
+	registry, _, _ := strings.Cut(image, "/")
+	if _, err := harness.Output(ctx, strings.NewReader(token), "docker", "login",
+		"--username", "AWS", "--password-stdin", registry); err != nil {
+		return "", "", fmt.Errorf("logging in to %s: %w", registry, err)
+	}
+	if err := harness.RunStreaming(ctx, "", nil, 20, "docker", "pull", "-q", image); err != nil {
+		return "", "", fmt.Errorf("pulling blaster image: %w", err)
+	}
+
+	sha, err := harness.Output(ctx, nil, "docker", "inspect", "--format",
+		`{{ index .Config.Labels "org.opencontainers.image.revision" }}`, image)
+	if err != nil {
+		return "", "", fmt.Errorf("reading blaster image revision: %w", err)
+	}
+	if sha == "" || sha == "unknown" {
+		return "", "", fmt.Errorf("blaster image %s has no revision label", image)
+	}
+
+	// the entrypoint is the binary's path inside the image
+	entrypoint, err := harness.Output(ctx, nil, "docker", "inspect", "--format",
+		`{{ index .Config.Entrypoint 0 }}`, image)
+	if err != nil {
+		return "", "", fmt.Errorf("reading blaster image entrypoint: %w", err)
+	}
+
+	container, err := harness.Output(ctx, nil, "docker", "create", image)
+	if err != nil {
+		return "", "", fmt.Errorf("creating blaster container: %w", err)
+	}
+	defer func() { _, _ = harness.Output(context.WithoutCancel(ctx), nil, "docker", "rm", container) }()
+	bin := filepath.Join(dir, "stellar-rpc-blaster")
+	if _, err := harness.Output(ctx, nil, "docker", "cp", container+":"+entrypoint, bin); err != nil {
+		return "", "", fmt.Errorf("copying blaster binary out of the image: %w", err)
+	}
+	logger.Infof("stellar-rpc-blaster at %s", sha)
+	return bin, sha, nil
 }
 
 // blastCall parameterizes one serial blaster sweep.

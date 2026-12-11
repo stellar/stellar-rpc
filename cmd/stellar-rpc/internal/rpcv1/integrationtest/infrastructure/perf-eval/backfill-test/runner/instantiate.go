@@ -60,13 +60,13 @@ func instantiate(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("parsing env: %w", err) // run_leg publishes the generic fail
 	}
-	binaryPath := filepath.Join(cfg.WorkDir, "stellar-rpc-bin") // built here (the repo checkout is in WORK_DIR)
-	retention := strconv.Itoa(cfg.Retention)                    // config template + report take it as a string
+	retention := strconv.Itoa(cfg.Retention) // config template + report take it as a string
 
 	repoRoot, err := os.Getwd()
 	if err != nil {
 		return err
 	}
+	binaryPath := filepath.Join(repoRoot, "stellar-rpc") // where make build-stellar-rpc puts it
 	bail := func(format string, args ...any) error {
 		return harness.BailInstance(cfg.ResultsFile, "Backfill ingestion", cfg.RunID, cfg.TargetSHA,
 			fmt.Sprintf(format, args...))
@@ -78,7 +78,7 @@ func instantiate(ctx context.Context) error {
 	}
 	s3Client := s3.NewFromConfig(awsCfg)
 
-	coreCfg, err := prepareFixtures(ctx, repoRoot, cfg.WorkDir, binaryPath)
+	coreCfg, err := prepareFixtures(ctx, repoRoot, cfg.WorkDir)
 	if err != nil {
 		return bail("%v", err)
 	}
@@ -125,18 +125,12 @@ func instantiate(ctx context.Context) error {
 	return nil
 }
 
-// prepareFixtures builds stellar-rpc into binaryPath and writes the SDK's
+// prepareFixtures builds stellar-rpc with make and writes the SDK's
 // captive-core pubnet config, returning its path.
-func prepareFixtures(
-	ctx context.Context, repoRoot, workDir, binaryPath string,
-) (string, error) {
+func prepareFixtures(ctx context.Context, repoRoot, workDir string) (string, error) {
 	logger.Infof("building stellar-rpc")
-	if err := harness.RunStreaming(ctx, repoRoot, nil, 40, "make", "build-libs"); err != nil {
-		return "", fmt.Errorf("make build-libs failed: %w", err)
-	}
-	if err := harness.RunStreaming(ctx, repoRoot, nil, 40,
-		"go", "build", "-o", binaryPath, "./cmd/stellar-rpc"); err != nil {
-		return "", fmt.Errorf("go build failed: %w", err)
+	if err := harness.RunStreaming(ctx, repoRoot, nil, 40, "make", "build-stellar-rpc"); err != nil {
+		return "", fmt.Errorf("make build-stellar-rpc failed: %w", err)
 	}
 
 	// fetch + write core config from SDK

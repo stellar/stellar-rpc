@@ -1,6 +1,7 @@
 package harness
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -25,6 +26,21 @@ func RunStreaming(ctx context.Context, dir string, env []string, tailN int, name
 		return fmt.Errorf("%w\n%s", err, lastLines(tail.String(), tailN))
 	}
 	return nil
+}
+
+// Output runs name with stdin and returns its trimmed stdout; a failure's error
+// carries its stderr.
+func Output(ctx context.Context, stdin io.Reader, name string, args ...string) (string, error) {
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.Stdin = stdin
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		return "", fmt.Errorf("%s: %w: %s", strings.Join(append([]string{name}, args...), " "),
+			err, strings.TrimSpace(stderr.String()))
+	}
+	return strings.TrimSpace(string(out)), nil
 }
 
 // BailInstance writes the leg's failure body to resultsFile and returns msg as
