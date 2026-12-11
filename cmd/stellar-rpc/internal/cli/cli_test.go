@@ -181,6 +181,24 @@ func TestRPCv2RequiresConfigFile(t *testing.T) {
 	assert.Contains(t, f.stderr.String(), ConfigPathEnv)
 }
 
+func TestRPCv2RefusesRPCv1Config(t *testing.T) {
+	path := writeFile(t, "v1.toml", "ENDPOINT = \"localhost:8000\"\nNETWORK_PASSPHRASE = \"x\"\n")
+	for name, args := range map[string][]string{
+		"run":                  {enableFlag, configPathFlag, path},
+		"print-runtime-config": {enableFlag, configPathFlag, path, "--print-runtime-config"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := &fakeEntry{}
+			require.Equal(t, 1, f.run(args, nil))
+			assert.Equal(t, 0, f.v2calls, "tiered storage must not start")
+
+			out := f.stderr.String()
+			assert.Contains(t, out, "appears to be for --storage-engine=legacy")
+			assert.Contains(t, out, path)
+		})
+	}
+}
+
 func TestRPCv2IgnoresRPCv1EnvVars(t *testing.T) {
 	path := writeFile(t, "v2.toml", "[storage]\ndata_path = \"/tmp/x\"\n")
 	env := map[string]string{
@@ -204,9 +222,7 @@ func TestRPCv1RefusesRPCv2Config(t *testing.T) {
 			assert.Nil(t, f.v1cfg, "rpcv1 must not start")
 
 			out := f.stderr.String()
-			assert.Contains(t, out, "rpcv2 config")
-			assert.Contains(t, out, enableFlag)
-			assert.Contains(t, out, "["+table+"]")
+			assert.Contains(t, out, "appears to be for --storage-engine=tiered")
 			assert.Contains(t, out, path)
 		})
 	}
@@ -216,7 +232,7 @@ func TestRPCv1RefusesRPCv2Config(t *testing.T) {
 		f := &fakeEntry{}
 		require.Equal(t, 1, f.run([]string{configPathFlag, path}, nil))
 		assert.Nil(t, f.v1cfg)
-		assert.Contains(t, f.stderr.String(), "rpcv2 config")
+		assert.Contains(t, f.stderr.String(), "appears to be for --storage-engine=tiered")
 	})
 
 	t.Run("from env", func(t *testing.T) {
@@ -224,7 +240,7 @@ func TestRPCv1RefusesRPCv2Config(t *testing.T) {
 		f := &fakeEntry{}
 		require.Equal(t, 1, f.run(nil, map[string]string{legacyConfigPathEnv: path}))
 		assert.Nil(t, f.v1cfg)
-		assert.Contains(t, f.stderr.String(), "rpcv2 config")
+		assert.Contains(t, f.stderr.String(), "appears to be for --storage-engine=tiered")
 	})
 }
 
@@ -304,12 +320,12 @@ func TestHelpShowsOneMode(t *testing.T) {
 func TestVersionNamesTheMode(t *testing.T) {
 	f := &fakeEntry{}
 	require.Equal(t, 0, f.run([]string{versionUse}, nil), f.stderr.String())
-	assert.Contains(t, f.stdout.String(), "mode: rpcv1")
+	assert.Contains(t, f.stdout.String(), "storage engine: legacy")
 	assert.Contains(t, f.stdout.String(), enableFlag)
 
 	f = &fakeEntry{}
 	require.Equal(t, 0, f.run([]string{enableFlag, versionUse}, nil), f.stderr.String())
-	assert.Contains(t, f.stdout.String(), "mode: rpcv2")
+	assert.Contains(t, f.stdout.String(), "storage engine: tiered")
 	assert.Contains(t, f.stdout.String(), legacyFlag)
 }
 

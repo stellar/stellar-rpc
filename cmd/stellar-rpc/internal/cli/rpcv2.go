@@ -21,7 +21,7 @@ func (e *Entry) rpcv2Command(runErr *error) *cobra.Command {
 
 	root := &cobra.Command{
 		Use:   "stellar-rpc",
-		Short: "Run the full-history streaming ingestion daemon (rpcv2)",
+		Short: "Run the Stellar RPC service (tiered storage, any history window)",
 		Run: func(cmd *cobra.Command, _ []string) {
 			*runErr = e.runRPCv2(cmd, configPath, printRuntimeConfig)
 		},
@@ -53,7 +53,10 @@ func (e *Entry) rpcv2Command(runErr *error) *cobra.Command {
 
 func (e *Entry) runRPCv2(cmd *cobra.Command, configPath string, printRuntimeConfig bool) error {
 	if configPath == "" {
-		return errors.New("rpcv2 mode needs a config file: pass --" + ConfigPathFlag + " or set " + ConfigPathEnv)
+		return errors.New("tiered storage needs a new config file: pass --" + ConfigPathFlag + " or set " + ConfigPathEnv)
+	}
+	if err := refuseRPCv1File(configPath); err != nil {
+		return err
 	}
 	if printRuntimeConfig {
 		cfg, err := v2config.LoadConfigWithFlags(configPath, cmd.Flags())

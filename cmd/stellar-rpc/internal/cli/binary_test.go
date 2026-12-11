@@ -70,16 +70,16 @@ func TestBinaryVersion(t *testing.T) {
 	code, out := runBinary(t, nil, "version")
 	assert.Equal(t, 0, code, out)
 	assert.True(t, strings.HasPrefix(out, "stellar-rpc "), out)
-	assert.Contains(t, out, "mode: rpcv1")
+	assert.Contains(t, out, "storage engine: legacy (pass --storage-engine=tiered to switch)")
 
 	code, out = runBinary(t, nil, "--storage-engine=tiered", "version")
 	assert.Equal(t, 0, code, out)
 	assert.True(t, strings.HasPrefix(out, "stellar-rpc "), out)
-	assert.Contains(t, out, "mode: rpcv2")
+	assert.Contains(t, out, "storage engine: tiered (pass --storage-engine=legacy to switch)")
 
 	code, out = runBinary(t, []string{StorageEngineEnv + "=tiered"}, "version")
 	assert.Equal(t, 0, code, out)
-	assert.Contains(t, out, "mode: rpcv2")
+	assert.Contains(t, out, "storage engine: tiered (pass --storage-engine=legacy to switch)")
 }
 
 func TestBinaryHelp(t *testing.T) {
@@ -101,14 +101,12 @@ func TestBinaryRefusesRPCv2ConfigInRPCv1Mode(t *testing.T) {
 
 	code, out := runBinary(t, nil, "--config-path", path)
 	assert.Equal(t, 1, code, out)
-	assert.Contains(t, out, "rpcv2 config")
-	assert.Contains(t, out, "--storage-engine")
-	assert.Contains(t, out, "[storage]")
+	assert.Contains(t, out, "appears to be for --storage-engine=tiered")
 	assert.NotContains(t, out, "starting Stellar RPC", "the daemon must not start")
 
 	code, out = runBinary(t, []string{ConfigPathEnv + "=" + path})
 	assert.Equal(t, 1, code, out)
-	assert.Contains(t, out, "rpcv2 config")
+	assert.Contains(t, out, "appears to be for --storage-engine=tiered")
 }
 
 func TestBinaryRPCv2RequiresConfigFile(t *testing.T) {

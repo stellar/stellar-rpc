@@ -26,12 +26,12 @@ func (m Mode) String() string {
 	}
 }
 
-// howToSwitch tells an operator how to select the other mode.
-func (m Mode) howToSwitch() string {
+// engine is the --storage-engine value that selects m.
+func (m Mode) engine() string {
 	if m == ModeRPCv2 {
-		return "pass --" + StorageEngineFlag + "=" + EngineLegacy + " to run rpcv1"
+		return EngineTiered
 	}
-	return "pass --" + StorageEngineFlag + "=" + EngineTiered + " to run rpcv2"
+	return EngineLegacy
 }
 
 const (

@@ -16,7 +16,7 @@ func (e *Entry) rpcv1Command(runErr *error) (*cobra.Command, error) {
 
 	root := &cobra.Command{
 		Use:   "stellar-rpc",
-		Short: "Start the remote stellar-rpc server (rpcv1)",
+		Short: "Run the Stellar RPC service (legacy storage, recent history only)",
 		Run: func(_ *cobra.Command, _ []string) {
 			*runErr = e.runRPCv1(&cfg)
 		},
@@ -46,7 +46,7 @@ func (e *Entry) runRPCv1(cfg *v1config.Config) error {
 	// rpcv1 parses its file non-strictly, so SetValues accepts a rpcv2 file
 	// without an error and leaves every value at its default. Nothing has
 	// been opened yet, so this is the place to refuse it.
-	if err := refuseRPCv2File(cfg.ConfigPath, "; "+ModeRPCv1.howToSwitch()); err != nil {
+	if err := refuseRPCv2File(cfg.ConfigPath); err != nil {
 		return err
 	}
 	return e.startRPCv1(cfg)
