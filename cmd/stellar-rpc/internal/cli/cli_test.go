@@ -14,7 +14,8 @@ import (
 )
 
 const (
-	enableFlag     = "--" + EnableRPCv2Flag
+	enableFlag     = "--" + StorageEngineFlag + "=" + EngineTiered
+	legacyFlag     = "--" + StorageEngineFlag + "=" + EngineLegacy
 	configPathFlag = "--" + ConfigPathFlag
 	versionUse     = "version"
 	trueValue      = "true"
@@ -35,17 +36,17 @@ func TestSelectMode(t *testing.T) {
 		want Mode
 	}{
 		{name: "default is rpcv1", want: ModeRPCv1},
-		{name: "flag selects rpcv2", args: []string{enableFlag}, want: ModeRPCv2},
-		{name: "flag=true selects rpcv2", args: []string{"--enable-rpcv2=true"}, want: ModeRPCv2},
-		{name: "flag=false selects rpcv1", args: []string{"--enable-rpcv2=false"}, want: ModeRPCv1},
+		{name: "tiered selects rpcv2", args: []string{enableFlag}, want: ModeRPCv2},
+		{name: "legacy selects rpcv1", args: []string{legacyFlag}, want: ModeRPCv1},
+		{name: "value as the next argument", args: []string{"--storage-engine", "tiered"}, want: ModeRPCv2},
 		{name: "flag after subcommand", args: []string{versionUse, enableFlag}, want: ModeRPCv2},
-		{name: "env selects rpcv2", env: map[string]string{EnableRPCv2Env: trueValue}, want: ModeRPCv2},
-		{name: "env false selects rpcv1", env: map[string]string{EnableRPCv2Env: "0"}, want: ModeRPCv1},
-		{name: "empty env is unset", env: map[string]string{EnableRPCv2Env: ""}, want: ModeRPCv1},
+		{name: "env selects rpcv2", env: map[string]string{StorageEngineEnv: EngineTiered}, want: ModeRPCv2},
+		{name: "env legacy selects rpcv1", env: map[string]string{StorageEngineEnv: EngineLegacy}, want: ModeRPCv1},
+		{name: "empty env is unset", env: map[string]string{StorageEngineEnv: ""}, want: ModeRPCv1},
 		{
 			name: "flag false wins over env true",
-			args: []string{"--enable-rpcv2=false"},
-			env:  map[string]string{EnableRPCv2Env: trueValue},
+			args: []string{legacyFlag},
+			env:  map[string]string{StorageEngineEnv: EngineTiered},
 			want: ModeRPCv1,
 		},
 		{name: "args after -- are not flags", args: []string{"--", enableFlag}, want: ModeRPCv1},
@@ -58,12 +59,15 @@ func TestSelectMode(t *testing.T) {
 	}
 }
 
-func TestSelectModeRejectsNonBooleans(t *testing.T) {
-	_, err := SelectMode([]string{"--enable-rpcv2=yes"}, envOf(nil))
-	require.ErrorContains(t, err, enableFlag)
+func TestSelectModeRejectsUnknownEngines(t *testing.T) {
+	_, err := SelectMode([]string{"--storage-engine=postgres"}, envOf(nil))
+	require.ErrorContains(t, err, "want legacy or tiered")
 
-	_, err = SelectMode(nil, envOf(map[string]string{EnableRPCv2Env: "yes"}))
-	require.ErrorContains(t, err, EnableRPCv2Env)
+	_, err = SelectMode(nil, envOf(map[string]string{StorageEngineEnv: "postgres"}))
+	require.ErrorContains(t, err, StorageEngineEnv)
+
+	_, err = SelectMode([]string{"--storage-engine"}, envOf(nil))
+	require.ErrorContains(t, err, "needs a value")
 }
 
 // fakeEntry runs the entry with both daemons replaced by recorders.
@@ -156,7 +160,7 @@ func TestRPCv2ConfigPath(t *testing.T) {
 	}{
 		{name: "flag", args: []string{enableFlag, configPathFlag, path}},
 		{name: "env", args: []string{enableFlag}, env: map[string]string{ConfigPathEnv: path}},
-		{name: "mode from env", env: map[string]string{EnableRPCv2Env: trueValue, ConfigPathEnv: path}},
+		{name: "mode from env", env: map[string]string{StorageEngineEnv: EngineTiered, ConfigPathEnv: path}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := &fakeEntry{}
@@ -275,7 +279,7 @@ func TestHelpShowsOneMode(t *testing.T) {
 		require.Equal(t, 0, f.run([]string{"--help"}, nil), f.stderr.String())
 		help := f.stdout.String()
 		assert.Contains(t, help, "--stellar-core-url")
-		assert.Contains(t, help, enableFlag)
+		assert.Contains(t, help, "--"+StorageEngineFlag)
 		assert.Contains(t, help, genConfigFileUse)
 		assert.NotContains(t, help, "--storage.data_path")
 		assert.NotContains(t, help, "--print-runtime-config")
@@ -289,7 +293,7 @@ func TestHelpShowsOneMode(t *testing.T) {
 		assert.Contains(t, help, "--storage.data_path")
 		assert.Contains(t, help, "--print-runtime-config")
 		assert.Contains(t, help, configPathFlag)
-		assert.Contains(t, help, enableFlag)
+		assert.Contains(t, help, "--"+StorageEngineFlag)
 		assert.Contains(t, help, genConfigFileUse)
 		assert.Contains(t, help, "bench")
 		assert.NotContains(t, help, "--stellar-core-url")
@@ -306,7 +310,7 @@ func TestVersionNamesTheMode(t *testing.T) {
 	f = &fakeEntry{}
 	require.Equal(t, 0, f.run([]string{enableFlag, versionUse}, nil), f.stderr.String())
 	assert.Contains(t, f.stdout.String(), "mode: rpcv2")
-	assert.Contains(t, f.stdout.String(), "--enable-rpcv2=false")
+	assert.Contains(t, f.stdout.String(), legacyFlag)
 }
 
 func TestGenConfigFilePrintsTheModeDefaults(t *testing.T) {

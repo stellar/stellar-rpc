@@ -99,8 +99,12 @@ func (e *Entry) rootCommand(mode Mode, runErr *error) (*cobra.Command, error) {
 	// SelectMode already read this flag from the raw arguments. It is
 	// registered here so cobra accepts it and --help lists it.
 	flags := root.PersistentFlags()
-	flags.Bool(EnableRPCv2Flag, mode == ModeRPCv2,
-		"run the rpcv2 full-history daemon instead of rpcv1 ("+EnableRPCv2Env+")")
+	engine := EngineLegacy
+	if mode == ModeRPCv2 {
+		engine = EngineTiered
+	}
+	flags.String(StorageEngineFlag, engine,
+		EngineLegacy+" (the default) or "+EngineTiered+", the full-history daemon ("+StorageEngineEnv+")")
 	root.AddCommand(e.versionCommand(mode))
 	return root, nil
 }
