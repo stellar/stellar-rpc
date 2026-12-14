@@ -16,19 +16,23 @@ serde_json = "1.0"
 # scripts/check-dependencies.bash reads the protocol from it.
 [workspace.dependencies.soroban-env-host-prev]
 package = "soroban-env-host"
-version = "=29.0.2"
+version = "=30.0.0"
 
 [workspace.dependencies.soroban-env-host-curr]
 package = "soroban-env-host"
-version = "=30.0.0"
+version = "=31.0.0"
+git = "https://github.com/stellar/rs-soroban-env"
+rev = "cacb0a9324ec193ea66926e8eb5cc921b06a0066"
 
 [workspace.dependencies.soroban-simulation-prev]
 package = "soroban-simulation"
-version = "=29.0.2"
+version = "=30.0.0"
 
 [workspace.dependencies.soroban-simulation-curr]
 package = "soroban-simulation"
-version = "=30.0.0"
+version = "=31.0.0"
+git = "https://github.com/stellar/rs-soroban-env"
+rev = "cacb0a9324ec193ea66926e8eb5cc921b06a0066"
 features = ["unstable-next-api"]
 
 [workspace.dependencies.stellar-xdr]
