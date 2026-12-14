@@ -37,7 +37,7 @@ type Registry struct {
 	// cannot leak into another test's pages.
 	maxScanLedgers uint32
 
-	// observeRead gets the time of each read of a view. Nil until
+	// observeRead gets the time that a view spent in each store. Nil until
 	// SetReadObserver: reads are then not timed.
 	observeRead atomic.Pointer[ReadObserver]
 
@@ -163,8 +163,8 @@ func NewRegistry(cat *catalog.Catalog, retention geometry.Retention) *Registry {
 	return r
 }
 
-// SetReadObserver makes every view acquired from now on report the time of
-// its reads to observe. See ReadObserver.
+// SetReadObserver makes every view acquired from now on time its reads, and
+// report them to observe at ReportReads. See ReadObserver.
 func (r *Registry) SetReadObserver(observe ReadObserver) {
 	r.observeRead.Store(&observe)
 }
@@ -333,14 +333,17 @@ type ReadView struct {
 	// observeRead is the registry's read observer, copied at acquisition. Nil
 	// means that this view does not time its reads.
 	observeRead ReadObserver
-	// now is the clock of the read timers. Nil means time.Now: only a test
+	// now is the clock of the store times. Nil means time.Now: only a test
 	// sets it.
 	now func() time.Time
+	// rocksDBTime and filesTime are the time that this view spent in each
+	// store. ReportReads reports them.
+	rocksDBTime, filesTime storeTime
 
 	// closers releases every cold reader this view opened (hot facades are
-	// registry-owned and never appear here) and reports the time of each read.
-	// Appended by the resolve methods and by ScanLedgers' walk backstop, drained
-	// by Release — a view's resources live exactly as long as the view.
+	// registry-owned and never appear here). Appended by the resolve methods and
+	// by ScanLedgers' walk backstop, drained by Release — a view's resources live
+	// exactly as long as the view.
 	closers []func() error
 }
 

@@ -84,11 +84,9 @@ type ledgerWalk struct {
 	open   map[int]openChunk
 }
 
-// openChunk is one chunk that the walk holds open. One value holds all three
-// parts, so a reader cannot be there without its timer.
+// openChunk is one chunk that the walk holds open.
 type openChunk struct {
-	reader LedgerReader // timed by timer
-	timer  *readTimer   // nil when the view has no observer
+	reader LedgerReader
 	close  func() error // the walk's to run; nil for a hot reader
 }
 
@@ -118,14 +116,14 @@ func (w *ledgerWalk) resolve(i int) error {
 	if _, ok := w.open[i]; ok {
 		return nil
 	}
-	r, closeFn, timer, err := w.view.resolveLedgers(w.chunks[i])
+	r, closeFn, err := w.view.resolveLedgers(w.chunks[i])
 	if err != nil {
 		return err
 	}
 	if w.open == nil {
 		w.open = map[int]openChunk{}
 	}
-	w.open[i] = openChunk{reader: r, timer: timer, close: closeFn}
+	w.open[i] = openChunk{reader: r, close: closeFn}
 	return nil
 }
 
@@ -134,7 +132,6 @@ func (w *ledgerWalk) resolve(i int) error {
 func (w *ledgerWalk) closeChunk(i int) {
 	c, ok := w.open[i]
 	delete(w.open, i)
-	c.timer.finish()
 	if ok && c.close != nil {
 		if err := c.close(); err != nil {
 			w.view.catalog.Logger().WithError(err).Warn("query: close scanned chunk reader")

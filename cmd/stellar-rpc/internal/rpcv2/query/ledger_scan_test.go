@@ -171,11 +171,10 @@ func TestScanLedgers_ColdHotBorder(t *testing.T) {
 	assert.Equal(t, rpcv2test.ZeroTxLCMBytes(t, c1.FirstLedger()+1), payloads[3])
 }
 
-// TestScanLedgers_ReportsOnlyChunksItReads pins that a scan reports a read
-// for a chunk that it starts to read, when it leaves the chunk, and not for
-// the chunk that it opens ahead: a scan that stops in its first chunk reports
-// one read.
-func TestScanLedgers_ReportsOnlyChunksItReads(t *testing.T) {
+// TestScanLedgers_TimesOnlyChunksItReads pins that a scan adds time for the
+// store of a chunk that it reads, and not for the chunk that it opens ahead:
+// a scan that stops in its first chunk has no time in the store of the next.
+func TestScanLedgers_TimesOnlyChunksItReads(t *testing.T) {
 	cat := openTestCatalog(t, silentLogger())
 	r := NewRegistry(cat, geometry.NewRetention(0, 0))
 	const c0, c1 = chunk.ID(5), chunk.ID(6)
@@ -192,10 +191,8 @@ func TestScanLedgers_ReportsOnlyChunksItReads(t *testing.T) {
 	seedHotLedgers(t, cat, r, c1, c1.FirstLedger(), c1.FirstLedger()+1)
 	r.SetLatestLedger(c1.FirstLedger()+1, CloseTimeAt(0))
 	reads := recordReads(r)
-	files := observedRead{StoreImmutableFiles, geometry.KindLedgers}
-	rocksDB := observedRead{StoreRocksDB, geometry.KindLedgers}
 
-	scan := func(stopAfter int) {
+	scan := func(stopAfter int) []Store {
 		t.Helper()
 		*reads = nil
 		a, err := r.NewReadView()
@@ -206,21 +203,24 @@ func TestScanLedgers_ReportsOnlyChunksItReads(t *testing.T) {
 		n := 0
 		for e, ierr := range entries {
 			require.NoError(t, ierr)
-			if e.Seq == c1.FirstLedger() {
-				require.Equal(t, []observedRead{files}, *reads, "the scan reports c0 when it leaves it")
-			}
+			require.NotZero(t, e.Seq)
 			if n++; n == stopAfter {
 				break
 			}
 		}
 		require.Equal(t, stopAfter, n)
+		a.ReportReads("getLedgers")
+		stores := make([]Store, 0, len(*reads))
+		for _, read := range *reads {
+			stores = append(stores, read.store)
+		}
+		return stores
 	}
 
-	scan(1) // stops in c0, with c1 open ahead
-	require.Equal(t, []observedRead{files}, *reads, "the chunk that the scan opened ahead has no read")
-
-	scan(4) // reads both chunks
-	require.Equal(t, []observedRead{files, rocksDB}, *reads, "each chunk that the scan reads has one read")
+	// The scan stops in c0, with c1 open ahead.
+	require.Equal(t, []Store{StoreImmutableFiles}, scan(1), "the chunk that the scan opened ahead has no read")
+	// The scan reads both chunks.
+	require.Equal(t, []Store{StoreRocksDB, StoreImmutableFiles}, scan(4))
 }
 
 // coldMarkerPack writes a one-entry cold pack for chunk c at its first ledger

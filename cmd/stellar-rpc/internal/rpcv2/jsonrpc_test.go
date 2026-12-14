@@ -3,6 +3,7 @@ package rpcv2
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -347,11 +348,52 @@ func TestWrapAdapterRequest_PanicReleasesSharedView(t *testing.T) {
 		panic("handler panic after acquiring the shared view")
 	}, r)
 
-	assert.Panics(t, func() { _, _ = wrapped(context.Background(), nil) })
+	assert.Panics(t, func() { _, _ = wrapped(context.Background(), testRequest(t, "getLatestLedger")) })
 
 	require.NoError(t, cat.Close())
 	assert.NotContains(t, buf.String(), "unreleased snapshot",
 		"the deferred release must run during the panic unwind")
+}
+
+// testRequest returns a request of method.
+func testRequest(t *testing.T, method string) *jrpc2.Request {
+	t.Helper()
+	parsed, err := jrpc2.ParseRequests([]byte(`{"jsonrpc":"2.0","id":1,"method":"` + method + `"}`))
+	require.NoError(t, err)
+	require.Len(t, parsed, 1)
+	return parsed[0].ToRequest()
+}
+
+// The wrapper reports the time that a request spent in each store, with the
+// method of the request, also when the handler fails.
+func TestWrapAdapterRequest_ReportsReads(t *testing.T) {
+	cat, _ := rpcv2test.OpenTestCatalogWith(t, testCPI, silentLogger())
+	r := query.NewRegistry(cat, geometry.NewRetention(0, 0))
+	rpcv2test.SeedHotChunkLCMs(t, cat, chunk.ID(0),
+		func(d *hotchunk.DB) { r.PublishHandle(chunk.ID(0), d) },
+		rpcv2test.ZeroTxLCMBytes(t, chunk.FirstLedgerSeq))
+	r.SetLatestLedger(chunk.FirstLedgerSeq, query.CloseTimeAt(time.Now().Unix()))
+
+	type read struct {
+		endpoint string
+		store    query.Store
+	}
+	var reads []read
+	r.SetReadObserver(func(endpoint string, store query.Store, _ time.Duration) {
+		reads = append(reads, read{endpoint, store})
+	})
+
+	handlerErr := errors.New("handler")
+	wrapped := wrapAdapterRequest(func(ctx context.Context, _ *jrpc2.Request) (any, error) {
+		view, err := query.ViewFrom(ctx)
+		require.NoError(t, err)
+		require.NoError(t, view.WithLedger(chunk.FirstLedgerSeq, func([]byte) error { return nil }))
+		return nil, handlerErr
+	}, r)
+
+	_, err := wrapped(context.Background(), testRequest(t, protocol.GetLedgersMethodName))
+	require.ErrorIs(t, err, handlerErr)
+	assert.Equal(t, []read{{protocol.GetLedgersMethodName, query.StoreRocksDB}}, reads)
 }
 
 func TestDeriveLifecycleGrace_DefaultsGive55Seconds(t *testing.T) {

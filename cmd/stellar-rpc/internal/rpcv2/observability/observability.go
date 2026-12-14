@@ -7,7 +7,6 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/chunk"
-	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/geometry"
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/query"
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/rocksdb"
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/stores"
@@ -113,8 +112,6 @@ const (
 	reasonHotTxIndexMismatch     = "db_txhash_mismatch"
 	reasonHotStoreClosed         = "db_closed"
 )
-
-const labelDataType = "data_type"
 
 // Values of the task label on ingest_task_retries_total.
 const (
@@ -248,56 +245,45 @@ func NewPrometheusMetrics(registry *prometheus.Registry, namespace string) *Prom
 	return m
 }
 
-// StoreReadTime exports the time of the storage reads: one observation for
-// each read that a view reports. See query.ReadObserver.
+// StoreReadTime exports the time that requests spend in storage: one
+// observation for each request and each store that the request read. See
+// query.ReadObserver.
 type StoreReadTime struct {
-	series map[storeRead]prometheus.Observer
+	vec *prometheus.HistogramVec
 }
 
-type storeRead struct {
-	store query.Store
-	kind  geometry.Kind
-}
-
-// storeReadBuckets go from 50 µs to 10 s: a point read from RocksDB is at the
-// low end, a scan of a full chunk from the immutable files at the high end.
+// storeReadBuckets go from 50 µs to 10 s: a request with one point read from
+// RocksDB is at the low end, a request that scans many ledgers from the
+// immutable files at the high end.
 //
 //nolint:gochecknoglobals // a constant list
 var storeReadBuckets = []float64{
 	0.00005, 0.0001, 0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10,
 }
 
-// NewStoreReadTime registers storage_read_duration_seconds, with a series for
-// each store and data type from the start.
+// NewStoreReadTime registers storage_read_duration_seconds. A series starts
+// at the first request of a method that reads the store.
 func NewStoreReadTime(registry *prometheus.Registry, namespace string) *StoreReadTime {
 	vec := prometheus.NewHistogramVec(prometheus.HistogramOpts{
 		Namespace: namespace, Subsystem: subsystemStorage, Name: "read_duration_seconds",
-		Help: "time that one read of stored ledgers or events spent in its store " +
-			"(rocksdb holds the newest ledgers, immutable_files the older ones), by store and data type; " +
-			"one read is one start of a read in a chunk (10,000 consecutive ledgers), " +
-			"for any number of ledgers or events in it, so one request can make many reads " +
-			"and the times of small and large reads are together; " +
-			"the count of this histogram is the number of reads; " +
-			"the time includes the open of an immutable file, and reads that the store answers from memory; " +
-			"a file open that fails is not included; " +
-			"a transaction hash lookup is not included, but the ledger read after it is",
+		Help: "time that one request spent in a store " +
+			"(rocksdb holds the newest ledgers, immutable_files the older ones), by JSON-RPC method and store; " +
+			"one observation for each request and each store that the request read, " +
+			"so the count of this histogram is the number of requests that read the store; " +
+			"the time is the sum of the reads of ledgers, events and transaction hash indexes, " +
+			"without the work of the request between the reads; " +
+			"it includes reads that the store answers from memory, " +
+			"and the wait for the open of an immutable file",
 		Buckets: storeReadBuckets,
-	}, []string{"store", labelDataType})
+	}, []string{"endpoint", "store"})
 	registry.MustRegister(vec)
-	s := &StoreReadTime{series: map[storeRead]prometheus.Observer{}}
-	for _, store := range []query.Store{query.StoreRocksDB, query.StoreImmutableFiles} {
-		for _, kind := range []geometry.Kind{geometry.KindLedgers, geometry.KindEvents} {
-			s.series[storeRead{store, kind}] = vec.WithLabelValues(string(store), string(kind))
-		}
-	}
-	return s
+	return &StoreReadTime{vec: vec}
 }
 
-// Observe records one read. It is a query.ReadObserver.
-func (s *StoreReadTime) Observe(store query.Store, kind geometry.Kind, spent time.Duration) {
-	if series, ok := s.series[storeRead{store, kind}]; ok {
-		series.Observe(spent.Seconds())
-	}
+// Observe records the time of one request in one store. It is a
+// query.ReadObserver.
+func (s *StoreReadTime) Observe(endpoint string, store query.Store, spent time.Duration) {
+	s.vec.WithLabelValues(endpoint, string(store)).Observe(spent.Seconds())
 }
 
 func (m *PrometheusMetrics) LastCommitted(lastCommitted uint32) {

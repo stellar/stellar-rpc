@@ -8,7 +8,6 @@ import (
 	"github.com/RoaringBitmap/roaring/v2"
 
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/chunk"
-	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/geometry"
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/stores/event"
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/stores/ledger"
 )
@@ -21,90 +20,75 @@ const (
 	StoreImmutableFiles Store = "immutable_files"
 )
 
-// ReadObserver gets the time that one read spent in its store. One read is
-// one time that a view starts to read a chunk, for any number of ledgers or
-// events in it. The time is the store's only: the open of an immutable file
-// and each call into the store, also a call that the store answers from
-// memory. The caller's work between two steps of the read is not in it. A
-// read that fails after its start is reported too, but a file open that fails
-// is not. Only ledgers and events are reported: a transaction hash lookup
-// does not go through routing.
-type ReadObserver func(store Store, kind geometry.Kind, spent time.Duration)
+// ReadObserver gets the time that one request spent in one store: the sum of
+// its calls into that store for ledgers, events and transaction hash lookups.
+// The work of the handler between two calls is not in it. A call that the
+// store answers from memory is in it, and so is a call that fails. A request
+// reports one time for each store that it called, and nothing for a store
+// that it did not call.
+type ReadObserver func(endpoint string, store Store, spent time.Duration)
 
-// readTimer adds up the time of one read and reports it one time. The read
-// starts at its first call into the store: a reader that nobody reads reports
-// nothing, which is the case of the chunk that ScanLedgers resolves ahead when
-// the walk stops before it. A nil timer does nothing, which is the case of a
-// view with no observer. A view serves one request on one goroutine, so the
-// timer needs no locking.
-type readTimer struct {
-	observe ReadObserver
-	now     func() time.Time
-	store   Store
-	kind    geometry.Kind
-	spent   time.Duration
-	started bool
-	done    bool
-}
-
-// newReadTimer returns the timer of a read from the store of tier t, or nil
-// when the view has no observer or t is no store.
-func (a *ReadView) newReadTimer(t tier, k geometry.Kind) *readTimer {
-	if a.observeRead == nil {
-		return nil
-	}
-	timer := &readTimer{observe: a.observeRead, now: a.now, kind: k}
-	if timer.now == nil {
-		timer.now = time.Now
-	}
-	switch t {
-	case tierCold:
-		timer.store = StoreImmutableFiles
-	case tierHot:
-		timer.store = StoreRocksDB
-	case tierNone:
-		return nil
-	}
-	return timer
-}
-
-// mark returns the time now, to give to opened or since.
-func (t *readTimer) mark() time.Time {
-	if t == nil {
-		return time.Time{}
-	}
-	return t.now()
-}
-
-// opened adds the time of a file open that began at begin. It does not start
-// the read: the reader of a chunk that ScanLedgers resolves ahead is open,
-// but the walk can stop before it.
-func (t *readTimer) opened(begin time.Time) {
-	if t != nil {
-		t.spent += t.now().Sub(begin)
-	}
+// storeTime adds up the time that one view spends in one store. A view serves
+// one request on one goroutine, so it needs no locking.
+type storeTime struct {
+	now   func() time.Time
+	spent time.Duration
+	read  bool // the view called the store
 }
 
 // since adds the time of a call into the store that began at begin.
-func (t *readTimer) since(begin time.Time) { t.add(t.now().Sub(begin)) }
+func (t *storeTime) since(begin time.Time) { t.add(t.now().Sub(begin)) }
 
-// add adds the time of one call into the store, and starts the read.
-func (t *readTimer) add(d time.Duration) {
-	t.started = true
+// add adds the time of one call into the store.
+func (t *storeTime) add(d time.Duration) {
+	t.read = true
 	t.spent += d
 }
 
-// finish reports the read. Only the first call of a started timer reports.
-func (t *readTimer) finish() {
-	if t == nil || !t.started || t.done {
+// storeTime returns the time of the store of tier t, or nil when the view has
+// no observer or t is no store. A nil time means that the reader is not
+// wrapped.
+func (a *ReadView) storeTime(t tier) *storeTime {
+	if a.observeRead == nil {
+		return nil
+	}
+	switch t {
+	case tierCold:
+		return a.timeOf(&a.filesTime)
+	case tierHot:
+		return a.timeOf(&a.rocksDBTime)
+	case tierNone:
+	}
+	return nil
+}
+
+func (a *ReadView) timeOf(t *storeTime) *storeTime {
+	if t.now == nil {
+		t.now = a.now
+		if t.now == nil {
+			t.now = time.Now
+		}
+	}
+	return t
+}
+
+// ReportReads reports the time that the view spent in each store that it
+// called, for the request of the JSON-RPC method endpoint. Call it one time,
+// when the request ends.
+func (a *ReadView) ReportReads(endpoint string) {
+	if a.observeRead == nil {
 		return
 	}
-	t.done = true
-	t.observe(t.store, t.kind, t.spent)
+	if a.rocksDBTime.read {
+		a.observeRead(endpoint, StoreRocksDB, a.rocksDBTime.spent)
+	}
+	if a.filesTime.read {
+		a.observeRead(endpoint, StoreImmutableFiles, a.filesTime.spent)
+	}
 }
 
 // timeLedgers returns r with its calls timed by t, or r itself for a nil t.
-func timeLedgers(r LedgerReader, t *readTimer) LedgerReader {
+func timeLedgers(r LedgerReader, t *storeTime) LedgerReader {
 	if t == nil {
 		return r
 	}
@@ -113,7 +97,7 @@ func timeLedgers(r LedgerReader, t *readTimer) LedgerReader {
 
 type timedLedgers struct {
 	r LedgerReader
-	t *readTimer
+	t *storeTime
 }
 
 // WithLedger times the read without fn: fn is the caller's work.
@@ -136,14 +120,22 @@ func (l timedLedgers) IterateLedgers(start, end uint32) iter.Seq2[ledger.Entry, 
 
 // timeSeq times each step of seq without the loop body: the body is the
 // caller's work. The last step is the end of seq, also when the body stops
-// the loop: the store can have work to do to stop.
-func timeSeq[V any](t *readTimer, seq iter.Seq2[V, error]) iter.Seq2[V, error] {
+// the loop: the store can have work to do to stop. A body that panics adds
+// nothing more: the step before it is already in the time.
+func timeSeq[V any](t *storeTime, seq iter.Seq2[V, error]) iter.Seq2[V, error] {
 	return func(yield func(V, error) bool) {
 		mark := t.now()
-		defer func() { t.since(mark) }()
+		inBody := false
+		defer func() {
+			if !inBody {
+				t.since(mark)
+			}
+		}()
 		for v, err := range seq {
 			t.since(mark)
+			inBody = true
 			more := yield(v, err)
+			inBody = false
 			mark = t.now()
 			if !more {
 				return
@@ -153,7 +145,7 @@ func timeSeq[V any](t *readTimer, seq iter.Seq2[V, error]) iter.Seq2[V, error] {
 }
 
 // timeEvents returns r with its calls timed by t, or r itself for a nil t.
-func timeEvents(r event.Reader, t *readTimer) event.Reader {
+func timeEvents(r event.Reader, t *storeTime) event.Reader {
 	if t == nil {
 		return r
 	}
@@ -162,7 +154,7 @@ func timeEvents(r event.Reader, t *readTimer) event.Reader {
 
 type timedEvents struct {
 	r event.Reader
-	t *readTimer
+	t *storeTime
 }
 
 func (e timedEvents) ChunkID() chunk.ID { return e.r.ChunkID() }

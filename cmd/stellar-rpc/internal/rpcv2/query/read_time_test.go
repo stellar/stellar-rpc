@@ -10,19 +10,17 @@ import (
 	"github.com/RoaringBitmap/roaring/v2"
 	"github.com/stretchr/testify/require"
 
-	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/catalog"
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/chunk"
-	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/geometry"
+	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/stores"
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/stores/event"
-	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/stores/hotchunk"
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/stores/ledger"
 )
 
-// The fake stores of these tests take storeTime for each step and stopTime to
+// The fake stores of these tests take stepTime for each step and stopTime to
 // stop an iterator, and the caller takes callerTime. No two sums of these are
 // equal, so a measured time shows exactly what it contains.
 const (
-	storeTime  = 3 * time.Millisecond
+	stepTime   = 3 * time.Millisecond
 	stopTime   = 20 * time.Millisecond
 	callerTime = 500 * time.Millisecond
 )
@@ -30,12 +28,11 @@ const (
 // fakeClock is a clock that only its users move.
 type fakeClock struct{ at time.Time }
 
-func (c *fakeClock) now() time.Time              { return c.at }
-func (c *fakeClock) spend(d time.Duration)       { c.at = c.at.Add(d) }
-func (c *fakeClock) newTimer() *readTimer        { return &readTimer{observe: noRead, now: c.now} }
-func noRead(Store, geometry.Kind, time.Duration) {}
+func (c *fakeClock) now() time.Time        { return c.at }
+func (c *fakeClock) spend(d time.Duration) { c.at = c.at.Add(d) }
+func (c *fakeClock) newTimer() *storeTime  { return &storeTime{now: c.now} }
 
-// fakeLedgers is a LedgerReader that takes storeTime for each ledger. Its
+// fakeLedgers is a LedgerReader that takes stepTime for each ledger. Its
 // WithLedger calls fn calls times.
 type fakeLedgers struct {
 	clock *fakeClock
@@ -44,7 +41,7 @@ type fakeLedgers struct {
 }
 
 func (s fakeLedgers) WithLedger(_ uint32, fn func([]byte) error) error {
-	s.clock.spend(storeTime)
+	s.clock.spend(stepTime)
 	if s.err != nil {
 		return s.err
 	}
@@ -60,13 +57,13 @@ func (s fakeLedgers) IterateLedgers(start, end uint32) iter.Seq2[ledger.Entry, e
 	return fakeSeq(s.clock, int(end-start)+1, ledger.Entry{})
 }
 
-// fakeSeq yields n values. It takes storeTime before each one, and stopTime
+// fakeSeq yields n values. It takes stepTime before each one, and stopTime
 // when the loop ends or stops.
 func fakeSeq[V any](clock *fakeClock, n int, v V) iter.Seq2[V, error] {
 	return func(yield func(V, error) bool) {
 		defer clock.spend(stopTime)
 		for range n {
-			clock.spend(storeTime)
+			clock.spend(stepTime)
 			if !yield(v, nil) {
 				return
 			}
@@ -86,7 +83,7 @@ func TestTimedLedgers_PointReadExcludesTheCaller(t *testing.T) {
 			return nil
 		})
 		require.NoError(t, err)
-		require.Equal(t, storeTime, timer.spent, "%d calls of the function", calls)
+		require.Equal(t, stepTime, timer.spent, "%d calls of the function", calls)
 	}
 }
 
@@ -100,8 +97,8 @@ func TestTimedLedgers_PointReadKeepsTheError(t *testing.T) {
 	timer := clock.newTimer()
 	err := timeLedgers(fakeLedgers{clock: clock, err: storeErr}, timer).WithLedger(1, func([]byte) error { return nil })
 	require.ErrorIs(t, err, storeErr)
-	require.Equal(t, storeTime, timer.spent)
-	require.True(t, timer.started)
+	require.Equal(t, stepTime, timer.spent)
+	require.True(t, timer.read)
 
 	err = timeLedgers(fakeLedgers{clock: clock, calls: 1}, clock.newTimer()).
 		WithLedger(1, func([]byte) error { return fnErr })
@@ -120,38 +117,47 @@ func TestTimedLedgers_ScanExcludesTheCaller(t *testing.T) {
 		n++
 	}
 	require.Equal(t, 3, n)
-	require.Equal(t, 3*storeTime+stopTime, timer.spent)
+	require.Equal(t, 3*stepTime+stopTime, timer.spent)
 
 	timer = clock.newTimer()
 	for range timeLedgers(fakeLedgers{clock: clock}, timer).IterateLedgers(1, 3) {
 		clock.spend(callerTime)
 		break
 	}
-	require.Equal(t, storeTime+stopTime, timer.spent, "a loop that stops early")
+	require.Equal(t, stepTime+stopTime, timer.spent, "a loop that stops early")
+
+	timer = clock.newTimer()
+	require.Panics(t, func() {
+		for range timeLedgers(fakeLedgers{clock: clock}, timer).IterateLedgers(1, 3) {
+			clock.spend(callerTime)
+			panic("the loop body")
+		}
+	})
+	require.Equal(t, stepTime, timer.spent, "a loop body that panics adds no time")
 }
 
-// fakeEvents is an event.Reader that takes storeTime for each call and for
+// fakeEvents is an event.Reader that takes stepTime for each call and for
 // each step of an iterator.
 type fakeEvents struct{ clock *fakeClock }
 
 func (fakeEvents) ChunkID() chunk.ID { return 7 }
 
-func (e fakeEvents) EventCount() (uint32, error) { e.clock.spend(storeTime); return 3, nil }
+func (e fakeEvents) EventCount() (uint32, error) { e.clock.spend(stepTime); return 3, nil }
 
 func (e fakeEvents) Offsets() (*event.LedgerOffsets, error) {
-	e.clock.spend(storeTime)
+	e.clock.spend(stepTime)
 	return new(event.LedgerOffsets), nil
 }
 
 func (e fakeEvents) LookupTerms(
 	context.Context, []event.Term, event.IDRange,
 ) ([]*roaring.Bitmap, event.Coverage, error) {
-	e.clock.spend(storeTime)
+	e.clock.spend(stepTime)
 	return nil, event.Coverage{}, nil
 }
 
 func (e fakeEvents) FetchEvents(context.Context, []uint32) ([]event.Payload, error) {
-	e.clock.spend(storeTime)
+	e.clock.spend(stepTime)
 	return make([]event.Payload, 2), nil
 }
 
@@ -172,7 +178,7 @@ func TestTimedEvents_TimesEachCall(t *testing.T) {
 	timer := clock.newTimer()
 	r := timeEvents(fakeEvents{clock: clock}, timer)
 	require.Equal(t, chunk.ID(7), r.ChunkID())
-	require.False(t, timer.started, "ChunkID reads nothing")
+	require.False(t, timer.read, "ChunkID reads nothing")
 
 	added := func(what string, want time.Duration, call func()) {
 		t.Helper()
@@ -180,25 +186,25 @@ func TestTimedEvents_TimesEachCall(t *testing.T) {
 		call()
 		require.Equal(t, want, timer.spent-before, what)
 	}
-	added("EventCount", storeTime, func() {
+	added("EventCount", stepTime, func() {
 		n, err := r.EventCount()
 		require.NoError(t, err)
 		require.Equal(t, uint32(3), n)
 	})
-	added("Offsets", storeTime, func() {
+	added("Offsets", stepTime, func() {
 		_, err := r.Offsets()
 		require.NoError(t, err)
 	})
-	added("LookupTerms", storeTime, func() {
+	added("LookupTerms", stepTime, func() {
 		_, _, err := r.LookupTerms(ctx, nil, event.IDRange{})
 		require.NoError(t, err)
 	})
-	added("FetchEvents", storeTime, func() {
+	added("FetchEvents", stepTime, func() {
 		got, err := r.FetchEvents(ctx, nil)
 		require.NoError(t, err)
 		require.Len(t, got, 2)
 	})
-	added("FetchRange", 2*storeTime+stopTime, func() {
+	added("FetchRange", 2*stepTime+stopTime, func() {
 		n := 0
 		for range r.FetchRange(ctx, 0, 2) {
 			clock.spend(callerTime)
@@ -206,81 +212,43 @@ func TestTimedEvents_TimesEachCall(t *testing.T) {
 		}
 		require.Equal(t, 2, n)
 	})
-	added("All", storeTime+stopTime, func() {
+	added("All", stepTime+stopTime, func() {
 		for range r.All(ctx) {
 			clock.spend(callerTime)
 		}
 	})
 }
 
-// TestReadTimer_ReportsOneTime pins the rules of the report: nothing for a
-// read with no call into the store, one report for a read with one or more,
-// and the reported time is the sum of the added times with the open time.
-func TestReadTimer_ReportsOneTime(t *testing.T) {
-	var got []time.Duration
-	clock := &fakeClock{}
-	newTimer := func() *readTimer {
-		return &readTimer{now: clock.now, observe: func(_ Store, _ geometry.Kind, d time.Duration) {
-			got = append(got, d)
-		}}
-	}
-
-	timer := newTimer()
-	begin := timer.mark()
-	clock.spend(time.Second)
-	timer.opened(begin)
-	timer.finish()
-	require.Empty(t, got, "an open with no call into the store reports nothing")
-
-	timer = newTimer()
-	begin = timer.mark()
-	clock.spend(time.Second)
-	timer.opened(begin)
-	timer.add(time.Minute)
-	timer.add(time.Minute)
-	timer.finish()
-	timer.finish()
-	require.Equal(t, []time.Duration{2*time.Minute + time.Second}, got)
-
-	var none *readTimer // a view with no observer
-	none.opened(none.mark())
-	none.finish()
+// timedIndex is a transaction hash index that takes stepTime for a lookup.
+type timedIndex struct {
+	clock *fakeClock
+	seq   uint32
 }
 
-// TestReadView_TimesTheFileOpen pins that the time of a read from an immutable
-// file has the time of the file open.
-func TestReadView_TimesTheFileOpen(t *testing.T) {
-	const cold, hot chunk.ID = 9, 10
-	var got []time.Duration
-	a, _ := viewFor(t, func(cat *catalog.Catalog, r *Registry) {
-		require.NoError(t, cat.FlipChunkFrozen(cold, geometry.KindLedgers))
-		require.NoError(t, cat.FlipChunkFrozen(cold, geometry.KindEvents))
-		db, err := hotchunk.Open(cat.Layout().HotChunkDirs(hot), hot, cat, silentLogger())
-		require.NoError(t, err)
-		t.Cleanup(func() { _ = db.Close() })
-		require.NoError(t, cat.FlipHotReady(hot))
-		r.PublishHandle(hot, db)
-		r.SetReadObserver(func(_ Store, _ geometry.Kind, d time.Duration) { got = append(got, d) })
-	})
-	// Each look at this clock moves it one tick, so a time is the number of
-	// looks between its two ends: 1 for a file open, and 1 for a call into
-	// the store that fails before the caller's function.
-	const tick = time.Second
-	var looks time.Duration
-	a.now = func() time.Time { looks += tick; return time.Time{}.Add(looks) }
-	noop := func([]byte) error { return nil }
+func (i timedIndex) Get([32]byte) (uint32, error) { i.clock.spend(stepTime); return i.seq, nil }
 
-	require.Error(t, a.WithLedger(hot.FirstLedger(), noop), "the database has no ledger")
-	require.Error(t, a.WithLedger(cold.FirstLedger(), noop), "the file is not on disk")
-	events, err := a.Events(hot)
+// TestWindowGatedIndex_TimesTheLookup pins that a transaction hash lookup adds
+// its time to the time of its store, also for a match that the window gate
+// drops, and that an index with no time works.
+func TestWindowGatedIndex_TimesTheLookup(t *testing.T) {
+	view := &ReadView{floor: 5, latest: ledgerStamp{seq: chunk.ID(6).FirstLedger()}}
+	clock := &fakeClock{}
+
+	lookup := func(seq uint32, timer *storeTime) (uint32, error) {
+		return (&windowGatedIndex{inner: timedIndex{clock, seq}, view: view, time: timer}).Get([32]byte{})
+	}
+
+	timer := clock.newTimer()
+	seq, err := lookup(view.LatestLedger(), timer)
 	require.NoError(t, err)
-	_, err = events.EventCount()
+	require.Equal(t, view.LatestLedger(), seq)
+	require.Equal(t, stepTime, timer.spent)
+
+	_, err = lookup(view.LatestLedger()+1, timer)
+	require.ErrorIs(t, err, stores.ErrNotFound)
+	require.Equal(t, 2*stepTime, timer.spent, "a match out of the window")
+
+	seq, err = lookup(view.LatestLedger(), nil)
 	require.NoError(t, err)
-	events, err = a.Events(cold)
-	require.NoError(t, err)
-	_, err = events.EventCount()
-	require.Error(t, err, "the files are not on disk")
-	a.Release()
-	require.Equal(t, []time.Duration{tick, 2 * tick, tick, 2 * tick}, got,
-		"RocksDB ledgers, file ledgers, RocksDB events, file events")
+	require.Equal(t, view.LatestLedger(), seq)
 }

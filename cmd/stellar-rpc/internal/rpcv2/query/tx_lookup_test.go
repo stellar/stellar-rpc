@@ -36,6 +36,7 @@ func TestHotTxHashIndexes(t *testing.T) {
 		r.PublishHandle(c, db)
 		dbs[c] = db
 	}
+	recordReads(r)
 
 	a, err := r.NewReadView()
 	require.NoError(t, err)
@@ -46,6 +47,7 @@ func TestHotTxHashIndexes(t *testing.T) {
 	inner := func(i int) txhash.HashIndex {
 		gated, ok := got[i].(*windowGatedIndex)
 		require.True(t, ok)
+		require.Same(t, &a.rocksDBTime, gated.time, "a lookup adds to the time of RocksDB")
 		return gated.inner
 	}
 	assert.Equal(t, dbs[7].Txhash(), inner(0), "newest chunk first")
@@ -136,6 +138,7 @@ func TestColdTxIndexes(t *testing.T) {
 	// The returned indexes are window-gated; latest must cover the seeded seqs
 	// or every hit reads as a miss.
 	r.SetLatestLedger(seqs[1], CloseTimeAt(0))
+	reads := recordReads(r)
 
 	a, err := r.NewReadView()
 	require.NoError(t, err)
@@ -150,6 +153,11 @@ func TestColdTxIndexes(t *testing.T) {
 	got, err = idxs[1].Get(hashes[0])
 	require.NoError(t, err)
 	assert.Equal(t, seqs[0], got)
+
+	a.ReportReads("getTransaction")
+	require.Len(t, *reads, 1, "the lookups add to the time of the immutable files only")
+	assert.Equal(t, "getTransaction", (*reads)[0].endpoint)
+	assert.Equal(t, StoreImmutableFiles, (*reads)[0].store)
 
 	a.Release()
 	_, err = idxs[0].Get(hashes[1])

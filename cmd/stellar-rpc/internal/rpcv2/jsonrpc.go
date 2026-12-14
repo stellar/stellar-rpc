@@ -238,7 +238,8 @@ func limitsByMethod(m config.MethodsConfig) jsonrpc.LimitsByMethod {
 
 // wrapAdapterRequest is the per-request scope around every handler: it
 // acquires the request's read view up front, plants it on the context
-// (adapters.WithView), and releases it after the handler returns.
+// (adapters.WithView), and releases it after the handler returns. Before the
+// release it reports the time that the request spent in each store.
 //
 // The wrapper does NOT classify adapter errors. The routing and lifecycle
 // failures it used to remap to "retry" are unreachable within the serving
@@ -257,6 +258,7 @@ func wrapAdapterRequest(h jrpc2.Handler, registry *query.Registry) jrpc2.Handler
 		// limiter recovers panics above this frame and keeps the process
 		// serving, so a skipped release would orphan the RocksDB snapshot.
 		defer view.Release()
+		defer view.ReportReads(req.Method())
 		return h(query.WithView(ctx, view), req)
 	}
 }

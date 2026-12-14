@@ -106,24 +106,14 @@ func (a *ReadView) resolveTier(c chunk.ID, k geometry.Kind) (tier, *hotchunk.DB,
 // view-owned — Release closes it; the hot facade is registry-owned. Returns
 // ErrUnavailable when c has no serving home.
 func (a *ReadView) Ledgers(c chunk.ID) (LedgerReader, error) {
-	r, closeFn, timer, err := a.resolveLedgers(c)
+	r, closeFn, err := a.resolveLedgers(c)
 	if err != nil {
 		return nil, a.ledgersUnavailable(c, err)
 	}
 	if closeFn != nil {
 		a.closers = append(a.closers, closeFn)
 	}
-	a.reportAtRelease(timer)
 	return r, nil
-}
-
-// reportAtRelease makes Release report the read of timer. Each call adds one
-// entry that stays until Release, also for a read from RocksDB. A request
-// makes few point reads, so the list stays short.
-func (a *ReadView) reportAtRelease(timer *readTimer) {
-	if timer != nil {
-		a.closers = append(a.closers, func() error { timer.finish(); return nil })
-	}
 }
 
 // WithLedger is the routed point read: it resolves the chunk serving seq and
@@ -143,32 +133,28 @@ func (a *ReadView) WithLedger(seq uint32, fn func(raw []byte) error) error {
 // resolveLedgers is Ledgers without the view registration: the returned close is
 // the CALLER's to run (nil for the registry-owned hot facade). ScanLedgers uses
 // it to close each cold reader as the walk passes its chunk instead of holding
-// every reader until Release. The reader is timed by the returned timer (nil
-// when the view has no observer), which the CALLER finishes too. The timer
-// has the time of the file open, and it reports only if the caller reads.
+// every reader until Release. The reader adds the time of its calls to the
+// view's time for its store (see ReadObserver).
 // resolveLedgers counts nothing: the caller counts a chunk with no store
 // (ledgersUnavailable) when it gives the error to its own caller. ScanLedgers
 // resolves one chunk ahead and drops that error, so a count here would be for
 // a chunk that no read got to.
-func (a *ReadView) resolveLedgers(c chunk.ID) (LedgerReader, func() error, *readTimer, error) {
+func (a *ReadView) resolveLedgers(c chunk.ID) (LedgerReader, func() error, error) {
 	t, db, err := a.resolveTier(c, geometry.KindLedgers)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, err
 	}
-	timer := a.newReadTimer(t, geometry.KindLedgers)
 	switch t {
 	case tierCold:
-		begin := timer.mark()
 		cr, err := ledger.OpenColdReader(a.catalog.Layout().LedgerPackPath(c), a.catalog.Logger())
 		if err != nil {
-			return nil, nil, nil, err
+			return nil, nil, err
 		}
-		timer.opened(begin)
-		return timeLedgers(cr, timer), cr.Close, timer, nil
+		return timeLedgers(cr, a.storeTime(t)), cr.Close, nil
 	case tierHot:
-		return timeLedgers(db.Ledgers(), timer), nil, timer, nil
+		return timeLedgers(db.Ledgers(), a.storeTime(t)), nil, nil
 	default:
-		return nil, nil, nil, ErrUnavailable
+		return nil, nil, ErrUnavailable
 	}
 }
 
@@ -187,22 +173,17 @@ func (a *ReadView) Events(c chunk.ID) (event.Reader, error) {
 	if err != nil {
 		return nil, err
 	}
-	timer := a.newReadTimer(t, geometry.KindEvents)
 	switch t {
 	case tierCold:
-		begin := timer.mark()
 		cr, err := event.OpenColdReader(c, a.catalog.Layout().EventsColdDirs(c),
 			event.ColdReaderOptions{Concurrency: coldEventReadConcurrency, Logger: a.catalog.Logger()})
 		if err != nil {
 			return nil, err
 		}
-		timer.opened(begin)
 		a.closers = append(a.closers, cr.Close)
-		a.reportAtRelease(timer)
-		return timeEvents(cr, timer), nil
+		return timeEvents(cr, a.storeTime(t)), nil
 	case tierHot:
-		a.reportAtRelease(timer)
-		return timeEvents(db.Events(), timer), nil
+		return timeEvents(db.Events(), a.storeTime(t)), nil
 	default:
 		return nil, a.unavailable(c, geometry.KindEvents)
 	}
