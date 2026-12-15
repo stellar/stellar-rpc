@@ -346,7 +346,7 @@ func TestWrapAdapterRequest_PanicReleasesSharedView(t *testing.T) {
 		_, err := reader.GetLatestLedgerSequence(ctx)
 		require.NoError(t, err)
 		panic("handler panic after acquiring the shared view")
-	}, r)
+	}, r, nil)
 
 	assert.Panics(t, func() { _, _ = wrapped(context.Background(), testRequest(t, "getLatestLedger")) })
 
@@ -364,9 +364,9 @@ func testRequest(t *testing.T, method string) *jrpc2.Request {
 	return parsed[0].ToRequest()
 }
 
-// The wrapper reports the time that a request spent in each store, with the
+// The wrapper records the time that a request spent in each store, with the
 // method of the request, also when the handler fails.
-func TestWrapAdapterRequest_ReportsReads(t *testing.T) {
+func TestWrapAdapterRequest_RecordsStoreTimes(t *testing.T) {
 	cat, _ := rpcv2test.OpenTestCatalogWith(t, testCPI, silentLogger())
 	r := query.NewRegistry(cat, geometry.NewRetention(0, 0))
 	rpcv2test.SeedHotChunkLCMs(t, cat, chunk.ID(0),
@@ -374,14 +374,8 @@ func TestWrapAdapterRequest_ReportsReads(t *testing.T) {
 		rpcv2test.ZeroTxLCMBytes(t, chunk.FirstLedgerSeq))
 	r.SetLatestLedger(chunk.FirstLedgerSeq, query.CloseTimeAt(time.Now().Unix()))
 
-	type read struct {
-		endpoint string
-		store    query.Store
-	}
-	var reads []read
-	r.SetReadObserver(func(endpoint string, store query.Store, _ time.Duration) {
-		reads = append(reads, read{endpoint, store})
-	})
+	metrics := prometheus.NewRegistry()
+	readTime := observability.NewStoreReadTime(metrics, "test_ns")
 
 	handlerErr := errors.New("handler")
 	wrapped := wrapAdapterRequest(func(ctx context.Context, _ *jrpc2.Request) (any, error) {
@@ -389,11 +383,47 @@ func TestWrapAdapterRequest_ReportsReads(t *testing.T) {
 		require.NoError(t, err)
 		require.NoError(t, view.WithLedger(chunk.FirstLedgerSeq, func([]byte) error { return nil }))
 		return nil, handlerErr
-	}, r)
+	}, r, readTime)
 
 	_, err := wrapped(context.Background(), testRequest(t, protocol.GetLedgersMethodName))
 	require.ErrorIs(t, err, handlerErr)
-	assert.Equal(t, []read{{protocol.GetLedgersMethodName, query.StoreRocksDB}}, reads)
+
+	families, err := metrics.Gather()
+	require.NoError(t, err)
+	require.Len(t, families, 1)
+	series := families[0].GetMetric()
+	require.Len(t, series, 1, "one series: the request read RocksDB only")
+	labels := series[0].GetLabel() // sorted by name: endpoint, store
+	assert.Equal(t, protocol.GetLedgersMethodName, labels[0].GetValue())
+	assert.Equal(t, "rocksdb", labels[1].GetValue())
+	assert.Equal(t, uint64(1), series[0].GetHistogram().GetSampleCount())
+}
+
+// The method table gives its read time histogram to the wrapper: a request
+// over the real server gets an observation with its method name.
+func TestJSONRPCHandler_RecordsStoreTimes(t *testing.T) {
+	metrics := prometheus.NewRegistry()
+	p := testHandlerParams(t, seedServingRegistry(t))
+	p.readTime = observability.NewStoreReadTime(metrics, "test_ns")
+	handler := newJSONRPCHandler(defaultsConfig(t), p)
+	srv := httptest.NewServer(handler)
+	t.Cleanup(func() {
+		srv.Close()
+		handler.Close()
+	})
+
+	out := rpcv2test.PostRPC(t, srv.URL, "getEvents", `{"startLedger":2}`)
+	require.Nil(t, out.Error)
+
+	families, err := metrics.Gather()
+	require.NoError(t, err)
+	require.Len(t, families, 1)
+	series := families[0].GetMetric()
+	require.Len(t, series, 1)
+	labels := series[0].GetLabel() // sorted by name: endpoint, store
+	assert.Equal(t, protocol.GetEventsMethodName, labels[0].GetValue())
+	assert.Equal(t, "rocksdb", labels[1].GetValue())
+	assert.Equal(t, uint64(1), series[0].GetHistogram().GetSampleCount())
 }
 
 func TestDeriveLifecycleGrace_DefaultsGive55Seconds(t *testing.T) {

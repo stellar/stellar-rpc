@@ -34,9 +34,8 @@ func (a *ReadView) HotTxHashIndexes() []txhash.HashIndex {
 
 	idxs := make([]txhash.HashIndex, 0, len(ids))
 	for _, c := range ids {
-		idxs = append(idxs, &windowGatedIndex{
-			inner: a.handles.byChunk[c].Txhash(), view: a, time: a.storeTime(tierHot),
-		})
+		inner := timeHashIndex(a.handles.byChunk[c].Txhash(), a.storeTime(tierHot))
+		idxs = append(idxs, &windowGatedIndex{inner: inner, view: a})
 	}
 	return idxs
 }
@@ -55,9 +54,8 @@ func (a *ReadView) ColdTxIndexes() ([]txhash.HashIndex, error) {
 	}
 	idxs := make([]txhash.HashIndex, 0, len(covs))
 	for _, cov := range covs {
-		idxs = append(idxs, &windowGatedIndex{
-			inner: &lazyColdTxIndex{view: a, cov: cov}, view: a, time: a.storeTime(tierCold),
-		})
+		inner := timeHashIndex(&lazyColdTxIndex{view: a, cov: cov}, a.storeTime(tierCold))
+		idxs = append(idxs, &windowGatedIndex{inner: inner, view: a})
 	}
 	return idxs, nil
 }
@@ -94,11 +92,10 @@ func (a *ReadView) ColdTxIndexes() ([]txhash.HashIndex, error) {
 type windowGatedIndex struct {
 	inner txhash.HashIndex
 	view  *ReadView
-	time  *storeTime // of the store of inner; nil when the view has no observer
 }
 
 func (g *windowGatedIndex) Get(hash [32]byte) (uint32, error) {
-	seq, err := g.get(hash)
+	seq, err := g.inner.Get(hash)
 	if err != nil {
 		return 0, err
 	}
@@ -106,15 +103,6 @@ func (g *windowGatedIndex) Get(hash [32]byte) (uint32, error) {
 		return 0, stores.ErrNotFound
 	}
 	return seq, nil
-}
-
-// get is the lookup in the store, with its time added to the view's time for
-// that store. For an immutable file, the first lookup includes the file open.
-func (g *windowGatedIndex) get(hash [32]byte) (uint32, error) {
-	if g.time != nil {
-		defer g.time.since(g.time.now())
-	}
-	return g.inner.Get(hash)
 }
 
 // lazyColdTxIndex defers opening a frozen window index's .idx file until the

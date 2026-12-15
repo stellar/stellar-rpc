@@ -11,7 +11,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/chunk"
-	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/stores"
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/stores/event"
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/stores/ledger"
 )
@@ -83,7 +82,7 @@ func TestTimedLedgers_PointReadExcludesTheCaller(t *testing.T) {
 			return nil
 		})
 		require.NoError(t, err)
-		require.Equal(t, stepTime, timer.spent, "%d calls of the function", calls)
+		require.Equal(t, stepTime, timer.Spent, "%d calls of the function", calls)
 	}
 }
 
@@ -97,8 +96,8 @@ func TestTimedLedgers_PointReadKeepsTheError(t *testing.T) {
 	timer := clock.newTimer()
 	err := timeLedgers(fakeLedgers{clock: clock, err: storeErr}, timer).WithLedger(1, func([]byte) error { return nil })
 	require.ErrorIs(t, err, storeErr)
-	require.Equal(t, stepTime, timer.spent)
-	require.True(t, timer.read)
+	require.Equal(t, stepTime, timer.Spent)
+	require.True(t, timer.Read)
 
 	err = timeLedgers(fakeLedgers{clock: clock, calls: 1}, clock.newTimer()).
 		WithLedger(1, func([]byte) error { return fnErr })
@@ -117,14 +116,14 @@ func TestTimedLedgers_ScanExcludesTheCaller(t *testing.T) {
 		n++
 	}
 	require.Equal(t, 3, n)
-	require.Equal(t, 3*stepTime+stopTime, timer.spent)
+	require.Equal(t, 3*stepTime+stopTime, timer.Spent)
 
 	timer = clock.newTimer()
 	for range timeLedgers(fakeLedgers{clock: clock}, timer).IterateLedgers(1, 3) {
 		clock.spend(callerTime)
 		break
 	}
-	require.Equal(t, stepTime+stopTime, timer.spent, "a loop that stops early")
+	require.Equal(t, stepTime+stopTime, timer.Spent, "a loop that stops early")
 
 	timer = clock.newTimer()
 	require.Panics(t, func() {
@@ -133,7 +132,7 @@ func TestTimedLedgers_ScanExcludesTheCaller(t *testing.T) {
 			panic("the loop body")
 		}
 	})
-	require.Equal(t, stepTime, timer.spent, "a loop body that panics adds no time")
+	require.Equal(t, stepTime, timer.Spent, "a loop body that panics adds no time")
 }
 
 // fakeEvents is an event.Reader that takes stepTime for each call and for
@@ -170,21 +169,21 @@ func (e fakeEvents) All(context.Context) iter.Seq2[event.Payload, error] {
 }
 
 // TestTimedEvents_TimesEachCall pins that each call of an event reader that
-// reads the store adds its time to the read, that the wrapper gives the
-// results of the reader, and that the time of a loop body is not added.
+// reads the store adds its time to the read, and that the wrapper gives the
+// results of the reader. A scan adds its full time, with the loop body.
 func TestTimedEvents_TimesEachCall(t *testing.T) {
 	ctx := context.Background()
 	clock := &fakeClock{}
 	timer := clock.newTimer()
 	r := timeEvents(fakeEvents{clock: clock}, timer)
 	require.Equal(t, chunk.ID(7), r.ChunkID())
-	require.False(t, timer.read, "ChunkID reads nothing")
+	require.False(t, timer.Read, "ChunkID reads nothing")
 
 	added := func(what string, want time.Duration, call func()) {
 		t.Helper()
-		before := timer.spent
+		before := timer.Spent
 		call()
-		require.Equal(t, want, timer.spent-before, what)
+		require.Equal(t, want, timer.Spent-before, what)
 	}
 	added("EventCount", stepTime, func() {
 		n, err := r.EventCount()
@@ -204,7 +203,7 @@ func TestTimedEvents_TimesEachCall(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, got, 2)
 	})
-	added("FetchRange", 2*stepTime+stopTime, func() {
+	added("FetchRange", 2*stepTime+stopTime+2*callerTime, func() {
 		n := 0
 		for range r.FetchRange(ctx, 0, 2) {
 			clock.spend(callerTime)
@@ -212,7 +211,7 @@ func TestTimedEvents_TimesEachCall(t *testing.T) {
 		}
 		require.Equal(t, 2, n)
 	})
-	added("All", stepTime+stopTime, func() {
+	added("All", stepTime+stopTime+callerTime, func() {
 		for range r.All(ctx) {
 			clock.spend(callerTime)
 		}
@@ -227,28 +226,19 @@ type timedIndex struct {
 
 func (i timedIndex) Get([32]byte) (uint32, error) { i.clock.spend(stepTime); return i.seq, nil }
 
-// TestWindowGatedIndex_TimesTheLookup pins that a transaction hash lookup adds
-// its time to the time of its store, also for a match that the window gate
-// drops, and that an index with no time works.
-func TestWindowGatedIndex_TimesTheLookup(t *testing.T) {
-	view := &ReadView{floor: 5, latest: ledgerStamp{seq: chunk.ID(6).FirstLedger()}}
+// TestTimedHashIndex pins that a transaction hash lookup adds its time to the
+// time of its store, and gives the answer of the index.
+func TestTimedHashIndex(t *testing.T) {
 	clock := &fakeClock{}
-
-	lookup := func(seq uint32, timer *storeTime) (uint32, error) {
-		return (&windowGatedIndex{inner: timedIndex{clock, seq}, view: view, time: timer}).Get([32]byte{})
-	}
-
 	timer := clock.newTimer()
-	seq, err := lookup(view.LatestLedger(), timer)
-	require.NoError(t, err)
-	require.Equal(t, view.LatestLedger(), seq)
-	require.Equal(t, stepTime, timer.spent)
+	idx := timeHashIndex(timedIndex{clock, 7}, timer)
 
-	_, err = lookup(view.LatestLedger()+1, timer)
-	require.ErrorIs(t, err, stores.ErrNotFound)
-	require.Equal(t, 2*stepTime, timer.spent, "a match out of the window")
-
-	seq, err = lookup(view.LatestLedger(), nil)
+	seq, err := idx.Get([32]byte{})
 	require.NoError(t, err)
-	require.Equal(t, view.LatestLedger(), seq)
+	require.Equal(t, uint32(7), seq)
+	require.Equal(t, stepTime, timer.Spent)
+
+	_, err = idx.Get([32]byte{})
+	require.NoError(t, err)
+	require.Equal(t, 2*stepTime, timer.Spent)
 }

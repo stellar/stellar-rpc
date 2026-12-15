@@ -159,10 +159,17 @@ func TestPrometheusMetrics_DoubleRegisterPanics(t *testing.T) {
 func TestStoreReadTime(t *testing.T) {
 	reg := prometheus.NewRegistry()
 	readTime := NewStoreReadTime(reg, "test_ns")
-	readTime.Observe("getLedgers", query.StoreRocksDB, 1*time.Second)
-	readTime.Observe("getLedgers", query.StoreImmutableFiles, 2*time.Second)
-	readTime.Observe("getLedgers", query.StoreImmutableFiles, 2*time.Second)
-	readTime.Observe("getEvents", query.StoreRocksDB, 3*time.Second)
+	spent := func(d time.Duration) query.StoreTime { return query.StoreTime{Spent: d, Read: true} }
+	readTime.Observe("getLedgers", query.StoreTimes{
+		RocksDB: spent(1 * time.Second), ImmutableFiles: spent(2 * time.Second),
+	})
+	readTime.Observe("getLedgers", query.StoreTimes{ImmutableFiles: spent(2 * time.Second)})
+	readTime.Observe("getEvents", query.StoreTimes{RocksDB: spent(3 * time.Second)})
+	// A store that the request did not read gets no observation, also with a
+	// time. A store that it read in no time gets one.
+	readTime.Observe("getHealth", query.StoreTimes{RocksDB: query.StoreTime{Spent: time.Second}})
+	readTime.Observe("getFeeStats", query.StoreTimes{ImmutableFiles: query.StoreTime{Read: true}})
+	(*StoreReadTime)(nil).Observe("getLedgers", query.StoreTimes{RocksDB: spent(time.Second)})
 
 	type series struct {
 		count uint64
@@ -182,8 +189,9 @@ func TestStoreReadTime(t *testing.T) {
 		got[labels[0].GetValue()+","+labels[1].GetValue()] = series{h.GetSampleCount(), h.GetSampleSum()}
 	}
 	assert.Equal(t, map[string]series{
-		"getLedgers,rocksdb":         {1, 1},
-		"getLedgers,immutable_files": {2, 4},
-		"getEvents,rocksdb":          {1, 3},
+		"getLedgers,rocksdb":          {1, 1},
+		"getLedgers,immutable_files":  {2, 4},
+		"getEvents,rocksdb":           {1, 3},
+		"getFeeStats,immutable_files": {1, 0},
 	}, got)
 }

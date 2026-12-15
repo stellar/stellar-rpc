@@ -247,7 +247,7 @@ func NewPrometheusMetrics(registry *prometheus.Registry, namespace string) *Prom
 
 // StoreReadTime exports the time that requests spend in storage: one
 // observation for each request and each store that the request read. See
-// query.ReadObserver.
+// query.StoreTime. A nil StoreReadTime records nothing.
 type StoreReadTime struct {
 	vec *prometheus.HistogramVec
 }
@@ -271,7 +271,8 @@ func NewStoreReadTime(registry *prometheus.Registry, namespace string) *StoreRea
 			"one observation for each request and each store that the request read, " +
 			"so the count of this histogram is the number of requests that read the store; " +
 			"the time is the sum of the reads of ledgers, events and transaction hash indexes, " +
-			"without the work of the request between the reads; " +
+			"without the work of the request between the reads, " +
+			"but a scan of events with no filter includes the work of the request on each event; " +
 			"it includes reads that the store answers from memory, " +
 			"and the wait for the open of an immutable file",
 		Buckets: storeReadBuckets,
@@ -280,10 +281,18 @@ func NewStoreReadTime(registry *prometheus.Registry, namespace string) *StoreRea
 	return &StoreReadTime{vec: vec}
 }
 
-// Observe records the time of one request in one store. It is a
-// query.ReadObserver.
-func (s *StoreReadTime) Observe(endpoint string, store query.Store, spent time.Duration) {
-	s.vec.WithLabelValues(endpoint, string(store)).Observe(spent.Seconds())
+// Observe records the time of one request of the JSON-RPC method endpoint in
+// each store that the request read.
+func (s *StoreReadTime) Observe(endpoint string, times query.StoreTimes) {
+	if s == nil {
+		return
+	}
+	if times.RocksDB.Read {
+		s.vec.WithLabelValues(endpoint, "rocksdb").Observe(times.RocksDB.Spent.Seconds())
+	}
+	if times.ImmutableFiles.Read {
+		s.vec.WithLabelValues(endpoint, "immutable_files").Observe(times.ImmutableFiles.Spent.Seconds())
+	}
 }
 
 func (m *PrometheusMetrics) LastCommitted(lastCommitted uint32) {

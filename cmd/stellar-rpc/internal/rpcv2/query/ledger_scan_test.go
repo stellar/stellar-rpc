@@ -190,11 +190,9 @@ func TestScanLedgers_TimesOnlyChunksItReads(t *testing.T) {
 	require.NoError(t, cat.FlipChunkFrozen(c0, geometry.KindLedgers))
 	seedHotLedgers(t, cat, r, c1, c1.FirstLedger(), c1.FirstLedger()+1)
 	r.SetLatestLedger(c1.FirstLedger()+1, CloseTimeAt(0))
-	reads := recordReads(r)
-
-	scan := func(stopAfter int) []Store {
+	// scan returns if the scan read RocksDB and if it read the immutable files.
+	scan := func(stopAfter int) (bool, bool) {
 		t.Helper()
-		*reads = nil
 		a, err := r.NewReadView()
 		require.NoError(t, err)
 		defer a.Release()
@@ -209,18 +207,18 @@ func TestScanLedgers_TimesOnlyChunksItReads(t *testing.T) {
 			}
 		}
 		require.Equal(t, stopAfter, n)
-		a.ReportReads("getLedgers")
-		stores := make([]Store, 0, len(*reads))
-		for _, read := range *reads {
-			stores = append(stores, read.store)
-		}
-		return stores
+		times := a.StoreTimes()
+		return times.RocksDB.Read, times.ImmutableFiles.Read
 	}
 
 	// The scan stops in c0, with c1 open ahead.
-	require.Equal(t, []Store{StoreImmutableFiles}, scan(1), "the chunk that the scan opened ahead has no read")
+	rocksDB, files := scan(1)
+	require.True(t, files)
+	require.False(t, rocksDB, "the chunk that the scan opened ahead has no read")
 	// The scan reads both chunks.
-	require.Equal(t, []Store{StoreRocksDB, StoreImmutableFiles}, scan(4))
+	rocksDB, files = scan(4)
+	require.True(t, files)
+	require.True(t, rocksDB)
 }
 
 // coldMarkerPack writes a one-entry cold pack for chunk c at its first ledger

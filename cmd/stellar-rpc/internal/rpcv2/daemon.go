@@ -310,6 +310,7 @@ func runDaemonWith(ctx context.Context, configPath string, opts daemonOptions) e
 			logger:            logger,
 			metrics:           metrics,
 			eventsMetrics:     eventsapi.NewMetrics(registry, host.StellarPrometheusNamespace),
+			readTime:          observability.NewStoreReadTime(registry, host.StellarPrometheusNamespace),
 			preflightGetter:   preflightPool,
 			feeWindows:        feeWindows,
 			networkPassphrase: core.networkPassphrase,
@@ -318,7 +319,6 @@ func runDaemonWith(ctx context.Context, configPath string, opts daemonOptions) e
 	}
 
 	serveReads = withRocksDBStats(serveReads, registry)
-	serveReads = withStoreReadTime(serveReads, registry)
 
 	// --- Assemble the StartConfig and run the daemon body once. ---
 	start := startConfig(
@@ -468,19 +468,6 @@ func withRocksDBStats(
 	stats := observability.NewRocksDBStats(registry, host.StellarPrometheusNamespace)
 	return func(ctx context.Context, reg *query.Registry, listener net.Listener) error {
 		stats.SetSource(reg.RocksDBStats)
-		return serve(ctx, reg, listener)
-	}
-}
-
-// withStoreReadTime registers the read time histogram and returns serve with
-// one step added: it makes the query registry report its reads to the
-// histogram. Reads before the node serves are not timed.
-func withStoreReadTime(
-	serve func(context.Context, *query.Registry, net.Listener) error, registry *prometheus.Registry,
-) func(context.Context, *query.Registry, net.Listener) error {
-	readTime := observability.NewStoreReadTime(registry, host.StellarPrometheusNamespace)
-	return func(ctx context.Context, reg *query.Registry, listener net.Listener) error {
-		reg.SetReadObserver(readTime.Observe)
 		return serve(ctx, reg, listener)
 	}
 }

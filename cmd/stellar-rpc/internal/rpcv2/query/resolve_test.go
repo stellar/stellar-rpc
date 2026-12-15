@@ -251,30 +251,13 @@ func TestUnavailableResolves_CountsNoServingStore(t *testing.T) {
 	assert.Equal(t, before+2, UnavailableResolves())
 }
 
-// observedRead is one call of a ReadObserver.
-type observedRead struct {
-	endpoint string
-	store    Store
-	spent    time.Duration
-}
-
-// recordReads makes r report its reads to the returned list.
-func recordReads(r *Registry) *[]observedRead {
-	var reads []observedRead
-	r.SetReadObserver(func(endpoint string, store Store, spent time.Duration) {
-		reads = append(reads, observedRead{endpoint, store, spent})
-	})
-	return &reads
-}
-
 // readTimeFixture is a registry with a chunk in the immutable files, a chunk
 // in RocksDB and a chunk with no store, and views on a clock that moves one
 // tick at each look: the time of a call into the store is then one tick, from
 // one look before the call and one after it.
 type readTimeFixture struct {
-	t     *testing.T
-	r     *Registry
-	reads *[]observedRead
+	t *testing.T
+	r *Registry
 }
 
 const (
@@ -294,7 +277,7 @@ func newReadTimeFixture(t *testing.T) readTimeFixture {
 	t.Cleanup(func() { _ = db.Close() })
 	require.NoError(t, cat.FlipHotReady(readTimeHot))
 	r.PublishHandle(readTimeHot, db)
-	return readTimeFixture{t: t, r: r, reads: recordReads(r)}
+	return readTimeFixture{t: t, r: r}
 }
 
 func (f readTimeFixture) newView() *ReadView {
@@ -316,11 +299,10 @@ func (f readTimeFixture) countEvents(a *ReadView, c chunk.ID) error {
 	return err
 }
 
-// TestReadView_ReportReads pins that a view reports, at ReportReads and not
-// before, one time for each store that it called: the sum of its calls into
-// that store, for ledgers and events together. A reader with no call and a
-// chunk with no store add nothing.
-func TestReadView_ReportReads(t *testing.T) {
+// TestReadView_StoreTimes pins that a view has one time for each store that
+// it called: the sum of its calls into that store, for ledgers and events
+// together. A reader with no call and a chunk with no store add nothing.
+func TestReadView_StoreTimes(t *testing.T) {
 	f := newReadTimeFixture(t)
 	a := f.newView()
 	noop := func([]byte) error { return nil }
@@ -342,66 +324,30 @@ func TestReadView_ReportReads(t *testing.T) {
 	_, err = a.Events(readTimeNone)
 	require.ErrorIs(t, err, ErrUnavailable)
 
-	require.Empty(t, *f.reads, "a view reports only at ReportReads")
-	a.ReportReads("getLedgers")
-	require.Equal(t, []observedRead{
-		{"getLedgers", StoreRocksDB, 3 * readTimeTick},
-		{"getLedgers", StoreImmutableFiles, 2 * readTimeTick},
-	}, *f.reads)
-	a.Release()
-	require.Len(t, *f.reads, 2, "Release reports nothing")
+	require.Equal(t, StoreTimes{
+		RocksDB:        StoreTime{Spent: 3 * readTimeTick, Read: true},
+		ImmutableFiles: StoreTime{Spent: 2 * readTimeTick, Read: true},
+	}, a.StoreTimes())
 }
 
-// TestReadView_ReportsOnlyStoresItCalled pins that a view reports nothing for
-// a store that it did not call, and nothing at all with no call.
-func TestReadView_ReportsOnlyStoresItCalled(t *testing.T) {
+// TestReadView_StoreTimesOnlyOfStoresItCalled pins that a view has no time
+// for a store that it did not call, and none at all with no call.
+func TestReadView_StoreTimesOnlyOfStoresItCalled(t *testing.T) {
 	f := newReadTimeFixture(t)
+	oneCall := StoreTime{Spent: readTimeTick, Read: true}
 
 	a := f.newView()
 	require.NoError(t, f.countEvents(a, readTimeHot))
-	a.ReportReads("getEvents")
-	require.Equal(t, []observedRead{{"getEvents", StoreRocksDB, readTimeTick}}, *f.reads)
+	require.Equal(t, StoreTimes{RocksDB: oneCall}, a.StoreTimes())
 
-	*f.reads = nil
 	a = f.newView()
 	require.Error(t, f.countEvents(a, readTimeCold))
-	a.ReportReads("getEvents")
-	require.Equal(t, []observedRead{{"getEvents", StoreImmutableFiles, readTimeTick}}, *f.reads)
+	require.Equal(t, StoreTimes{ImmutableFiles: oneCall}, a.StoreTimes())
 
-	*f.reads = nil
 	a = f.newView()
 	_, err := a.Ledgers(readTimeHot)
 	require.NoError(t, err)
-	a.ReportReads("getHealth")
-	require.Empty(t, *f.reads, "a view with no call into a store")
-}
-
-// TestReadView_NoObserverNoWrapper pins that a view with no observer gives
-// the store's own reader and reports nothing: the time costs nothing when
-// nobody reads it.
-func TestReadView_NoObserverNoWrapper(t *testing.T) {
-	const hot chunk.ID = 10
-	a, _ := viewFor(t, func(cat *catalog.Catalog, r *Registry) {
-		db, err := hotchunk.Open(cat.Layout().HotChunkDirs(hot), hot, cat, silentLogger())
-		require.NoError(t, err)
-		t.Cleanup(func() { _ = db.Close() })
-		require.NoError(t, cat.FlipHotReady(hot))
-		r.PublishHandle(hot, db)
-	})
-	ledgers, err := a.Ledgers(hot)
-	require.NoError(t, err)
-	_, timed := ledgers.(timedLedgers)
-	assert.False(t, timed)
-	events, err := a.Events(hot)
-	require.NoError(t, err)
-	_, timed = events.(timedEvents)
-	assert.False(t, timed)
-	for _, idx := range a.HotTxHashIndexes() {
-		gated, ok := idx.(*windowGatedIndex)
-		require.True(t, ok)
-		assert.Nil(t, gated.time)
-	}
-	a.ReportReads("getLedgers")
+	require.Equal(t, StoreTimes{}, a.StoreTimes(), "a view with no call into a store")
 }
 
 // TestReadViewWithLedger_SubGenesisIsNotFound pins the guard that keeps corrupt

@@ -10,30 +10,38 @@ import (
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/chunk"
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/stores/event"
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/stores/ledger"
+	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/stores/txhash"
 )
 
-// Store is the storage that serves a read.
-type Store string
+// StoreTime is the time that one request spent in one store: the sum of its
+// calls into that store for ledgers, events and transaction hash lookups. The
+// work of the handler between two calls is not in it, with one exception: a
+// scan of all events in a range has the handler's work on each event in it
+// (see timeScan). A call that the store answers from memory is in it, and so
+// is a call that fails.
+type StoreTime struct {
+	Spent time.Duration
+	// Read is true when the request called the store. Spent can be zero for
+	// a store that the request called.
+	Read bool
+}
 
-const (
-	StoreRocksDB        Store = "rocksdb"
-	StoreImmutableFiles Store = "immutable_files"
-)
+// StoreTimes is the time that one request spent in each store.
+type StoreTimes struct {
+	RocksDB, ImmutableFiles StoreTime
+}
 
-// ReadObserver gets the time that one request spent in one store: the sum of
-// its calls into that store for ledgers, events and transaction hash lookups.
-// The work of the handler between two calls is not in it. A call that the
-// store answers from memory is in it, and so is a call that fails. A request
-// reports one time for each store that it called, and nothing for a store
-// that it did not call.
-type ReadObserver func(endpoint string, store Store, spent time.Duration)
+// StoreTimes returns the time that the view spent in each store up to now.
+func (a *ReadView) StoreTimes() StoreTimes {
+	return StoreTimes{RocksDB: a.rocksDBTime.StoreTime, ImmutableFiles: a.filesTime.StoreTime}
+}
 
 // storeTime adds up the time that one view spends in one store. A view serves
 // one request on one goroutine, so it needs no locking.
 type storeTime struct {
-	now   func() time.Time
-	spent time.Duration
-	read  bool // the view called the store
+	StoreTime
+
+	now func() time.Time
 }
 
 // since adds the time of a call into the store that began at begin.
@@ -41,57 +49,28 @@ func (t *storeTime) since(begin time.Time) { t.add(t.now().Sub(begin)) }
 
 // add adds the time of one call into the store.
 func (t *storeTime) add(d time.Duration) {
-	t.read = true
-	t.spent += d
+	t.Read = true
+	t.Spent += d
 }
 
-// storeTime returns the time of the store of tier t, or nil when the view has
-// no observer or t is no store. A nil time means that the reader is not
-// wrapped.
+// storeTime returns the view's time for the store of tier t: RocksDB for
+// tierHot, the immutable files for tierCold.
 func (a *ReadView) storeTime(t tier) *storeTime {
-	if a.observeRead == nil {
-		return nil
+	st := &a.filesTime
+	if t == tierHot {
+		st = &a.rocksDBTime
 	}
-	switch t {
-	case tierCold:
-		return a.timeOf(&a.filesTime)
-	case tierHot:
-		return a.timeOf(&a.rocksDBTime)
-	case tierNone:
-	}
-	return nil
-}
-
-func (a *ReadView) timeOf(t *storeTime) *storeTime {
-	if t.now == nil {
-		t.now = a.now
-		if t.now == nil {
-			t.now = time.Now
+	if st.now == nil {
+		st.now = a.now
+		if st.now == nil {
+			st.now = time.Now
 		}
 	}
-	return t
+	return st
 }
 
-// ReportReads reports the time that the view spent in each store that it
-// called, for the request of the JSON-RPC method endpoint. Call it one time,
-// when the request ends.
-func (a *ReadView) ReportReads(endpoint string) {
-	if a.observeRead == nil {
-		return
-	}
-	if a.rocksDBTime.read {
-		a.observeRead(endpoint, StoreRocksDB, a.rocksDBTime.spent)
-	}
-	if a.filesTime.read {
-		a.observeRead(endpoint, StoreImmutableFiles, a.filesTime.spent)
-	}
-}
-
-// timeLedgers returns r with its calls timed by t, or r itself for a nil t.
+// timeLedgers returns r with its calls timed by t.
 func timeLedgers(r LedgerReader, t *storeTime) LedgerReader {
-	if t == nil {
-		return r
-	}
 	return timedLedgers{r: r, t: t}
 }
 
@@ -144,11 +123,8 @@ func timeSeq[V any](t *storeTime, seq iter.Seq2[V, error]) iter.Seq2[V, error] {
 	}
 }
 
-// timeEvents returns r with its calls timed by t, or r itself for a nil t.
+// timeEvents returns r with its calls timed by t.
 func timeEvents(r event.Reader, t *storeTime) event.Reader {
-	if t == nil {
-		return r
-	}
 	return timedEvents{r: r, t: t}
 }
 
@@ -182,9 +158,37 @@ func (e timedEvents) FetchEvents(ctx context.Context, eventIDs []uint32) ([]even
 }
 
 func (e timedEvents) FetchRange(ctx context.Context, start, count uint32) iter.Seq2[event.Payload, error] {
-	return timeSeq(e.t, e.r.FetchRange(ctx, start, count))
+	return timeScan(e.t, e.r.FetchRange(ctx, start, count))
 }
 
 func (e timedEvents) All(ctx context.Context) iter.Seq2[event.Payload, error] {
-	return timeSeq(e.t, e.r.All(ctx))
+	return timeScan(e.t, e.r.All(ctx))
+}
+
+// timeScan times seq from its start to its end, with the loop body. An event
+// scan gives one event in tens of nanoseconds, so a timer for each event (see
+// timeSeq) costs more than the scan: about 75 ns for each event, measured on
+// a scan from RocksDB. The price is that the time includes the caller's work
+// on each event.
+func timeScan[V any](t *storeTime, seq iter.Seq2[V, error]) iter.Seq2[V, error] {
+	return func(yield func(V, error) bool) {
+		defer t.since(t.now())
+		seq(yield)
+	}
+}
+
+// timeHashIndex returns i with its lookups timed by t. For an immutable file,
+// the first lookup includes the file open.
+func timeHashIndex(i txhash.HashIndex, t *storeTime) txhash.HashIndex {
+	return timedHashIndex{i: i, t: t}
+}
+
+type timedHashIndex struct {
+	i txhash.HashIndex
+	t *storeTime
+}
+
+func (h timedHashIndex) Get(hash [32]byte) (uint32, error) {
+	defer h.t.since(h.t.now())
+	return h.i.Get(hash)
 }

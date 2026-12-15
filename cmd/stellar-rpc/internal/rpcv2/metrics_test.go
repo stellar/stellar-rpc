@@ -15,7 +15,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/chunk"
-	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/query"
 )
 
 func TestRunDaemon_ExposesProcessMetrics(t *testing.T) {
@@ -33,21 +32,10 @@ func TestRunDaemon_ExposesProcessMetrics(t *testing.T) {
 	errCh := make(chan error, 1)
 	go func() {
 		errCh <- runDaemonWith(ctx, configPath, daemonOptions{
-			Backend: &fakeBackend{tip: chunk.FirstLedgerSeq + 10},
-			Core:    &fakeCore{},
-			ServeReads: func(ctx context.Context, reg *query.Registry, l net.Listener) error {
-				// One ledger read, so the scrape shows that the read time
-				// histogram gets the reads of the registry that serves.
-				view, err := reg.NewReadView()
-				if err != nil {
-					return err
-				}
-				_ = view.WithLedger(chunk.FirstLedgerSeq, func([]byte) error { return nil })
-				view.ReportReads("getLedgers")
-				view.Release()
-				return countingServeReads(&served)(ctx, reg, l)
-			},
-			Logger: logger,
+			Backend:    &fakeBackend{tip: chunk.FirstLedgerSeq + 10},
+			Core:       &fakeCore{},
+			ServeReads: countingServeReads(&served),
+			Logger:     logger,
 		})
 	}()
 	require.Eventually(t, func() bool { return served.Load() == 1 }, 10*time.Second, 5*time.Millisecond)
@@ -70,8 +58,6 @@ func TestRunDaemon_ExposesProcessMetrics(t *testing.T) {
 	assert.Contains(t, body, "stellar_rpc_storage_rocksdb_chunks 1")
 	// The RocksDB gauges read the databases of the node that serves.
 	assert.Contains(t, body, `stellar_rpc_storage_rocksdb_sst_bytes{data_type="ledgers"} `)
-	assert.Contains(t, body,
-		`stellar_rpc_storage_read_duration_seconds_count{endpoint="getLedgers",store="rocksdb"} 1`)
 	// This node has no chunk to backfill, so no plan sets the remaining work.
 	assert.Contains(t, body, "stellar_rpc_ingest_ledgers_remaining 0")
 	assert.Contains(t, body, "stellar_rpc_ingest_txhash_indexes_remaining 0")

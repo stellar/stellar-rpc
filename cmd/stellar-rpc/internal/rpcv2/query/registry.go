@@ -37,10 +37,6 @@ type Registry struct {
 	// cannot leak into another test's pages.
 	maxScanLedgers uint32
 
-	// observeRead gets the time that a view spent in each store. Nil until
-	// SetReadObserver: reads are then not timed.
-	observeRead atomic.Pointer[ReadObserver]
-
 	// latest is the newest fully ingested ledger visible to queries, paired with
 	// its close time so both publish atomically. The ingest loop advances it as
 	// the final step of each per-ledger cycle. Queries read a frozen copy
@@ -161,12 +157,6 @@ func NewRegistry(cat *catalog.Catalog, retention geometry.Retention) *Registry {
 	r.handles.Store(&handleSet{byChunk: map[chunk.ID]*hotchunk.DB{}})
 	r.SetLatestLedger(0, UnknownCloseTime())
 	return r
-}
-
-// SetReadObserver makes every view acquired from now on time its reads, and
-// report them to observe at ReportReads. See ReadObserver.
-func (r *Registry) SetReadObserver(observe ReadObserver) {
-	r.observeRead.Store(&observe)
 }
 
 // SetLatestLedger publishes seq together with its close time, which callers
@@ -330,14 +320,11 @@ type ReadView struct {
 	// so a view built without it still bounds its pages.
 	maxScanLedgers uint32
 
-	// observeRead is the registry's read observer, copied at acquisition. Nil
-	// means that this view does not time its reads.
-	observeRead ReadObserver
 	// now is the clock of the store times. Nil means time.Now: only a test
 	// sets it.
 	now func() time.Time
 	// rocksDBTime and filesTime are the time that this view spent in each
-	// store. ReportReads reports them.
+	// store. See StoreTimes.
 	rocksDBTime, filesTime storeTime
 
 	// closers releases every cold reader this view opened (hot facades are
@@ -382,9 +369,6 @@ func (r *Registry) NewReadView() (*ReadView, error) {
 		snap:           snap,
 		catalog:        r.catalog,
 		oldest:         &r.oldest,
-	}
-	if observe := r.observeRead.Load(); observe != nil {
-		view.observeRead = *observe
 	}
 	// The oldest-close-time cache rides along outside the three-load order: it
 	// is a pure optimization whose staleness the seq check in OldestCloseTime

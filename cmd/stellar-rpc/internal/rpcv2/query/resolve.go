@@ -134,7 +134,7 @@ func (a *ReadView) WithLedger(seq uint32, fn func(raw []byte) error) error {
 // the CALLER's to run (nil for the registry-owned hot facade). ScanLedgers uses
 // it to close each cold reader as the walk passes its chunk instead of holding
 // every reader until Release. The reader adds the time of its calls to the
-// view's time for its store (see ReadObserver).
+// view's time for its store (see StoreTime).
 // resolveLedgers counts nothing: the caller counts a chunk with no store
 // (ledgersUnavailable) when it gives the error to its own caller. ScanLedgers
 // resolves one chunk ahead and drops that error, so a count here would be for
