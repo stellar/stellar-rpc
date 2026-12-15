@@ -245,6 +245,56 @@ func NewPrometheusMetrics(registry *prometheus.Registry, namespace string) *Prom
 	return m
 }
 
+// StoreReadTime exports the time that requests spend in storage: one
+// observation for each request and each store that the request read. See
+// query.StoreTime. A nil StoreReadTime records nothing.
+type StoreReadTime struct {
+	vec *prometheus.HistogramVec
+}
+
+// storeReadBuckets go from 50 µs to 10 s: a request with one point read from
+// RocksDB is at the low end, a request that scans many ledgers from the
+// immutable files at the high end.
+//
+//nolint:gochecknoglobals // a constant list
+var storeReadBuckets = []float64{
+	0.00005, 0.0001, 0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10,
+}
+
+// NewStoreReadTime registers storage_read_duration_seconds. A series starts
+// at the first request of a method that reads the store.
+func NewStoreReadTime(registry *prometheus.Registry, namespace string) *StoreReadTime {
+	vec := prometheus.NewHistogramVec(prometheus.HistogramOpts{
+		Namespace: namespace, Subsystem: subsystemStorage, Name: "read_duration_seconds",
+		Help: "time that one request spent in a store " +
+			"(rocksdb holds the newest ledgers, immutable_files the older ones), by JSON-RPC method and store; " +
+			"one observation for each request and each store that the request read, " +
+			"so the count of this histogram is the number of requests that read the store; " +
+			"the time is the sum of the reads of ledgers, events and transaction hash indexes, " +
+			"without the work of the request between the reads, " +
+			"but a scan of events with no filter includes the work of the request on each event; " +
+			"it includes reads that the store answers from memory, " +
+			"and the wait for the open of an immutable file",
+		Buckets: storeReadBuckets,
+	}, []string{"endpoint", "store"})
+	registry.MustRegister(vec)
+	return &StoreReadTime{vec: vec}
+}
+
+// Observe records the time of one request of the JSON-RPC method endpoint in
+// each store that the request read.
+func (s *StoreReadTime) Observe(endpoint string, times query.StoreTimes) {
+	if s == nil {
+		return
+	}
+	if times.RocksDB.Read {
+		s.vec.WithLabelValues(endpoint, "rocksdb").Observe(times.RocksDB.Spent.Seconds())
+	}
+	if times.ImmutableFiles.Read {
+		s.vec.WithLabelValues(endpoint, "immutable_files").Observe(times.ImmutableFiles.Spent.Seconds())
+	}
+}
+
 func (m *PrometheusMetrics) LastCommitted(lastCommitted uint32) {
 	m.latestLedger.Set(float64(lastCommitted))
 }

@@ -9,6 +9,7 @@ import (
 	"maps"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	supportlog "github.com/stellar/go-stellar-sdk/support/log"
 
@@ -318,6 +319,13 @@ type ReadView struct {
 	// page's bound cannot change mid-request. Zero means MaxScanLedgers,
 	// so a view built without it still bounds its pages.
 	maxScanLedgers uint32
+
+	// now is the clock of the store times. Nil means time.Now: only a test
+	// sets it.
+	now func() time.Time
+	// rocksDBTime and filesTime are the time that this view spent in each
+	// store. See StoreTimes.
+	rocksDBTime, filesTime storeTime
 
 	// closers releases every cold reader this view opened (hot facades are
 	// registry-owned and never appear here). Appended by the resolve methods and

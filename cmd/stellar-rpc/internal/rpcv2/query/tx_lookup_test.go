@@ -36,7 +36,6 @@ func TestHotTxHashIndexes(t *testing.T) {
 		r.PublishHandle(c, db)
 		dbs[c] = db
 	}
-
 	a, err := r.NewReadView()
 	require.NoError(t, err)
 	defer a.Release()
@@ -46,7 +45,10 @@ func TestHotTxHashIndexes(t *testing.T) {
 	inner := func(i int) txhash.HashIndex {
 		gated, ok := got[i].(*windowGatedIndex)
 		require.True(t, ok)
-		return gated.inner
+		timed, ok := gated.inner.(timedHashIndex)
+		require.True(t, ok)
+		require.Same(t, &a.rocksDBTime, timed.t, "a lookup adds to the time of RocksDB")
+		return timed.i
 	}
 	assert.Equal(t, dbs[7].Txhash(), inner(0), "newest chunk first")
 	assert.Equal(t, dbs[5].Txhash(), inner(2), "oldest chunk last")
@@ -150,6 +152,10 @@ func TestColdTxIndexes(t *testing.T) {
 	got, err = idxs[1].Get(hashes[0])
 	require.NoError(t, err)
 	assert.Equal(t, seqs[0], got)
+
+	times := a.StoreTimes()
+	assert.True(t, times.ImmutableFiles.Read, "the lookups add to the time of the immutable files")
+	assert.False(t, times.RocksDB.Read)
 
 	a.Release()
 	_, err = idxs[0].Get(hashes[1])

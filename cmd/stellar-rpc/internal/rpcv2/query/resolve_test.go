@@ -2,6 +2,7 @@ package query
 
 import (
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -248,6 +249,105 @@ func TestUnavailableResolves_CountsNoServingStore(t *testing.T) {
 	_, err = a.Events(0)
 	require.ErrorIs(t, err, ErrUnavailable)
 	assert.Equal(t, before+2, UnavailableResolves())
+}
+
+// readTimeFixture is a registry with a chunk in the immutable files, a chunk
+// in RocksDB and a chunk with no store, and views on a clock that moves one
+// tick at each look: the time of a call into the store is then one tick, from
+// one look before the call and one after it.
+type readTimeFixture struct {
+	t *testing.T
+	r *Registry
+}
+
+const (
+	readTimeCold, readTimeHot, readTimeNone chunk.ID = 9, 10, 11
+	readTimeTick                                     = time.Second
+)
+
+func newReadTimeFixture(t *testing.T) readTimeFixture {
+	t.Helper()
+	cat := openTestCatalog(t, silentLogger())
+	r := NewRegistry(cat, geometry.NewRetention(0, 0))
+	require.NoError(t, cat.FlipHotReady(999)) // acquisition needs a ready live chunk
+	require.NoError(t, cat.FlipChunkFrozen(readTimeCold, geometry.KindLedgers))
+	require.NoError(t, cat.FlipChunkFrozen(readTimeCold, geometry.KindEvents))
+	db, err := hotchunk.Open(cat.Layout().HotChunkDirs(readTimeHot), readTimeHot, cat, silentLogger())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	require.NoError(t, cat.FlipHotReady(readTimeHot))
+	r.PublishHandle(readTimeHot, db)
+	return readTimeFixture{t: t, r: r}
+}
+
+func (f readTimeFixture) newView() *ReadView {
+	f.t.Helper()
+	a, err := f.r.NewReadView()
+	require.NoError(f.t, err)
+	f.t.Cleanup(a.Release)
+	var looks time.Duration
+	a.now = func() time.Time { looks += readTimeTick; return time.Time{}.Add(looks) }
+	return a
+}
+
+// countEvents makes one call into the events store of chunk c.
+func (f readTimeFixture) countEvents(a *ReadView, c chunk.ID) error {
+	f.t.Helper()
+	events, err := a.Events(c)
+	require.NoError(f.t, err)
+	_, err = events.EventCount()
+	return err
+}
+
+// TestReadView_StoreTimes pins that a view has one time for each store that
+// it called: the sum of its calls into that store, for ledgers and events
+// together. A reader with no call and a chunk with no store add nothing.
+func TestReadView_StoreTimes(t *testing.T) {
+	f := newReadTimeFixture(t)
+	a := f.newView()
+	noop := func([]byte) error { return nil }
+
+	// The files of the cold chunk are not on disk, so its reads fail. A read
+	// that fails is still in the time.
+	require.Error(t, a.WithLedger(readTimeCold.FirstLedger(), noop))
+	require.Error(t, f.countEvents(a, readTimeCold))
+	require.Error(t, a.WithLedger(readTimeHot.FirstLedger(), noop), "the database has no ledger")
+	require.NoError(t, f.countEvents(a, readTimeHot))
+	require.NoError(t, f.countEvents(a, readTimeHot))
+	// A reader that nobody reads and a chunk with no store add nothing.
+	_, err := a.Ledgers(readTimeCold)
+	require.NoError(t, err)
+	_, err = a.Events(readTimeHot)
+	require.NoError(t, err)
+	_, err = a.Ledgers(readTimeNone)
+	require.ErrorIs(t, err, ErrUnavailable)
+	_, err = a.Events(readTimeNone)
+	require.ErrorIs(t, err, ErrUnavailable)
+
+	require.Equal(t, StoreTimes{
+		RocksDB:        StoreTime{Spent: 3 * readTimeTick, Read: true},
+		ImmutableFiles: StoreTime{Spent: 2 * readTimeTick, Read: true},
+	}, a.StoreTimes())
+}
+
+// TestReadView_StoreTimesOnlyOfStoresItCalled pins that a view has no time
+// for a store that it did not call, and none at all with no call.
+func TestReadView_StoreTimesOnlyOfStoresItCalled(t *testing.T) {
+	f := newReadTimeFixture(t)
+	oneCall := StoreTime{Spent: readTimeTick, Read: true}
+
+	a := f.newView()
+	require.NoError(t, f.countEvents(a, readTimeHot))
+	require.Equal(t, StoreTimes{RocksDB: oneCall}, a.StoreTimes())
+
+	a = f.newView()
+	require.Error(t, f.countEvents(a, readTimeCold))
+	require.Equal(t, StoreTimes{ImmutableFiles: oneCall}, a.StoreTimes())
+
+	a = f.newView()
+	_, err := a.Ledgers(readTimeHot)
+	require.NoError(t, err)
+	require.Equal(t, StoreTimes{}, a.StoreTimes(), "a view with no call into a store")
 }
 
 // TestReadViewWithLedger_SubGenesisIsNotFound pins the guard that keeps corrupt

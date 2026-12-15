@@ -35,6 +35,7 @@ type handlerParams struct {
 	logger            *supportlog.Entry
 	metrics           observability.Metrics
 	eventsMetrics     *eventsapi.Metrics
+	readTime          *observability.StoreReadTime
 	registry          *query.Registry
 	ledgerReader      store.LedgerReader
 	transactionReader store.TransactionReader
@@ -127,7 +128,7 @@ func buildHandlerSpecs(cfg config.Config, p handlerParams) []jsonrpc.HandlerSpec
 		Handler:    eventsapi.NewQueryEventsHandler(queryEventsLimits(cfg), p.eventsMetrics, p.logger),
 	})
 	for i := range specs {
-		specs[i].Handler = wrapAdapterRequest(specs[i].Handler, p.registry)
+		specs[i].Handler = wrapAdapterRequest(specs[i].Handler, p.registry, p.readTime)
 	}
 	return specs
 }
@@ -238,7 +239,8 @@ func limitsByMethod(m config.MethodsConfig) jsonrpc.LimitsByMethod {
 
 // wrapAdapterRequest is the per-request scope around every handler: it
 // acquires the request's read view up front, plants it on the context
-// (adapters.WithView), and releases it after the handler returns.
+// (adapters.WithView), and releases it after the handler returns. Before the
+// release it records the time that the request spent in each store.
 //
 // The wrapper does NOT classify adapter errors. The routing and lifecycle
 // failures it used to remap to "retry" are unreachable within the serving
@@ -247,7 +249,9 @@ func limitsByMethod(m config.MethodsConfig) jsonrpc.LimitsByMethod {
 // a deferred close was answered by the duration limiter long before). Each
 // condition is counted at its production site instead — see the
 // serving-invariant counters in observability.NewPrometheusMetrics.
-func wrapAdapterRequest(h jrpc2.Handler, registry *query.Registry) jrpc2.Handler {
+func wrapAdapterRequest(
+	h jrpc2.Handler, registry *query.Registry, readTime *observability.StoreReadTime,
+) jrpc2.Handler {
 	return func(ctx context.Context, req *jrpc2.Request) (any, error) {
 		view, err := registry.NewReadView()
 		if err != nil {
@@ -257,6 +261,7 @@ func wrapAdapterRequest(h jrpc2.Handler, registry *query.Registry) jrpc2.Handler
 		// limiter recovers panics above this frame and keeps the process
 		// serving, so a skipped release would orphan the RocksDB snapshot.
 		defer view.Release()
+		defer func() { readTime.Observe(req.Method(), view.StoreTimes()) }()
 		return h(query.WithView(ctx, view), req)
 	}
 }

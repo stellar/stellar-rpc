@@ -34,7 +34,8 @@ func (a *ReadView) HotTxHashIndexes() []txhash.HashIndex {
 
 	idxs := make([]txhash.HashIndex, 0, len(ids))
 	for _, c := range ids {
-		idxs = append(idxs, &windowGatedIndex{inner: a.handles.byChunk[c].Txhash(), view: a})
+		inner := timeHashIndex(a.handles.byChunk[c].Txhash(), a.storeTime(tierHot))
+		idxs = append(idxs, &windowGatedIndex{inner: inner, view: a})
 	}
 	return idxs
 }
@@ -53,7 +54,8 @@ func (a *ReadView) ColdTxIndexes() ([]txhash.HashIndex, error) {
 	}
 	idxs := make([]txhash.HashIndex, 0, len(covs))
 	for _, cov := range covs {
-		idxs = append(idxs, &windowGatedIndex{inner: &lazyColdTxIndex{view: a, cov: cov}, view: a})
+		inner := timeHashIndex(&lazyColdTxIndex{view: a, cov: cov}, a.storeTime(tierCold))
+		idxs = append(idxs, &windowGatedIndex{inner: inner, view: a})
 	}
 	return idxs, nil
 }

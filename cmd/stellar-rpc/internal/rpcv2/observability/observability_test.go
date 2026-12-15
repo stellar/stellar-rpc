@@ -8,6 +8,8 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/query"
 )
 
 // ---------------------------------------------------------------------------
@@ -149,4 +151,47 @@ func TestPrometheusMetrics_DoubleRegisterPanics(t *testing.T) {
 	NewPrometheusMetrics(reg, "test_ns")
 	assert.Panics(t, func() { NewPrometheusMetrics(reg, "test_ns") },
 		"re-registering the same collectors must panic (one sink per registry)")
+}
+
+// TestStoreReadTime pins that the time of a request in a store goes to the
+// series of its method and store, in seconds, and that a series starts at the
+// first observation.
+func TestStoreReadTime(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	readTime := NewStoreReadTime(reg, "test_ns")
+	spent := func(d time.Duration) query.StoreTime { return query.StoreTime{Spent: d, Read: true} }
+	readTime.Observe("getLedgers", query.StoreTimes{
+		RocksDB: spent(1 * time.Second), ImmutableFiles: spent(2 * time.Second),
+	})
+	readTime.Observe("getLedgers", query.StoreTimes{ImmutableFiles: spent(2 * time.Second)})
+	readTime.Observe("getEvents", query.StoreTimes{RocksDB: spent(3 * time.Second)})
+	// A store that the request did not read gets no observation, also with a
+	// time. A store that it read in no time gets one.
+	readTime.Observe("getHealth", query.StoreTimes{RocksDB: query.StoreTime{Spent: time.Second}})
+	readTime.Observe("getFeeStats", query.StoreTimes{ImmutableFiles: query.StoreTime{Read: true}})
+	(*StoreReadTime)(nil).Observe("getLedgers", query.StoreTimes{RocksDB: spent(time.Second)})
+
+	type series struct {
+		count uint64
+		sum   float64
+	}
+	got := map[string]series{}
+	families, err := reg.Gather()
+	require.NoError(t, err)
+	require.Len(t, families, 1)
+	require.Equal(t, "test_ns_storage_read_duration_seconds", families[0].GetName())
+	for _, metric := range families[0].GetMetric() {
+		labels := metric.GetLabel() // sorted by name: endpoint, store
+		require.Len(t, labels, 2)
+		require.Equal(t, "endpoint", labels[0].GetName())
+		require.Equal(t, "store", labels[1].GetName())
+		h := metric.GetHistogram()
+		got[labels[0].GetValue()+","+labels[1].GetValue()] = series{h.GetSampleCount(), h.GetSampleSum()}
+	}
+	assert.Equal(t, map[string]series{
+		"getLedgers,rocksdb":          {1, 1},
+		"getLedgers,immutable_files":  {2, 4},
+		"getEvents,rocksdb":           {1, 3},
+		"getFeeStats,immutable_files": {1, 0},
+	}, got)
 }

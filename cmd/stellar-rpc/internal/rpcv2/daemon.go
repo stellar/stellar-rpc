@@ -310,6 +310,7 @@ func runDaemonWith(ctx context.Context, configPath string, opts daemonOptions) e
 			logger:            logger,
 			metrics:           metrics,
 			eventsMetrics:     eventsapi.NewMetrics(registry, host.StellarPrometheusNamespace),
+			readTime:          observability.NewStoreReadTime(registry, host.StellarPrometheusNamespace),
 			preflightGetter:   preflightPool,
 			feeWindows:        feeWindows,
 			networkPassphrase: core.networkPassphrase,

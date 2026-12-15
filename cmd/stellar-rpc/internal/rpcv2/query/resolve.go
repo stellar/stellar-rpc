@@ -21,8 +21,8 @@ import (
 // Within the serving model this is unreachable for an in-window read: coverage
 // is published before the old store is discarded, routing prefers cold, and
 // the window gates keep below-floor and above-latest reads out. Every
-// occurrence is therefore counted and logged (see unavailable) so a violated
-// invariant is visible to operators instead of silent.
+// occurrence that a caller gets is therefore counted and logged (see
+// unavailable) so a violated invariant is visible to operators instead of silent.
 var ErrUnavailable = errors.New("query: chunk has no serving store")
 
 // unavailableResolves counts reads that found no serving store for a chunk.
@@ -43,6 +43,15 @@ func (a *ReadView) unavailable(c chunk.ID, k geometry.Kind) error {
 	a.catalog.Logger().WithField("chunk", c).WithField("kind", k).
 		Warn("query: chunk has no serving store (unreachable within the serving model)")
 	return ErrUnavailable
+}
+
+// ledgersUnavailable is unavailable for an error of resolveLedgers: it counts
+// and logs when err is ErrUnavailable, and returns err in each case.
+func (a *ReadView) ledgersUnavailable(c chunk.ID, err error) error {
+	if errors.Is(err, ErrUnavailable) {
+		return a.unavailable(c, geometry.KindLedgers)
+	}
+	return err
 }
 
 // LedgerReader is the per-chunk ledger read surface the range queries consume,
@@ -99,7 +108,7 @@ func (a *ReadView) resolveTier(c chunk.ID, k geometry.Kind) (tier, *hotchunk.DB,
 func (a *ReadView) Ledgers(c chunk.ID) (LedgerReader, error) {
 	r, closeFn, err := a.resolveLedgers(c)
 	if err != nil {
-		return nil, err
+		return nil, a.ledgersUnavailable(c, err)
 	}
 	if closeFn != nil {
 		a.closers = append(a.closers, closeFn)
@@ -124,7 +133,12 @@ func (a *ReadView) WithLedger(seq uint32, fn func(raw []byte) error) error {
 // resolveLedgers is Ledgers without the view registration: the returned close is
 // the CALLER's to run (nil for the registry-owned hot facade). ScanLedgers uses
 // it to close each cold reader as the walk passes its chunk instead of holding
-// every reader until Release.
+// every reader until Release. The reader adds the time of its calls to the
+// view's time for its store (see StoreTime).
+// resolveLedgers counts nothing: the caller counts a chunk with no store
+// (ledgersUnavailable) when it gives the error to its own caller. ScanLedgers
+// resolves one chunk ahead and drops that error, so a count here would be for
+// a chunk that no read got to.
 func (a *ReadView) resolveLedgers(c chunk.ID) (LedgerReader, func() error, error) {
 	t, db, err := a.resolveTier(c, geometry.KindLedgers)
 	if err != nil {
@@ -136,11 +150,11 @@ func (a *ReadView) resolveLedgers(c chunk.ID) (LedgerReader, func() error, error
 		if err != nil {
 			return nil, nil, err
 		}
-		return cr, cr.Close, nil
+		return timeLedgers(cr, a.storeTime(t)), cr.Close, nil
 	case tierHot:
-		return db.Ledgers(), nil, nil
+		return timeLedgers(db.Ledgers(), a.storeTime(t)), nil, nil
 	default:
-		return nil, nil, a.unavailable(c, geometry.KindLedgers)
+		return nil, nil, ErrUnavailable
 	}
 }
 
@@ -167,9 +181,9 @@ func (a *ReadView) Events(c chunk.ID) (event.Reader, error) {
 			return nil, err
 		}
 		a.closers = append(a.closers, cr.Close)
-		return cr, nil
+		return timeEvents(cr, a.storeTime(t)), nil
 	case tierHot:
-		return db.Events(), nil
+		return timeEvents(db.Events(), a.storeTime(t)), nil
 	default:
 		return nil, a.unavailable(c, geometry.KindEvents)
 	}

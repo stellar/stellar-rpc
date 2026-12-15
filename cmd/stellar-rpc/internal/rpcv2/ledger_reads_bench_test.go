@@ -204,7 +204,7 @@ func benchV2Client(
 	require.NoError(b, adapters.SeedCloseTimes(registry))
 	handlers := benchHandlers(adapters.NewLedgerReader())
 	for name, h := range handlers {
-		handlers[name] = wrapAdapterRequest(h, registry)
+		handlers[name] = wrapAdapterRequest(h, registry, nil)
 	}
 	return rpcv2test.NewLocalClient(b, handlers)
 }
