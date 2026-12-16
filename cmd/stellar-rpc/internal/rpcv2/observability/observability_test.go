@@ -51,7 +51,7 @@ func gather(t *testing.T, reg *prometheus.Registry) map[string]float64 {
 			// name{reason,store}.
 			labelValues := make([]string, 0, len(metric.GetLabel()))
 			for _, label := range metric.GetLabel() {
-				require.Contains(t, []string{labelReason, "task", "data_type", labelStore}, label.GetName(),
+				require.Contains(t, []string{labelReason, "operation", "data_type", labelStore}, label.GetName(),
 					"%s: only the reason, task, data_type and store labels are expected", name)
 				labelValues = append(labelValues, label.GetValue())
 			}
@@ -107,17 +107,17 @@ func TestPrometheusMetrics_RegistersAndRecords(t *testing.T) {
 	delete(values, opsAfterClose)
 	mismatch := integrity + "{" + reasonHotTxIndexMismatch + "}"
 	assert.Equal(t, map[string]float64{
-		"test_ns_ingest_local_latest_ledger":                         58,
-		"test_ns_ingest_local_latest_ledger_close_timestamp_seconds": 1700000000,
-		"test_ns_ingest_ledgers_remaining":                           2_000_000,
-		"test_ns_ingest_txhash_indexes_remaining":                    3,
-		"test_ns_ingest_txhash_index_last_build_duration_seconds":    1.5,
-		"test_ns_ingest_task_retries_total{" + TaskChunk + "}":       2,
-		"test_ns_ingest_task_retries_total{" + TaskTxHashIndex + "}": 0,
-		"test_ns_storage_rocksdb_chunks":                             4,
-		"test_ns_storage_failed_deletions{in_use,rocksdb}":           2,
-		"test_ns_storage_failed_deletions{error,rocksdb}":            3,
-		"test_ns_storage_failed_deletions{error,immutable_files}":    4,
+		"test_ns_ingest_local_latest_ledger":                                  58,
+		"test_ns_ingest_local_latest_ledger_close_timestamp_seconds":          1700000000,
+		"test_ns_ingest_immutable_ledgers_remaining":                          2_000_000,
+		"test_ns_ingest_txhash_indexes_remaining":                             3,
+		"test_ns_ingest_txhash_index_last_build_duration_seconds":             1.5,
+		"test_ns_ingest_storage_build_retries_total{" + TaskChunk + "}":       2,
+		"test_ns_ingest_storage_build_retries_total{" + TaskTxHashIndex + "}": 0,
+		"test_ns_storage_rocksdb_ledger_ranges":                               4,
+		"test_ns_storage_failed_deletions{in_use,rocksdb}":                    2,
+		"test_ns_storage_failed_deletions{error,rocksdb}":                     3,
+		"test_ns_storage_failed_deletions{error,immutable_files}":             4,
 		mismatch: 0,
 	}, values, "exactly these series, with these values")
 
@@ -160,12 +160,12 @@ func TestPrometheusMetrics_UnsetGaugesExportNothing(t *testing.T) {
 	values := gather(t, reg)
 	assert.NotContains(t, values, "test_ns_ingest_local_latest_ledger_close_timestamp_seconds")
 	assert.NotContains(t, values, "test_ns_ingest_txhash_index_last_build_duration_seconds")
-	assert.NotContains(t, values, "test_ns_ingest_ledgers_remaining")
+	assert.NotContains(t, values, "test_ns_ingest_immutable_ledgers_remaining")
 	assert.NotContains(t, values, "test_ns_ingest_txhash_indexes_remaining")
 	assert.NotContains(t, values, "test_ns_storage_failed_deletions{in_use,rocksdb}")
 	assert.NotContains(t, values, "test_ns_storage_failed_deletions{error,rocksdb}")
 	assert.NotContains(t, values, "test_ns_storage_failed_deletions{error,immutable_files}")
-	assert.NotContains(t, values, "test_ns_storage_rocksdb_chunks")
+	assert.NotContains(t, values, "test_ns_storage_rocksdb_ledger_ranges")
 	assert.NotContains(t, values, "test_ns_ingest_local_latest_ledger")
 
 	m.LastCommitted(0)
@@ -177,11 +177,11 @@ func TestPrometheusMetrics_UnsetGaugesExportNothing(t *testing.T) {
 	for _, name := range []string{
 		"test_ns_ingest_local_latest_ledger",
 		"test_ns_ingest_local_latest_ledger_close_timestamp_seconds",
-		"test_ns_ingest_ledgers_remaining",
+		"test_ns_ingest_immutable_ledgers_remaining",
 		"test_ns_storage_failed_deletions{in_use,rocksdb}",
 		"test_ns_storage_failed_deletions{error,rocksdb}",
 		"test_ns_storage_failed_deletions{error,immutable_files}",
-		"test_ns_storage_rocksdb_chunks",
+		"test_ns_storage_rocksdb_ledger_ranges",
 	} {
 		assert.Contains(t, values, name, "a Set exports the series, zero included")
 	}

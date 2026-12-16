@@ -232,7 +232,7 @@ func (cfg ExecConfig) notifyRetry(kind, id string) backoff.Notify {
 	return func(err error, wait time.Duration) {
 		cfg.metrics().TaskRetry(kind)
 		cfg.Logger.WithFields(supportlog.F{
-			"task":        kind,
+			"operation":   kind,
 			"id":          id,
 			"retry_in":    wait.Round(time.Millisecond).String(),
 			"max_retries": cfg.MaxRetries,

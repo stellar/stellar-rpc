@@ -21,14 +21,15 @@ const reasonTermBudgetExceeded = "term_budget_exceeded"
 //nolint:gochecknoglobals // fixed bucket layout, read-only
 var distinctTermsBuckets = []float64{0, 1, 2, 3, 4, 5, 6, 8, 10, 12, 15, 20, 30, 50}
 
-// Stop labels for the scanned-ledgers histogram: why the page stopped.
-// The window_edge share shows how often query.MaxScanLedgers ends a page.
+// Values of the stop_reason label on the scanned-ledgers histogram: why the
+// page stopped. The scan_limit_reached share shows how often
+// query.MaxScanLedgers ends a page.
 const (
-	stopPageFilled    = "page_filled"
-	stopWindowEdge    = "window_edge"
+	stopPageFilled    = "event_limit_reached"
+	stopWindowEdge    = "scan_limit_reached"
 	stopEndOfRange    = "end_of_range"
-	stopTip           = "tip"
-	stopOldestReached = "oldest_reached"
+	stopTip           = "waiting_for_ledgers"
+	stopOldestReached = "oldest_ledger_reached"
 )
 
 // returnedEventsBuckets end at protocol.QueryEventsMaxLimit.
@@ -58,35 +59,32 @@ func NewMetrics(registry *prometheus.Registry, namespace string) *Metrics {
 		distinctTerms: prometheus.NewHistogram(prometheus.HistogramOpts{
 			Namespace: namespace, Subsystem: metricsSubsystem,
 			Name: "distinct_terms",
-			Help: "Distinct index terms named by the filters of one queryEvents query. " +
-				"A request with a cursor continues a query and is not counted. " +
-				"Includes requests that the term budget rejects.",
+			Help: "Number of distinct index terms in the filters of an initial queryEvents request, " +
+				"including requests rejected for exceeding the configured term limit.",
 			Buckets: distinctTermsBuckets,
 		}),
+		// A term budget rejection has its own reason and is not in
+		// invalid_params. Server errors are not counted.
 		rejections: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Namespace: namespace, Subsystem: metricsSubsystem,
 			Name: "rejections_total",
-			Help: "queryEvents requests rejected because of a client error, by reason. " +
-				"A term budget rejection has its own reason and is not in invalid_params. " +
-				"Server errors are not counted.",
+			Help: "queryEvents requests rejected because of a client error, by reason.",
 		}, []string{"reason"}),
 		returnedEvents: prometheus.NewHistogram(prometheus.HistogramOpts{
 			Namespace: namespace, Subsystem: metricsSubsystem,
-			Name: "returned_events",
-			Help: "Events returned by one queryEvents page. " +
-				"Pages that scan nothing are not counted.",
+			Name:    "returned_events",
+			Help:    "Events returned per queryEvents page that scanned at least one ledger.",
 			Buckets: returnedEventsBuckets,
 		}),
+		// A page that fills counts through the ledger of the next match, so two
+		// pages can count the same ledger.
 		scannedLedgers: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Namespace: namespace, Subsystem: metricsSubsystem,
 			Name: "scanned_ledgers",
-			Help: "Ledgers scanned by one queryEvents page. " +
-				"The stop label shows why the page stopped. " +
-				"A page that scans nothing counts as 0. " +
-				"A page that fills counts through the ledger of the next match, " +
-				"so two pages can count the same ledger.",
+			Help: "Ledgers scanned per queryEvents page, by stop reason, including pages that scan zero ledgers. " +
+				"Consecutive pages may count the same ledger.",
 			Buckets: scannedLedgersBuckets,
-		}, []string{"stop"}),
+		}, []string{"stop_reason"}),
 	}
 	// Every reason exports from the start, at zero, so a rate over one is
 	// never an absent series.

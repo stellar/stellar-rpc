@@ -28,7 +28,7 @@ type gatheredMetrics struct {
 	rejections     map[string]float64
 	distinctTerms  histogramTotals
 	returnedEvents histogramTotals
-	// scannedLedgers is keyed by the stop label.
+	// scannedLedgers is keyed by the stop_reason label.
 	scannedLedgers map[string]histogramTotals
 }
 
@@ -63,7 +63,7 @@ func gatherQueryEventsMetrics(t *testing.T, registry *prometheus.Registry) gathe
 	return got
 }
 
-// noScans is the scanned-ledgers series before any page: every stop label,
+// noScans is the scanned-ledgers series before any page: every stop_reason value,
 // with no samples.
 func noScans() map[string]histogramTotals {
 	return map[string]histogramTotals{
@@ -198,7 +198,7 @@ func TestQueryEvents_RecordsPages(t *testing.T) {
 	cases := []struct {
 		name string
 		req  protocol.QueryEventsRequest
-		// wantStop is the stop label the page is recorded under.
+		// wantStop is the stop_reason value the page is recorded under.
 		wantStop string
 		// wantEvents is the event count sampled; -1 means the page did
 		// not scan, so it has no event sample.
@@ -318,11 +318,11 @@ func TestStopReason(t *testing.T) {
 		page query.EventPage
 		want string
 	}{
-		"page filled":    {query.EventPage{Status: query.ScanHasMore}, stopPageFilled},
-		"window edge":    {query.EventPage{Status: query.ScanHasMore, WindowEdge: true}, stopWindowEdge},
-		"end of range":   {query.EventPage{Status: query.ScanComplete}, stopEndOfRange},
-		"tip":            {query.EventPage{Status: query.ScanWaitingForLedgers}, stopTip},
-		"oldest reached": {query.EventPage{Status: query.ScanOldestReached}, stopOldestReached},
+		"page filled":         {query.EventPage{Status: query.ScanHasMore}, stopPageFilled},
+		"window edge":         {query.EventPage{Status: query.ScanHasMore, WindowEdge: true}, stopWindowEdge},
+		"end of range":        {query.EventPage{Status: query.ScanComplete}, stopEndOfRange},
+		"waiting for ledgers": {query.EventPage{Status: query.ScanWaitingForLedgers}, stopTip},
+		"oldest reached":      {query.EventPage{Status: query.ScanOldestReached}, stopOldestReached},
 	} {
 		t.Run(name, func(t *testing.T) {
 			assert.Equal(t, tc.want, stopReason(&tc.page))

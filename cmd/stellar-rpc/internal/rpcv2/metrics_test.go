@@ -52,16 +52,16 @@ func TestRunDaemon_ExposesProcessMetrics(t *testing.T) {
 	assert.Contains(t, body, "process_start_time_seconds ")
 	// The ingest sink registers under the stellar_rpc namespace.
 	assert.Contains(t, body, "stellar_rpc_ingest_ledger_duration_seconds_count ")
-	assert.Contains(t, body, "stellar_rpc_ingest_chunk_duration_seconds_count 0")
+	assert.Contains(t, body, "stellar_rpc_ingest_ledger_range_duration_seconds_count 0")
 	// So does the control-plane sink, in the ingest and storage groups.
 	assert.Contains(t, body, "stellar_rpc_ingest_local_latest_ledger ")
-	assert.Contains(t, body, "stellar_rpc_storage_rocksdb_chunks 1")
+	assert.Contains(t, body, "stellar_rpc_storage_rocksdb_ledger_ranges 1")
 	// The RocksDB gauges read the databases of the node that serves.
 	assert.Contains(t, body, `stellar_rpc_storage_rocksdb_sst_bytes{data_type="ledgers"} `)
 	// This node has no chunk to backfill, so no plan sets the remaining work.
-	assert.Contains(t, body, "stellar_rpc_ingest_ledgers_remaining 0")
+	assert.Contains(t, body, "stellar_rpc_ingest_immutable_ledgers_remaining 0")
 	assert.Contains(t, body, "stellar_rpc_ingest_txhash_indexes_remaining 0")
-	assert.Contains(t, body, `stellar_rpc_storage_integrity_errors_total{reason="chunk_unavailable"} `)
+	assert.Contains(t, body, `stellar_rpc_storage_integrity_errors_total{reason="ledger_range_unavailable"} `)
 	assert.NotContains(t, body, "fullhistory_streaming")
 
 	cancel()

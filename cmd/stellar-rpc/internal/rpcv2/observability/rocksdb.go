@@ -32,12 +32,11 @@ func NewRocksDBStats(registry *prometheus.Registry, namespace string) *RocksDBSt
 		return prometheus.NewDesc(prometheus.BuildFQName(namespace, subsystemStorage, name), help, labels, nil)
 	}
 	r := &RocksDBStats{
+		// A closed database that waits for its deletion, the catalog database,
+		// and data not yet flushed to an SST file are not included. No value
+		// until the node starts to serve, and none after ingestion stops.
 		sstBytes: desc("rocksdb_sst_bytes",
-			"size on disk of the RocksDB data files, by data type, "+
-				"summed over the databases the node has open for ledger data; "+
-				"not included: a closed database that waits for its deletion, the catalog database, "+
-				"and data not yet written to a file "+
-				"(no value until the node starts to serve, and none after ingestion stops)",
+			"Total size of SST files on disk across open RocksDB databases used for ledger data, by data type.",
 			"data_type"),
 	}
 	registry.MustRegister(r)

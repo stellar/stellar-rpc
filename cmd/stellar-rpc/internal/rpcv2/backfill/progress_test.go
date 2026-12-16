@@ -136,7 +136,7 @@ func TestNotifyRetry_WarnsPerRetriedAttempt(t *testing.T) {
 	logger := supportlog.New()
 	entries := logger.StartTest(logrus.WarnLevel)
 	cfg := ExecConfig{Logger: logger, MaxRetries: 2, retryBackoff: time.Nanosecond}
-	err := withRetries(context.Background(), cfg, cfg.notifyRetry("chunk", "00000007"), func() error {
+	err := withRetries(context.Background(), cfg, cfg.notifyRetry(observability.TaskChunk, "00000007"), func() error {
 		return errors.New("always fails")
 	})
 	require.Error(t, err)
@@ -165,7 +165,7 @@ func TestNotifyRetry_CountsByTask(t *testing.T) {
 	assert.Equal(t, map[string]int{observability.TaskTxHashIndex: 2}, m.retryCounts())
 }
 
-// Each retry site reports under its own task label.
+// Each retry site reports under its own operation label.
 func TestExecutePlan_RetryLabelsFollowTheTask(t *testing.T) {
 	cat, _ := smallTxHashIndexCatalog(t, 4)
 	m := &gaugeMetrics{}

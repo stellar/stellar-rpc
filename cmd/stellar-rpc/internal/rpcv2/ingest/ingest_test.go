@@ -1003,7 +1003,7 @@ func TestPrometheusSink_Metrics(t *testing.T) {
 	for _, mf := range mfs {
 		names = append(names, mf.GetName())
 		switch mf.GetName() {
-		case "test_ingest_items_total":
+		case "test_ingest_items_written_total":
 			for _, m := range mf.GetMetric() {
 				require.Len(t, m.GetLabel(), 1)
 				require.Equal(t, "data_type", m.GetLabel()[0].GetName())
@@ -1017,25 +1017,25 @@ func TestPrometheusSink_Metrics(t *testing.T) {
 			assert.InDelta(t, 0.001, h.GetBucket()[0].GetUpperBound(), 1e-9)
 		case "test_ingest_phase_duration_seconds":
 			assert.Len(t, mf.GetMetric(), int(hotchunk.NumPhases), "one series per phase")
-		case "test_ingest_chunk_items_total":
+		case "test_ingest_immutable_items_written_total":
 			for _, m := range mf.GetMetric() {
 				require.Len(t, m.GetLabel(), 1)
 				require.Equal(t, "data_type", m.GetLabel()[0].GetName())
 				chunkItems[m.GetLabel()[0].GetValue()] = m.GetCounter().GetValue()
 			}
-		case "test_ingest_chunk_duration_seconds":
+		case "test_ingest_ledger_range_duration_seconds":
 			require.Len(t, mf.GetMetric(), 1)
 			require.Empty(t, mf.GetMetric()[0].GetLabel())
 			chunks = mf.GetMetric()[0].GetHistogram().GetSampleCount()
 		}
 	}
 	assert.ElementsMatch(t, []string{
-		"test_ingest_items_total",
+		"test_ingest_items_written_total",
 		"test_ingest_ledger_duration_seconds",
 		"test_ingest_phase_duration_seconds",
-		"test_ingest_chunk_duration_seconds",
-		"test_ingest_chunk_writer_duration_seconds",
-		"test_ingest_chunk_items_total",
+		"test_ingest_ledger_range_duration_seconds",
+		"test_ingest_immutable_writer_duration_seconds",
+		"test_ingest_immutable_items_written_total",
 	}, names)
 	assert.Equal(t, map[string]float64{"ledgers": 1, "txhash": 5, "events": 3}, items)
 	assert.Equal(t, map[string]float64{"ledgers": 0, "txhash": 40, "events": 100}, chunkItems)
