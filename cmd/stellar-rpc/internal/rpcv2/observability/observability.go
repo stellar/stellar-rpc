@@ -257,13 +257,15 @@ func NewPrometheusMetrics(registry *prometheus.Registry, namespace string) *Prom
 		// Counts the work in the current plan, not ingestion lag. High during
 		// startup backfill, and 10,000 for some minutes each time 10,000 new
 		// ledgers are complete. The node already serves those ledgers from
-		// RocksDB. During startup backfill a 0 is not final, because a new plan
-		// can follow it. Unset until the first plan of this process, or until
-		// startup backfill ends with nothing to build.
+		// RocksDB. A value above 10,000 after startup means that a lifecycle
+		// run was still busy when the next range completed, so the next plan
+		// has more than one range. During startup backfill a 0 is not final,
+		// because a new plan can follow it. Unset until the first plan of this
+		// process, or until startup backfill ends with nothing to build.
 		ledgersRemaining: &unsetGauge{gauge: gauge(subsystemIngest, "immutable_ledgers_remaining",
 			"Ledgers not yet written to immutable files, in multiples of 10,000. "+
 				"High during startup backfill. "+
-				"After that it is 0, or briefly 10,000 each time a range completes.")},
+				"After that it is normally 0, or briefly 10,000 each time a range completes.")},
 		// Counts the builds in the current plan. One index is a file that finds
 		// the ledger of a transaction hash, for a range of chunks. Each new
 		// chunk rebuilds the current index, so 1 for some minutes at each chunk
