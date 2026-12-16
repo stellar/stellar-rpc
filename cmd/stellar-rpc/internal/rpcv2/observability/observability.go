@@ -122,7 +122,8 @@ const (
 // store and cause. Immutable files have no in-use case: no handle guards them.
 type DeletionFailures struct {
 	// RocksDBInUse counts hot chunks that a reader still held, so the run did
-	// not try to remove them. This is not a fault unless it continues.
+	// not try to remove them. The read was still running more than 30 s past
+	// the longest request time limit, for example on a slow disk.
 	RocksDBInUse int
 	// RocksDBError counts hot chunks whose removal failed.
 	RocksDBError int
@@ -218,8 +219,8 @@ func NewPrometheusMetrics(registry *prometheus.Registry, namespace string) *Prom
 			Namespace: namespace, Subsystem: subsystemStorage, Name: "failed_deletions",
 			Help: "deletion steps that failed in the latest lifecycle run and wait for the next run, " +
 				"by store and reason; " +
-				"reason in_use: a request still read the data, so the run did not try the deletion " +
-				"(rocksdb only, and not a fault unless it continues); " +
+				"reason in_use: a read was still running more than 30 s past the longest request time limit, " +
+				"for example on a slow disk, so the run did not try the deletion (rocksdb only); " +
 				"reason error: the deletion failed; " +
 				"for rocksdb, one step is one chunk (a chunk is 10,000 consecutive ledgers); " +
 				"for immutable_files, one step is one transaction hash index or one batch of files, " +
