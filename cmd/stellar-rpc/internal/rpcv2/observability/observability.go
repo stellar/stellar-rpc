@@ -244,7 +244,8 @@ func NewPrometheusMetrics(registry *prometheus.Registry, namespace string) *Prom
 			Namespace: namespace, Subsystem: subsystemStorage, Name: "rocksdb_ops_after_close_total",
 			Help: "operations on RocksDB data after the node closed it for deletion, " +
 				"because the same ledgers are in the immutable files; " +
-				"a count usually means that a request ran longer than the deletion grace period",
+				"a count means that a request was still running more than 30 s past the longest request time limit, " +
+				"for example because a read was stuck on a slow disk",
 		}, func() float64 { return float64(rocksdb.DeferredCloseOps()) }),
 	)
 	return m
