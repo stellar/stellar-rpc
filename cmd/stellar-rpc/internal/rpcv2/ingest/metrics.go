@@ -216,8 +216,8 @@ func NewPrometheusSink(registry *prometheus.Registry, namespace string) *Prometh
 	coldDuration := prometheus.NewHistogramVec(prometheus.HistogramOpts{
 		Namespace: namespace, Subsystem: metricsSubsystem,
 		Name: "immutable_writer_duration_seconds",
-		Help: "Time spent writing and finalizing immutable files for 10,000 ledgers, by data type. " +
-			"Only successful writes are recorded.",
+		Help: "Duration of successfully writing and finalizing the immutable files " +
+			"for a range of 10,000 ledgers, by data type.",
 		Buckets: coldBuckets,
 	}, []string{labelDataType})
 
