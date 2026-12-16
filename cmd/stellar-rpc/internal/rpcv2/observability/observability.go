@@ -266,12 +266,13 @@ func NewPrometheusMetrics(registry *prometheus.Registry, namespace string) *Prom
 				"After that it is 0, or briefly 10,000 each time a range completes.")},
 		// Counts the builds in the current plan. One index is a file that finds
 		// the ledger of a transaction hash, for a range of chunks. Each new
-		// chunk rebuilds the current index. Unset until the first plan of this
-		// process, or until startup backfill ends with nothing to build.
+		// chunk rebuilds the current index, so 1 for some minutes at each chunk
+		// boundary is normal. Unset until the first plan of this process, or
+		// until startup backfill ends with nothing to build.
 		txHashIndexesRemaining: &unsetGauge{gauge: gauge(subsystemIngest, "txhash_indexes_remaining",
-			"Transaction hash index builds currently scheduled but not yet completed. "+
-				"A value of 1 is normal for a short period each time another 10,000 ledgers "+
-				"are written to immutable files, as the current index is rebuilt.")},
+			"Transaction hash index builds not yet completed. "+
+				"Briefly 1 each time a range of 10,000 ledgers completes, "+
+				"because the node rebuilds the current index.")},
 		// Unset until the first successful build in this process.
 		txHashIndexLastBuild: &unsetGauge{gauge: gauge(subsystemIngest, "txhash_index_last_build_duration_seconds",
 			"Duration of the most recent successful transaction hash index build.")},
