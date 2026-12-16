@@ -233,7 +233,7 @@ func NewPrometheusMetrics(registry *prometheus.Registry, namespace string) *Prom
 			Namespace: namespace, Subsystem: subsystemStorage, Name: "failed_deletions",
 			Help: "Deletion steps deferred or failed during the most recent storage cleanup, by store and reason. " +
 				"The in_use reason indicates a read still running more than 30 seconds past " +
-				"the longest request time limit. A group of files deleted together counts as one step.",
+				"the longest request time limit.",
 			ConstLabels: prometheus.Labels{labelStore: store, labelReason: reason},
 		})}
 	}
@@ -248,8 +248,8 @@ func NewPrometheusMetrics(registry *prometheus.Registry, namespace string) *Prom
 		// startup backfill it shows the sequence before the earliest ledger of
 		// the node, which is not a stored ledger.
 		latestLedger: &unsetGauge{gauge: gauge(subsystemIngest, "local_latest_ledger",
-			"Sequence number of the latest ledger stored by this node. During initial backfill, "+
-				"may report the sequence immediately preceding the earliest ledger to be stored.")},
+			"Sequence number of the latest ledger stored by this node. Before the first backfill "+
+				"stores a ledger, it shows the ledger before the first ledger that the node keeps.")},
 		// Unset until startup backfill ends and the node starts to serve.
 		latestLedgerCloseTime: &unsetGauge{gauge: gauge(subsystemIngest, "local_latest_ledger_close_timestamp_seconds",
 			"Close time of the latest ledger stored by this node, in Unix seconds. "+

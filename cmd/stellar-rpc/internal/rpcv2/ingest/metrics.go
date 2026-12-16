@@ -239,9 +239,8 @@ func NewPrometheusSink(registry *prometheus.Registry, namespace string) *Prometh
 	coldChunkTotal := prometheus.NewHistogram(prometheus.HistogramOpts{
 		Namespace: namespace, Subsystem: metricsSubsystem,
 		Name: "ledger_range_duration_seconds",
-		Help: "Duration of successfully writing a range of 10,000 ledgers to immutable files, " +
-			"during backfill or freeze. Backfill reads, decodes and extracts the ledgers; " +
-			"freeze copies the data from RocksDB.",
+		Help: "Duration of successfully writing a range of 10,000 ledgers to immutable files. " +
+			"During backfill this also includes reading and processing the ledgers.",
 		Buckets: coldBuckets,
 	})
 
