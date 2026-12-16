@@ -256,14 +256,14 @@ func NewPrometheusMetrics(registry *prometheus.Registry, namespace string) *Prom
 				"Available once the node starts serving requests.")},
 		// Counts the work in the current plan, not ingestion lag. High during
 		// startup backfill, and 10,000 for some minutes each time 10,000 new
-		// ledgers are complete. During startup backfill a 0 is not final,
-		// because a new plan can follow it. Unset until the first plan of this
-		// process, or until startup backfill ends with nothing to build.
+		// ledgers are complete. The node already serves those ledgers from
+		// RocksDB. During startup backfill a 0 is not final, because a new plan
+		// can follow it. Unset until the first plan of this process, or until
+		// startup backfill ends with nothing to build.
 		ledgersRemaining: &unsetGauge{gauge: gauge(subsystemIngest, "immutable_ledgers_remaining",
-			"Ledgers remaining to be written to immutable files in currently scheduled work, "+
-				"in increments of 10,000. A value of 10,000 is expected periodically during normal operation; "+
-				"those ledgers are already available to serve requests. "+
-				"During startup backfill, zero does not necessarily mean backfill is complete.")},
+			"Ledgers not yet written to immutable files, in multiples of 10,000. "+
+				"High during startup backfill. "+
+				"After that it is 0, or briefly 10,000 each time a range completes.")},
 		// Counts the builds in the current plan. One index is a file that finds
 		// the ledger of a transaction hash, for a range of chunks. Each new
 		// chunk rebuilds the current index. Unset until the first plan of this
