@@ -28,11 +28,18 @@ type pendingDeletions struct {
 }
 
 type deferredDestroy struct {
-	label   string
+	label string
+	// hot is true for a hot chunk (RocksDB) and false for cold artifacts
+	// (immutable files). The failed-deletions metric reports them by store.
+	hot     bool
 	destroy func() error
 }
 
-func (p *pendingDeletions) add(label string, destroy func() error) {
+func (p *pendingDeletions) addHot(label string, destroy func() error) {
+	p.items = append(p.items, deferredDestroy{label: label, hot: true, destroy: destroy})
+}
+
+func (p *pendingDeletions) addCold(label string, destroy func() error) {
 	p.items = append(p.items, deferredDestroy{label: label, destroy: destroy})
 }
 
@@ -46,7 +53,7 @@ func (p *pendingDeletions) demoteHotChunk(registry HandleRetirer, cat *catalog.C
 	if err := cat.PutHotTransient(c); err != nil {
 		return err
 	}
-	p.add("hot chunk "+c.String(), func() error {
+	p.addHot("hot chunk "+c.String(), func() error {
 		// Close the handle before removing files. A reader still in flight leaves
 		// the transient key for a later run: TryCloseHandle reports false, the next
 		// discard scan re-collects the key, and the registry keeps the handle in its
@@ -66,7 +73,7 @@ func (p *pendingDeletions) demoteChunkArtifacts(cat *catalog.Catalog, refs []cat
 	if err := cat.DemoteChunkArtifacts(refs); err != nil {
 		return err
 	}
-	p.add("chunk artifacts", func() error { return cat.DestroyChunkArtifacts(refs) })
+	p.addCold("chunk artifacts", func() error { return cat.DestroyChunkArtifacts(refs) })
 	return nil
 }
 
@@ -76,14 +83,14 @@ func (p *pendingDeletions) demoteTxHashIndex(cat *catalog.Catalog, cov geometry.
 	if err := cat.DemoteTxHashIndexKey(cov); err != nil {
 		return err
 	}
-	p.add("index "+cov.Key, func() error { return cat.DestroyTxHashIndexKey(cov) })
+	p.addCold("index "+cov.Key, func() error { return cat.DestroyTxHashIndexKey(cov) })
 	return nil
 }
 
 // destroyAll waits the grace period once, then runs every queued destroy. A destroy that
 // fails is logged and left for the next run's scan to re-discover via its still-
-// demoted key. It publishes how many failed, zero included; a shutdown mid-grace
-// runs no destroy and keeps the previous value.
+// demoted key. It publishes how many failed by store and cause, zero included; a
+// shutdown mid-grace runs no destroy and keeps the previous values.
 func (p *pendingDeletions) destroyAll(ctx context.Context, cfg Config) {
 	if len(p.items) > 0 && cfg.Grace > 0 {
 		select {
@@ -92,10 +99,17 @@ func (p *pendingDeletions) destroyAll(ctx context.Context, cfg Config) {
 			return // shutdown: the demoted keys persist for the next run
 		}
 	}
-	failed := 0
+	var failed observability.DeletionFailures
 	for _, it := range p.items {
 		if err := it.destroy(); err != nil {
-			failed++
+			switch {
+			case errors.Is(err, errReaderInFlight):
+				failed.RocksDBInUse++
+			case it.hot:
+				failed.RocksDBError++
+			default:
+				failed.ImmutableFilesError++
+			}
 			cfg.Logger.WithError(err).WithField("target", it.label).
 				Warn("lifecycle: deferred destroy skipped; retry next run")
 		}
