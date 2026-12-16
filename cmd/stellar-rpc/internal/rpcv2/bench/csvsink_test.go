@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/observability"
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/stores/hotchunk"
 )
 
@@ -149,7 +150,7 @@ func TestCSVSinkLastCommitted(t *testing.T) {
 	sink.LiveHotChunks(3)
 	sink.ChunksRemaining(2)
 	sink.TxHashIndexesRemaining(1)
-	sink.FailedDeletions(1)
+	sink.FailedDeletions(observability.DeletionFailures{RocksDBError: 1})
 	written, err := sink.writeCSVs(t.TempDir())
 	require.NoError(t, err)
 	assert.Empty(t, written)

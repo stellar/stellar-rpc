@@ -56,10 +56,9 @@ type Metrics interface {
 	Rebuild(d time.Duration)
 
 	// FailedDeletions sets how many deferred destroys failed in the lifecycle
-	// run that just ended — most commonly a hot handle with a reader still in
-	// flight. It counts destroy steps, not files: a batch of chunk artifacts is
-	// one step.
-	FailedDeletions(count int)
+	// run that just ended. It counts destroy steps, not files: a batch of chunk
+	// artifacts is one step.
+	FailedDeletions(failures DeletionFailures)
 
 	// TxIndexInconsistency counts one lookup where an exact (hot) transaction
 	// index disagreed with the ledger store — the index named a ledger that
@@ -74,16 +73,16 @@ type Metrics interface {
 // NopMetrics discards every signal — the default when a config carries no Metrics.
 type NopMetrics struct{}
 
-func (NopMetrics) LastCommitted(uint32)         {}
-func (NopMetrics) LastCommittedCloseTime(int64) {}
-func (NopMetrics) LiveHotChunks(int)            {}
-func (NopMetrics) ChunksRemaining(int)          {}
-func (NopMetrics) TxHashIndexesRemaining(int)   {}
-func (NopMetrics) TaskRetry(string)             {}
-func (NopMetrics) Rebuild(time.Duration)        {}
-func (NopMetrics) FailedDeletions(int)          {}
-func (NopMetrics) TxIndexInconsistency()        {}
-func (NopMetrics) Freeze(time.Duration)         {}
+func (NopMetrics) LastCommitted(uint32)             {}
+func (NopMetrics) LastCommittedCloseTime(int64)     {}
+func (NopMetrics) LiveHotChunks(int)                {}
+func (NopMetrics) ChunksRemaining(int)              {}
+func (NopMetrics) TxHashIndexesRemaining(int)       {}
+func (NopMetrics) TaskRetry(string)                 {}
+func (NopMetrics) Rebuild(time.Duration)            {}
+func (NopMetrics) FailedDeletions(DeletionFailures) {}
+func (NopMetrics) TxIndexInconsistency()            {}
+func (NopMetrics) Freeze(time.Duration)             {}
 
 // MetricsOrNop returns m, or NopMetrics{} when nil, so call sites never nil-check.
 func MetricsOrNop(m Metrics) Metrics {
@@ -119,6 +118,39 @@ const (
 	TaskTxHashIndex = "txhash_index"
 )
 
+// DeletionFailures is the failed deferred destroys of one lifecycle run, by
+// store and cause. Immutable files have no in-use case: no handle guards them.
+type DeletionFailures struct {
+	// RocksDBInUse counts hot chunks that a reader still held, so the run did
+	// not try to remove them. The read was still running more than 30 s past
+	// the longest request time limit, for example on a slow disk.
+	RocksDBInUse int
+	// RocksDBError counts hot chunks whose removal failed.
+	RocksDBError int
+	// ImmutableFilesError counts indexes and batches of chunk artifacts whose
+	// removal failed.
+	ImmutableFilesError int
+}
+
+// Label names.
+const (
+	labelStore  = "store"
+	labelReason = "reason"
+)
+
+// Values of the store label on storage_failed_deletions and
+// storage_read_duration_seconds.
+const (
+	storeRocksDB        = "rocksdb"
+	storeImmutableFiles = "immutable_files"
+)
+
+// Values of the reason label on storage_failed_deletions.
+const (
+	deletionInUse = "in_use"
+	deletionError = "error"
+)
+
 // unsetGauge is a gauge with no series until its first Set. A plain gauge
 // exports 0 from registration, which reads as a real value: zero ledgers
 // remaining before the first plan reads as a finished backfill.
@@ -149,8 +181,11 @@ type PrometheusMetrics struct {
 	txHashIndexLastBuild   *unsetGauge
 	taskRetries            *prometheus.CounterVec
 	hotChunks              *unsetGauge
-	failedDeletions        *unsetGauge
-	hotTxIndexMismatches   prometheus.Counter
+	// One gauge for each pair of store and reason that can occur.
+	rocksDBInUseDeletions *unsetGauge
+	rocksDBErrorDeletions *unsetGauge
+	fileErrorDeletions    *unsetGauge
+	hotTxIndexMismatches  prometheus.Counter
 }
 
 // NewPrometheusMetrics builds a PrometheusMetrics and MustRegisters its collectors.
@@ -175,8 +210,24 @@ func NewPrometheusMetrics(registry *prometheus.Registry, namespace string) *Prom
 				"db_closed (an operation on a hot database that deferred deletion had closed); " +
 				"the three file_missing reasons count each failed open, when a reader opens the file: " +
 				"one missing file can count more than once, and a missing file that no reader opens has no count",
-			ConstLabels: prometheus.Labels{"reason": reason},
+			ConstLabels: prometheus.Labels{labelReason: reason},
 		}
+	}
+	// One family, one series per store and reason.
+	failedDeletions := func(store, reason string) *unsetGauge {
+		return &unsetGauge{gauge: prometheus.NewGauge(prometheus.GaugeOpts{
+			Namespace: namespace, Subsystem: subsystemStorage, Name: "failed_deletions",
+			Help: "deletion steps that failed in the latest lifecycle run and wait for the next run, " +
+				"by store and reason; " +
+				"reason in_use: a read was still running more than 30 s past the longest request time limit, " +
+				"for example on a slow disk, so the run did not try the deletion (rocksdb only); " +
+				"reason error: the deletion failed; " +
+				"for rocksdb, one step is one chunk (a chunk is 10,000 consecutive ledgers); " +
+				"for immutable_files, one step is one transaction hash index or one batch of files, " +
+				"and a batch counts as 1 for any number of files " +
+				"(no value until the first run of this process that tried its deletions)",
+			ConstLabels: prometheus.Labels{labelStore: store, labelReason: reason},
+		})}
 	}
 	// Six reasons are tallied as package-level atomics in the store and
 	// routing packages, below any metrics plumbing. CounterFuncs export them.
@@ -218,12 +269,10 @@ func NewPrometheusMetrics(registry *prometheus.Registry, namespace string) *Prom
 			"chunks (a chunk is 10,000 consecutive ledgers) that have a RocksDB database on disk, "+
 				"including any that wait for deletion "+
 				"(no value until startup backfill ends and the node starts to serve)")},
-		failedDeletions: &unsetGauge{gauge: gauge(subsystemStorage, "failed_deletions",
-			"deletion steps that failed in the latest lifecycle run and wait for the next run; "+
-				"one step is one RocksDB chunk, one transaction hash index, or one batch of immutable files, "+
-				"and a batch counts as 1 for any number of files "+
-				"(no value until the first run of this process that tried its deletions)")},
-		hotTxIndexMismatches: prometheus.NewCounter(integrityErrors(reasonHotTxIndexMismatch)),
+		rocksDBInUseDeletions: failedDeletions(storeRocksDB, deletionInUse),
+		rocksDBErrorDeletions: failedDeletions(storeRocksDB, deletionError),
+		fileErrorDeletions:    failedDeletions(storeImmutableFiles, deletionError),
+		hotTxIndexMismatches:  prometheus.NewCounter(integrityErrors(reasonHotTxIndexMismatch)),
 	}
 
 	// Both series export zero from the start, so "no retry" is a value.
@@ -233,7 +282,7 @@ func NewPrometheusMetrics(registry *prometheus.Registry, namespace string) *Prom
 	registry.MustRegister(
 		m.latestLedger, m.latestLedgerCloseTime,
 		m.ledgersRemaining, m.txHashIndexesRemaining, m.txHashIndexLastBuild, m.taskRetries,
-		m.hotChunks, m.failedDeletions,
+		m.hotChunks, m.rocksDBInUseDeletions, m.rocksDBErrorDeletions, m.fileErrorDeletions,
 		m.hotTxIndexMismatches,
 		integrityErrorsFunc(reasonChunkUnavailable, query.UnavailableResolves),
 		integrityErrorsFunc(reasonLedgerFileMissing, ledger.MissingPackOpens),
@@ -276,7 +325,7 @@ func NewStoreReadTime(registry *prometheus.Registry, namespace string) *StoreRea
 			"it includes reads that the store answers from memory, " +
 			"and the wait for the open of an immutable file",
 		Buckets: storeReadBuckets,
-	}, []string{"endpoint", "store"})
+	}, []string{"endpoint", labelStore})
 	registry.MustRegister(vec)
 	return &StoreReadTime{vec: vec}
 }
@@ -288,10 +337,10 @@ func (s *StoreReadTime) Observe(endpoint string, times query.StoreTimes) {
 		return
 	}
 	if times.RocksDB.Read {
-		s.vec.WithLabelValues(endpoint, "rocksdb").Observe(times.RocksDB.Spent.Seconds())
+		s.vec.WithLabelValues(endpoint, storeRocksDB).Observe(times.RocksDB.Spent.Seconds())
 	}
 	if times.ImmutableFiles.Read {
-		s.vec.WithLabelValues(endpoint, "immutable_files").Observe(times.ImmutableFiles.Spent.Seconds())
+		s.vec.WithLabelValues(endpoint, storeImmutableFiles).Observe(times.ImmutableFiles.Spent.Seconds())
 	}
 }
 
@@ -318,7 +367,11 @@ func (m *PrometheusMetrics) TaskRetry(task string) { m.taskRetries.WithLabelValu
 
 func (m *PrometheusMetrics) Rebuild(d time.Duration) { m.txHashIndexLastBuild.Set(d.Seconds()) }
 
-func (m *PrometheusMetrics) FailedDeletions(count int) { m.failedDeletions.Set(float64(count)) }
+func (m *PrometheusMetrics) FailedDeletions(failures DeletionFailures) {
+	m.rocksDBInUseDeletions.Set(float64(failures.RocksDBInUse))
+	m.rocksDBErrorDeletions.Set(float64(failures.RocksDBError))
+	m.fileErrorDeletions.Set(float64(failures.ImmutableFilesError))
+}
 
 func (m *PrometheusMetrics) TxIndexInconsistency() { m.hotTxIndexMismatches.Inc() }
 
