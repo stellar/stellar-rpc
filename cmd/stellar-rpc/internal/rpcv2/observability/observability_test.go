@@ -9,7 +9,10 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	supportlog "github.com/stellar/go-stellar-sdk/support/log"
+
 	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/query"
+	"github.com/stellar/stellar-rpc/cmd/stellar-rpc/internal/rpcv2/rocksdb"
 )
 
 // ---------------------------------------------------------------------------
@@ -83,17 +86,20 @@ func TestPrometheusMetrics_RegistersAndRecords(t *testing.T) {
 	m.Freeze(100 * time.Millisecond) // not exported
 
 	values := gather(t, reg)
-	// Six integrity reasons read process-wide tallies, which other tests in
+	// Five integrity reasons read process-wide tallies, which other tests in
 	// this binary may move: pin that they are exported, not their values.
 	const integrity = "test_ns_storage_integrity_errors_total"
 	for _, reason := range []string{
 		reasonChunkUnavailable, reasonLedgerFileMissing, reasonEventsFileMissing,
-		reasonTxHashIndexFileMissing, reasonFileCorrupt, reasonHotStoreClosed,
+		reasonTxHashIndexFileMissing, reasonFileCorrupt,
 	} {
 		series := integrity + "{" + reason + "}"
 		require.Contains(t, values, series, "every reason is exported, zero included")
 		delete(values, series)
 	}
+	// Operations after a close are a process-wide tally too.
+	require.Contains(t, values, opsAfterClose)
+	delete(values, opsAfterClose)
 	mismatch := integrity + "{" + reasonHotTxIndexMismatch + "}"
 	assert.Equal(t, map[string]float64{
 		"test_ns_ingest_local_latest_ledger":                         58,
@@ -110,6 +116,31 @@ func TestPrometheusMetrics_RegistersAndRecords(t *testing.T) {
 
 	m.TxIndexInconsistency()
 	assert.InDelta(t, 1, gather(t, reg)[mismatch], 0)
+}
+
+const opsAfterClose = "test_ns_storage_rocksdb_ops_after_close_total"
+
+// An operation after a deferred close has its own counter. It is not a reason of
+// the integrity family: the stored data is correct.
+func TestPrometheusMetrics_OpsAfterClose(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	NewPrometheusMetrics(reg, "test_ns")
+	before := gather(t, reg)
+
+	store, err := rocksdb.New(rocksdb.Config{Path: t.TempDir(), Logger: supportlog.New()})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+	closed, err := store.CloseIfIdle()
+	require.NoError(t, err)
+	require.True(t, closed)
+	_, _, err = store.LastKey("")
+	require.ErrorIs(t, err, rocksdb.ErrStoreClosed)
+
+	after := gather(t, reg)
+	assert.InDelta(t, before[opsAfterClose]+1, after[opsAfterClose], 0)
+	delete(before, opsAfterClose)
+	delete(after, opsAfterClose)
+	assert.Equal(t, before, after, "no other series moves, the integrity family included")
 }
 
 // These gauges have no series until their first Set: a zero would read as a

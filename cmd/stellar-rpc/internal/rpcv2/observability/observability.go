@@ -110,7 +110,6 @@ const (
 	reasonTxHashIndexFileMissing = "txhash_index_file_missing"
 	reasonFileCorrupt            = "file_corrupt"
 	reasonHotTxIndexMismatch     = "db_txhash_mismatch"
-	reasonHotStoreClosed         = "db_closed"
 )
 
 // Values of the task label on ingest_task_retries_total.
@@ -171,14 +170,13 @@ func NewPrometheusMetrics(registry *prometheus.Registry, namespace string) *Prom
 				"(an immutable file the catalog holds is not on disk), " +
 				"file_corrupt (an immutable file is damaged, truncated, or does not match its chunk or its index; " +
 				"counts each read that finds the damage, so one file can count more than once), " +
-				"db_txhash_mismatch (a hot transaction index names a ledger without the transaction), " +
-				"db_closed (an operation on a hot database that deferred deletion had closed); " +
+				"db_txhash_mismatch (a hot transaction index names a ledger without the transaction); " +
 				"the three file_missing reasons count each failed open, when a reader opens the file: " +
 				"one missing file can count more than once, and a missing file that no reader opens has no count",
 			ConstLabels: prometheus.Labels{"reason": reason},
 		}
 	}
-	// Six reasons are tallied as package-level atomics in the store and
+	// Five reasons are tallied as package-level atomics in the store and
 	// routing packages, below any metrics plumbing. CounterFuncs export them.
 	integrityErrorsFunc := func(reason string, read func() uint64) prometheus.CounterFunc {
 		return prometheus.NewCounterFunc(integrityErrors(reason), func() float64 { return float64(read()) })
@@ -240,7 +238,14 @@ func NewPrometheusMetrics(registry *prometheus.Registry, namespace string) *Prom
 		integrityErrorsFunc(reasonEventsFileMissing, event.MissingFileOpens),
 		integrityErrorsFunc(reasonTxHashIndexFileMissing, txhash.MissingIndexOpens),
 		integrityErrorsFunc(reasonFileCorrupt, stores.CorruptFileReads),
-		integrityErrorsFunc(reasonHotStoreClosed, rocksdb.DeferredCloseOps),
+		// Not an integrity error: the stored data is correct. The caller ran
+		// longer than the deletion grace period.
+		prometheus.NewCounterFunc(prometheus.CounterOpts{
+			Namespace: namespace, Subsystem: subsystemStorage, Name: "rocksdb_ops_after_close_total",
+			Help: "operations on RocksDB data after the node closed it for deletion, " +
+				"because the same ledgers are in the immutable files; " +
+				"a count usually means that a request ran longer than the deletion grace period",
+		}, func() float64 { return float64(rocksdb.DeferredCloseOps()) }),
 	)
 	return m
 }
