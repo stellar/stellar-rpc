@@ -12,8 +12,6 @@ libc = "0.2.147"
 anyhow = "1.0.75"
 serde_json = "1.0"
 
-# Keep each host's `version` line directly after `package`:
-# scripts/check-dependencies.bash reads the protocol from it.
 [workspace.dependencies.soroban-env-host-prev]
 package = "soroban-env-host"
 version = "=30.0.0"
@@ -22,7 +20,7 @@ version = "=30.0.0"
 package = "soroban-env-host"
 version = "=31.0.0"
 git = "https://github.com/stellar/rs-soroban-env"
-rev = "cacb0a9324ec193ea66926e8eb5cc921b06a0066"
+rev = "112b5847f481773021267c94f099490ecb10df28"
 
 [workspace.dependencies.soroban-simulation-prev]
 package = "soroban-simulation"
@@ -32,22 +30,17 @@ version = "=30.0.0"
 package = "soroban-simulation"
 version = "=31.0.0"
 git = "https://github.com/stellar/rs-soroban-env"
-rev = "cacb0a9324ec193ea66926e8eb5cc921b06a0066"
+rev = "112b5847f481773021267c94f099490ecb10df28"
 features = ["unstable-next-api"]
 
 [workspace.dependencies.stellar-xdr]
-# The stellar-xdr release soroban-env-host-curr depends on.
 version = "=30.0.0"
-# `serde`: `Serialize`/`Deserialize` on every XDR type, the XDR-to-JSON direction of xdr2json.
-# `type_enum`: the `Type`/`TypeVariant` reflection enums xdr2json walks (opt-in since v27).
-# `serde_json`: `Type::from_json`, the JSON-to-XDR direction of xdr2json.
 features = ["serde", "type_enum", "serde_json"]
 
 [workspace.dependencies.rand]
 version = "0.8.5"
 features = []
 
-# LTO stays thin-local: fat LTO would give each static library its own copy of the heap counter in ffi::memory.
 [profile.release-with-panic-unwind]
 inherits = "release"
 panic = "unwind"
