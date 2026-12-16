@@ -51,8 +51,8 @@ type tickMetricsRecorder struct {
 
 	mu              sync.Mutex
 	lastCommitted   int
-	liveHotChunks   []int // every value set, in order
-	failedDeletions []int // every value set, in order
+	liveHotChunks   []int                            // every value set, in order
+	failedDeletions []observability.DeletionFailures // every value set, in order
 }
 
 func (r *tickMetricsRecorder) LiveHotChunks(n int) {
@@ -67,10 +67,10 @@ func (r *tickMetricsRecorder) LastCommitted(uint32) {
 	r.lastCommitted++
 }
 
-func (r *tickMetricsRecorder) FailedDeletions(n int) {
+func (r *tickMetricsRecorder) FailedDeletions(f observability.DeletionFailures) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.failedDeletions = append(r.failedDeletions, n)
+	r.failedDeletions = append(r.failedDeletions, f)
 }
 
 // TestRunLifecycleTick_DoesNotReEmitLastCommitted: the lifecycle tick must NOT
@@ -117,7 +117,7 @@ func TestRunLifecycleTick_LiveHotChunksCountsAfterDestroy(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, has, "chunk 0's hot key is gone after the tick")
 	assert.Equal(t, []int{1}, rec.liveHotChunks, "only the live chunk remains, set once")
-	assert.Equal(t, []int{0}, rec.failedDeletions, "every destroy of the run succeeded")
+	assert.Equal(t, []observability.DeletionFailures{{}}, rec.failedDeletions, "every destroy of the run succeeded")
 }
 
 // TestRunLifecycleTick_LiveHotChunksKeepsBusyHandle: a demoted chunk whose destroy
@@ -166,7 +166,8 @@ func TestRunLifecycleTick_LiveHotChunksKeepsBusyHandle(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, geometry.HotTransient, hs, "the demoted key survives the busy destroy")
 	assert.Equal(t, []int{2}, rec.liveHotChunks, "the transient chunk is still on disk and counts")
-	assert.Equal(t, []int{1}, rec.failedDeletions, "the busy destroy is the run's one failed deletion")
+	assert.Equal(t, []observability.DeletionFailures{{RocksDBInUse: 1}}, rec.failedDeletions,
+		"the busy destroy is the run's one failed deletion: RocksDB data in use")
 }
 
 // ---------------------------------------------------------------------------

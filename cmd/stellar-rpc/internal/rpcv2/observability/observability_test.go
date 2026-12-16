@@ -1,7 +1,7 @@
 package observability
 
 import (
-	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -29,7 +29,7 @@ func TestMetricsOrNop_NilNeverPanics(t *testing.T) {
 	m.ChunksRemaining(1)
 	m.TxHashIndexesRemaining(1)
 	m.Rebuild(time.Second)
-	m.FailedDeletions(1)
+	m.FailedDeletions(DeletionFailures{RocksDBInUse: 1})
 	m.TxIndexInconsistency()
 	m.Freeze(time.Second)
 }
@@ -47,11 +47,16 @@ func gather(t *testing.T, reg *prometheus.Registry) map[string]float64 {
 	for _, mf := range families {
 		for _, metric := range mf.GetMetric() {
 			name := mf.GetName()
-			if labels := metric.GetLabel(); len(labels) == 1 && slices.Contains(
-				[]string{"reason", "task", "data_type"}, labels[0].GetName()) {
-				name += "{" + labels[0].GetValue() + "}"
-			} else {
-				require.Empty(t, labels, "%s: only the reason, task and data_type labels are expected", name)
+			// Labels come sorted by name, so a failed-deletions series is
+			// name{reason,store}.
+			labelValues := make([]string, 0, len(metric.GetLabel()))
+			for _, label := range metric.GetLabel() {
+				require.Contains(t, []string{labelReason, "task", "data_type", labelStore}, label.GetName(),
+					"%s: only the reason, task, data_type and store labels are expected", name)
+				labelValues = append(labelValues, label.GetValue())
+			}
+			if len(labelValues) > 0 {
+				name += "{" + strings.Join(labelValues, ",") + "}"
 			}
 			switch {
 			case metric.GetGauge() != nil:
@@ -82,7 +87,7 @@ func TestPrometheusMetrics_RegistersAndRecords(t *testing.T) {
 	m.Rebuild(1500 * time.Millisecond)
 	m.TaskRetry(TaskChunk)
 	m.TaskRetry(TaskChunk)
-	m.FailedDeletions(2)
+	m.FailedDeletions(DeletionFailures{RocksDBInUse: 2, RocksDBError: 3, ImmutableFilesError: 4})
 	m.Freeze(100 * time.Millisecond) // not exported
 
 	values := gather(t, reg)
@@ -110,8 +115,10 @@ func TestPrometheusMetrics_RegistersAndRecords(t *testing.T) {
 		"test_ns_ingest_task_retries_total{" + TaskChunk + "}":       2,
 		"test_ns_ingest_task_retries_total{" + TaskTxHashIndex + "}": 0,
 		"test_ns_storage_rocksdb_chunks":                             4,
-		"test_ns_storage_failed_deletions":                           2,
-		mismatch:                                                     0,
+		"test_ns_storage_failed_deletions{in_use,rocksdb}":           2,
+		"test_ns_storage_failed_deletions{error,rocksdb}":            3,
+		"test_ns_storage_failed_deletions{error,immutable_files}":    4,
+		mismatch: 0,
 	}, values, "exactly these series, with these values")
 
 	m.TxIndexInconsistency()
@@ -155,21 +162,25 @@ func TestPrometheusMetrics_UnsetGaugesExportNothing(t *testing.T) {
 	assert.NotContains(t, values, "test_ns_ingest_txhash_index_last_build_duration_seconds")
 	assert.NotContains(t, values, "test_ns_ingest_ledgers_remaining")
 	assert.NotContains(t, values, "test_ns_ingest_txhash_indexes_remaining")
-	assert.NotContains(t, values, "test_ns_storage_failed_deletions")
+	assert.NotContains(t, values, "test_ns_storage_failed_deletions{in_use,rocksdb}")
+	assert.NotContains(t, values, "test_ns_storage_failed_deletions{error,rocksdb}")
+	assert.NotContains(t, values, "test_ns_storage_failed_deletions{error,immutable_files}")
 	assert.NotContains(t, values, "test_ns_storage_rocksdb_chunks")
 	assert.NotContains(t, values, "test_ns_ingest_local_latest_ledger")
 
 	m.LastCommitted(0)
 	m.LastCommittedCloseTime(0)
 	m.ChunksRemaining(0)
-	m.FailedDeletions(0)
+	m.FailedDeletions(DeletionFailures{})
 	m.LiveHotChunks(0)
 	values = gather(t, reg)
 	for _, name := range []string{
 		"test_ns_ingest_local_latest_ledger",
 		"test_ns_ingest_local_latest_ledger_close_timestamp_seconds",
 		"test_ns_ingest_ledgers_remaining",
-		"test_ns_storage_failed_deletions",
+		"test_ns_storage_failed_deletions{in_use,rocksdb}",
+		"test_ns_storage_failed_deletions{error,rocksdb}",
+		"test_ns_storage_failed_deletions{error,immutable_files}",
 		"test_ns_storage_rocksdb_chunks",
 	} {
 		assert.Contains(t, values, name, "a Set exports the series, zero included")
