@@ -23,9 +23,10 @@ var distinctTermsBuckets = []float64{0, 1, 2, 3, 4, 5, 6, 8, 10, 12, 15, 20, 30,
 
 // Values of the stop_reason label on the scanned-ledgers histogram: why the
 // page stopped. The scan_limit_reached share shows how often
-// query.MaxScanLedgers ends a page.
+// query.MaxScanLedgers ends a page. page_limit_reached is a page that filled,
+// by the event limit of the request or by MaxResponseBytes.
 const (
-	stopPageFilled    = "event_limit_reached"
+	stopPageFilled    = "page_limit_reached"
 	stopWindowEdge    = "scan_limit_reached"
 	stopEndOfRange    = "end_of_range"
 	stopTip           = "waiting_for_ledgers"

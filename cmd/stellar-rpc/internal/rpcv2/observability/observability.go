@@ -244,12 +244,14 @@ func NewPrometheusMetrics(registry *prometheus.Registry, namespace string) *Prom
 	}
 
 	m := &PrometheusMetrics{
-		// Unset until startup reads the sequence from disk. During the first
-		// startup backfill it shows the sequence before the earliest ledger of
-		// the node, which is not a stored ledger.
+		// Unset until startup reads the sequence from disk. Startup backfill
+		// sets it once per pass, not per ledger. The first pass covers history
+		// up to the tip sampled at its start, so it is almost all of the work.
+		// Until the first pass of an empty node ends, it shows the sequence
+		// before the earliest ledger of the node, which is not a stored ledger.
 		latestLedger: &unsetGauge{gauge: gauge(subsystemIngest, "local_latest_ledger",
-			"Sequence number of the latest ledger stored by this node. Before the first backfill "+
-				"stores a ledger, it shows the ledger before the first ledger that the node keeps.")},
+			"Sequence number of the latest ledger stored by this node. During startup backfill, "+
+				"this value advances only after each successful backfill pass.")},
 		// Unset until startup backfill ends and the node starts to serve.
 		latestLedgerCloseTime: &unsetGauge{gauge: gauge(subsystemIngest, "local_latest_ledger_close_timestamp_seconds",
 			"Close time of the latest ledger stored by this node, in Unix seconds. "+
