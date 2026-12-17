@@ -92,28 +92,23 @@ jobs:
           client-id: ${{ secrets.INTERNAL_GO_MODULES_GH_APP_CLIENT_ID }}
           private-key: ${{ secrets.INTERNAL_GO_MODULES_GH_APP_PRIVATE_KEY }}
 
-      # The image build can't reach the internal SDK repo, so vendor the modules with the
-      # redirect first. The build then compiles from vendor/ without fetching.
-      - name: Vendor the Go modules
-        if: steps.internal.outputs.gitconfig != ''
-        env:
-          GITCONFIG: ${{ steps.internal.outputs.gitconfig }}
-          GO_VERSION: ${{ steps.go.outputs.version }}
-        run: |
-          set -euo pipefail
-          docker run --rm --user "$(id -u):$(id -g)" --env HOME=/tmp --env GONOSUMDB \
-            -v "${PWD}/src:/src" -w /src -v "${GITCONFIG}:/etc/gitconfig:ro" \
-            "golang:${GO_VERSION}-bookworm" go mod vendor
-
       - name: Build stellar-rpc
         env:
           VERSION: ${{ steps.version.outputs.version }}
           GO_VERSION: ${{ steps.go.outputs.version }}
+          GITCONFIG: ${{ steps.internal.outputs.gitconfig }}
         run: |
           set -euo pipefail
+          # The Dockerfile's `go mod download` reads the redirect as a build secret, so the
+          # token stays out of the image. A ref whose Dockerfile lacks that mount can't fetch
+          # an internal-only SDK version.
+          internal=()
+          if [ -n "${GITCONFIG}" ]; then
+            internal=(--secret "id=go-modules-gitconfig,src=${GITCONFIG}" --build-arg "GONOSUMDB=${GONOSUMDB}")
+          fi
           docker build -t stellar-rpc:build -f src/cmd/stellar-rpc/docker/Dockerfile --target build \
             --build-arg REPOSITORY_VERSION="${VERSION}-$(git -C src rev-parse HEAD)" \
-            --build-arg GO_VERSION="${GO_VERSION}" src
+            --build-arg GO_VERSION="${GO_VERSION}" "${internal[@]}" src
           id=$(docker create stellar-rpc:build)
           docker cp "${id}:/bin/stellar-rpc" stellar-rpc
           docker rm -f -v "${id}" > /dev/null
