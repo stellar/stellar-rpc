@@ -45,7 +45,8 @@ type Metrics interface {
 	TxHashIndexesRemaining(indexes int)
 
 	// TaskRetry counts one failed attempt of a chunk write or an index build,
-	// at the time its retry is scheduled; task is TaskChunk or TaskTxHashIndex.
+	// at the time its retry is scheduled; task is TaskChunk or TaskTxHashIndex,
+	// the value of the operation label.
 	// The last failed attempt gets no count — no retry is scheduled. A shutdown
 	// during the wait cancels a retry that is already counted.
 	TaskRetry(task string)
@@ -103,18 +104,18 @@ const (
 
 // Values of the reason label on storage_integrity_errors_total.
 const (
-	reasonChunkUnavailable       = "chunk_unavailable"
+	reasonChunkUnavailable       = "ledger_range_unavailable"
 	reasonLedgerFileMissing      = "ledgers_file_missing"
 	reasonEventsFileMissing      = "events_file_missing"
 	reasonTxHashIndexFileMissing = "txhash_index_file_missing"
 	reasonFileCorrupt            = "file_corrupt"
-	reasonHotTxIndexMismatch     = "db_txhash_mismatch"
+	reasonHotTxIndexMismatch     = "rocksdb_txhash_mismatch"
 )
 
-// Values of the task label on ingest_task_retries_total.
+// Values of the operation label on ingest_storage_build_retries_total.
 const (
-	TaskChunk       = "chunk"
-	TaskTxHashIndex = "txhash_index"
+	TaskChunk       = "immutable_write"
+	TaskTxHashIndex = "txhash_index_build"
 )
 
 // DeletionFailures is the failed deferred destroys of one lifecycle run, by
@@ -196,34 +197,43 @@ func NewPrometheusMetrics(registry *prometheus.Registry, namespace string) *Prom
 	}
 	// One family, one series per reason. Each reason should stay at zero, so one
 	// alert rule covers the family: increase > 0.
+	//
+	// Reasons:
+	//   - ledger_range_unavailable: no store serves a 10,000-ledger range inside
+	//     the served range.
+	//   - ledgers_file_missing, events_file_missing, txhash_index_file_missing:
+	//     an immutable file the catalog holds is not on disk. Counted at each
+	//     failed open, so one missing file can count more than once; a missing
+	//     file that no reader opens has no count.
+	//   - file_corrupt: an immutable file is damaged, truncated, or does not
+	//     match its range or its index. Counted at each read that finds the
+	//     damage, so one file can count more than once.
+	//   - rocksdb_txhash_mismatch: a RocksDB txhash index names a ledger
+	//     without the transaction.
 	integrityErrors := func(reason string) prometheus.CounterOpts {
 		return prometheus.CounterOpts{
 			Namespace: namespace, Subsystem: subsystemStorage, Name: "integrity_errors_total",
-			Help: "reads that found storage in a state the design rules out, by reason: " +
-				"chunk_unavailable (no store serves a chunk inside the served range), " +
-				"ledgers_file_missing, events_file_missing, txhash_index_file_missing " +
-				"(an immutable file the catalog holds is not on disk), " +
-				"file_corrupt (an immutable file is damaged, truncated, or does not match its chunk or its index; " +
-				"counts each read that finds the damage, so one file can count more than once), " +
-				"db_txhash_mismatch (a hot transaction index names a ledger without the transaction); " +
-				"the three file_missing reasons count each failed open, when a reader opens the file: " +
-				"one missing file can count more than once, and a missing file that no reader opens has no count",
+			Help: "Reads that detected missing, damaged or inconsistent stored data, by reason. " +
+				"The same problem may be counted more than once.",
 			ConstLabels: prometheus.Labels{labelReason: reason},
 		}
 	}
 	// One family, one series per store and reason.
+	//
+	// The steps wait for the next lifecycle run. in_use (rocksdb only) means
+	// that the run did not try the deletion, because a read was still running
+	// more than 30 s past the longest request time limit, for example on a slow
+	// disk. error means that the deletion failed. For rocksdb, one step is one
+	// 10,000-ledger range. For immutable_files, one step is one transaction
+	// hash index or one batch of files, and a batch counts as 1 for any number
+	// of files. Unset until the first run of this process that tried its
+	// deletions.
 	failedDeletions := func(store, reason string) *unsetGauge {
 		return &unsetGauge{gauge: prometheus.NewGauge(prometheus.GaugeOpts{
 			Namespace: namespace, Subsystem: subsystemStorage, Name: "failed_deletions",
-			Help: "deletion steps that failed in the latest lifecycle run and wait for the next run, " +
-				"by store and reason; " +
-				"reason in_use: a read was still running more than 30 s past the longest request time limit, " +
-				"for example on a slow disk, so the run did not try the deletion (rocksdb only); " +
-				"reason error: the deletion failed; " +
-				"for rocksdb, one step is one chunk (a chunk is 10,000 consecutive ledgers); " +
-				"for immutable_files, one step is one transaction hash index or one batch of files, " +
-				"and a batch counts as 1 for any number of files " +
-				"(no value until the first run of this process that tried its deletions)",
+			Help: "Deletion steps deferred or failed during the most recent storage cleanup, by store and reason. " +
+				"The in_use reason indicates a read still running more than 30 seconds past " +
+				"the longest request time limit.",
 			ConstLabels: prometheus.Labels{labelStore: store, labelReason: reason},
 		})}
 	}
@@ -234,39 +244,52 @@ func NewPrometheusMetrics(registry *prometheus.Registry, namespace string) *Prom
 	}
 
 	m := &PrometheusMetrics{
+		// Unset until startup reads the sequence from disk. Startup backfill
+		// sets it once per pass, not per ledger. The first pass covers history
+		// up to the tip sampled at its start, so it is almost all of the work.
+		// Until the first pass of an empty node ends, it shows the sequence
+		// before the earliest ledger of the node, which is not a stored ledger.
 		latestLedger: &unsetGauge{gauge: gauge(subsystemIngest, "local_latest_ledger",
-			"sequence number of the latest ledger this node has stored "+
-				"(no value until startup reads it from disk; during the first startup backfill "+
-				"it shows the ledger before the earliest ledger of the node)")},
+			"Sequence number of the latest ledger stored by this node. During startup backfill, "+
+				"this value advances only after each successful backfill pass.")},
+		// Unset until startup backfill ends and the node starts to serve.
 		latestLedgerCloseTime: &unsetGauge{gauge: gauge(subsystemIngest, "local_latest_ledger_close_timestamp_seconds",
-			"close time, in unix seconds, of the latest ledger this node has stored "+
-				"(no value until startup backfill ends and the node starts to serve)")},
-		ledgersRemaining: &unsetGauge{gauge: gauge(subsystemIngest, "ledgers_remaining",
-			"ledgers the node has still to write to immutable files, in steps of 10,000: "+
-				"high during startup backfill, and 10,000 for some minutes each time 10,000 "+
-				"new ledgers are complete (the node already serves those ledgers, so it is not a lag); "+
-				"during startup backfill a 0 is not final, because a new plan can follow it; "+
-				"no value until the first plan of this process, "+
-				"or until startup backfill ends with nothing to build")},
+			"Close time of the latest ledger stored by this node, in Unix seconds. "+
+				"Available once the node starts serving requests.")},
+		// Counts the work in the current plan, not ingestion lag. High during
+		// startup backfill, and 10,000 for some minutes each time 10,000 new
+		// ledgers are complete. The node already serves those ledgers from
+		// RocksDB. A value above 10,000 after startup means that a lifecycle
+		// run was still busy when the next range completed, so the next plan
+		// has more than one range. During startup backfill a 0 is not final,
+		// because a new plan can follow it. Unset until the first plan of this
+		// process, or until startup backfill ends with nothing to build.
+		ledgersRemaining: &unsetGauge{gauge: gauge(subsystemIngest, "immutable_ledgers_remaining",
+			"Ledgers not yet written to immutable files, in multiples of 10,000. "+
+				"High during startup backfill. "+
+				"After that it is normally 0, or briefly 10,000 each time a range completes.")},
+		// Counts the builds in the current plan. One index is a file that finds
+		// the ledger of a transaction hash, for a range of chunks. Each new
+		// chunk rebuilds the current index, so 1 for some minutes at each chunk
+		// boundary is normal. Unset until the first plan of this process, or
+		// until startup backfill ends with nothing to build.
 		txHashIndexesRemaining: &unsetGauge{gauge: gauge(subsystemIngest, "txhash_indexes_remaining",
-			"transaction hash index builds the current plan has still to finish "+
-				"(one index is a file that finds the ledger of a transaction hash, for a range of chunks); "+
-				"1 for some minutes at each chunk boundary is normal, because each new chunk rebuilds the current index; "+
-				"no value until the first plan of this process, "+
-				"or until startup backfill ends with nothing to build")},
+			"Transaction hash index builds not yet completed. "+
+				"Briefly 1 each time a range of 10,000 ledgers completes, "+
+				"because the node rebuilds the current index.")},
+		// Unset until the first successful build in this process.
 		txHashIndexLastBuild: &unsetGauge{gauge: gauge(subsystemIngest, "txhash_index_last_build_duration_seconds",
-			"wall-clock of the latest successful transaction hash index build "+
-				"(no value until the first one in this process)")},
+			"Duration of the most recent successful transaction hash index build.")},
 		taskRetries: prometheus.NewCounterVec(prometheus.CounterOpts{
-			Namespace: namespace, Subsystem: subsystemIngest, Name: "task_retries_total",
-			Help: "failed attempts of a chunk write or a transaction hash index build " +
-				"for which a retry was scheduled, by task " +
-				"(the last failed attempt is not counted: the node stops)",
-		}, []string{"task"}),
-		hotChunks: &unsetGauge{gauge: gauge(subsystemStorage, "rocksdb_chunks",
-			"chunks (a chunk is 10,000 consecutive ledgers) that have a RocksDB database on disk, "+
-				"including any that wait for deletion "+
-				"(no value until startup backfill ends and the node starts to serve)")},
+			Namespace: namespace, Subsystem: subsystemIngest, Name: "storage_build_retries_total",
+			Help: "Failed attempts to write immutable files or build transaction hash indexes " +
+				"for which a retry was scheduled, by operation. " +
+				"The final failure that stops the node is not counted.",
+		}, []string{"operation"}),
+		// Each range is one chunk. Unset until startup backfill ends and the
+		// node starts to serve.
+		hotChunks: &unsetGauge{gauge: gauge(subsystemStorage, "rocksdb_ledger_ranges",
+			"Number of 10,000-ledger ranges with RocksDB data on disk, including those awaiting deletion.")},
 		rocksDBInUseDeletions: failedDeletions(storeRocksDB, deletionInUse),
 		rocksDBErrorDeletions: failedDeletions(storeRocksDB, deletionError),
 		fileErrorDeletions:    failedDeletions(storeImmutableFiles, deletionError),
@@ -289,12 +312,16 @@ func NewPrometheusMetrics(registry *prometheus.Registry, namespace string) *Prom
 		integrityErrorsFunc(reasonFileCorrupt, stores.CorruptFileReads),
 		// Not an integrity error: the stored data is correct. The caller ran
 		// longer than the deletion grace period.
+		//
+		// The node closes RocksDB data for deletion because the same ledgers
+		// are in the immutable files. A count means that a request ran more
+		// than 30 s past the longest request time limit, for example a read
+		// stuck on a slow disk. One request can count more than once. Closes
+		// at shutdown are not counted.
 		prometheus.NewCounterFunc(prometheus.CounterOpts{
 			Namespace: namespace, Subsystem: subsystemStorage, Name: "rocksdb_ops_after_close_total",
-			Help: "operations on RocksDB data after the node closed it for deletion, " +
-				"because the same ledgers are in the immutable files; " +
-				"a count means that a request was still running more than 30 s past the longest request time limit, " +
-				"for example because a read was stuck on a slow disk",
+			Help: "Operations rejected after RocksDB data was closed for deletion. " +
+				"Indicates requests still running more than 30 seconds past the longest request time limit.",
 		}, func() float64 { return float64(rocksdb.DeferredCloseOps()) }),
 	)
 	return m
@@ -318,18 +345,22 @@ var storeReadBuckets = []float64{
 
 // NewStoreReadTime registers storage_read_duration_seconds. A series starts
 // at the first request of a method that reads the store.
+//
+// One observation per request for each store it read, so the count is the
+// number of requests that read the store. The time is the sum of the ledger,
+// event and txhash index reads of the request, including reads answered from
+// memory and waits for an immutable file to open. Work between reads is not
+// included, except that an unfiltered event scan includes the work of the
+// request on each event.
+//
+// rocksdb holds the newest ledgers. immutable_files holds completed
+// 10,000-ledger ranges. A completed range is in both until the node deletes
+// its RocksDB data.
 func NewStoreReadTime(registry *prometheus.Registry, namespace string) *StoreReadTime {
 	vec := prometheus.NewHistogramVec(prometheus.HistogramOpts{
 		Namespace: namespace, Subsystem: subsystemStorage, Name: "read_duration_seconds",
-		Help: "time that one request spent in a store " +
-			"(rocksdb holds the newest ledgers, immutable_files the older ones), by JSON-RPC method and store; " +
-			"one observation for each request and each store that the request read, " +
-			"so the count of this histogram is the number of requests that read the store; " +
-			"the time is the sum of the reads of ledgers, events and transaction hash indexes, " +
-			"without the work of the request between the reads, " +
-			"but a scan of events with no filter includes the work of the request on each event; " +
-			"it includes reads that the store answers from memory, " +
-			"and the wait for the open of an immutable file",
+		Help: "Total time a JSON-RPC request spent reading from each store, by method and store. " +
+			"One observation per request for each store read, including reads served from memory.",
 		Buckets: storeReadBuckets,
 	}, []string{"endpoint", labelStore})
 	registry.MustRegister(vec)

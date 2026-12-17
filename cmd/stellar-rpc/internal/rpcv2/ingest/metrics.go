@@ -188,48 +188,59 @@ func NewPrometheusSink(registry *prometheus.Registry, namespace string) *Prometh
 	hotLedger := prometheus.NewHistogram(prometheus.HistogramOpts{
 		Namespace: namespace, Subsystem: metricsSubsystem,
 		Name:    "ledger_duration_seconds",
-		Help:    "live ingestion wall-clock of one fully ingested ledger (all phases plus the fee update)",
+		Help:    "Duration of fully ingesting one ledger during live ingestion, including the fee update.",
 		Buckets: hotBuckets,
 	})
 
+	// Phase values are extract, ledgers, txhash, events, commit and apply. When
+	// a ledger fails, the phases up to and including the failed one are still
+	// recorded.
 	hotPhaseDurVec := prometheus.NewHistogramVec(prometheus.HistogramOpts{
 		Namespace: namespace, Subsystem: metricsSubsystem,
 		Name:    "phase_duration_seconds",
-		Help:    "live ingestion per-ledger phase wall-clock (extract/ledgers/txhash/events/commit/apply)",
+		Help:    "Duration of a live ingestion phase per ledger, by phase.",
 		Buckets: hotBuckets,
 	}, []string{"phase"})
 
+	// Counts items committed to the hot chunk. The txhash data type counts hash
+	// entries, not transactions: a fee-bump transaction adds two hash entries.
 	hotItemsVec := prometheus.NewCounterVec(prometheus.CounterOpts{
 		Namespace: namespace, Subsystem: metricsSubsystem,
-		Name: "items_total",
-		Help: "items live ingestion committed to the hot chunk, by data type " +
-			"(txhash counts hash entries: a fee-bump transaction adds two)",
+		Name: "items_written_total",
+		Help: "Items successfully stored during live ingestion, by data type.",
 	}, []string{labelDataType})
 
+	// Backfill: the ledger writes of the writer and its finalization, without
+	// the ledger read and the shared extract step. Freeze: the whole copy or
+	// merge of the writer from RocksDB. Failed attempts are not recorded.
 	coldDuration := prometheus.NewHistogramVec(prometheus.HistogramOpts{
 		Namespace: namespace, Subsystem: metricsSubsystem,
-		Name: "chunk_writer_duration_seconds",
-		Help: "wall-clock one data type's writer spent on one successfully written chunk (all its " +
-			"ledger writes plus finalize; excludes the ledger read and the shared extract step); " +
-			"a failed attempt is not recorded",
+		Name: "immutable_writer_duration_seconds",
+		Help: "Duration of successfully writing and finalizing the immutable files " +
+			"for a range of 10,000 ledgers, by data type.",
 		Buckets: coldBuckets,
 	}, []string{labelDataType})
 
+	// A failed write is not counted. A chunk written again after a failed fsync
+	// or catalog update counts again.
 	coldItemsVec := prometheus.NewCounterVec(prometheus.CounterOpts{
 		Namespace: namespace, Subsystem: metricsSubsystem,
-		Name: "chunk_items_total",
-		Help: "items the chunk writers wrote, by data type, counted for each successful chunk write; " +
-			"a failed write is not counted, but a chunk written again after a failed fsync or " +
-			"catalog update counts again",
+		Name: "immutable_items_written_total",
+		Help: "Items written to immutable files, by data type, counted for each successful write, " +
+			"including repeated writes of the same data.",
 	}, []string{labelDataType})
 
+	// One successful attempt. Backfill (WriteColdChunk): writer open, ledger
+	// stream reads, XDR decoding, shared extraction, all writers, finalization
+	// and the deferred close. Freeze (FreezeColdChunk): all writers copying or
+	// merging from RocksDB; only the ledgers after the last txhash and event
+	// seals are decompressed and extracted again. Both exclude the fsync and
+	// the catalog update that follow. Failed attempts are not recorded.
 	coldChunkTotal := prometheus.NewHistogram(prometheus.HistogramOpts{
 		Namespace: namespace, Subsystem: metricsSubsystem,
-		Name: "chunk_duration_seconds",
-		Help: "wall-clock of one successful attempt to write the immutable files of one chunk " +
-			"(a chunk is 10,000 consecutive ledgers), " +
-			"during backfill or freeze (ledger read, extract, all writers; not the fsync and " +
-			"catalog update that follow); a failed attempt is not recorded",
+		Name: "ledger_range_duration_seconds",
+		Help: "Duration of successfully writing a range of 10,000 ledgers to immutable files. " +
+			"During backfill this also includes reading and processing the ledgers.",
 		Buckets: coldBuckets,
 	})
 
