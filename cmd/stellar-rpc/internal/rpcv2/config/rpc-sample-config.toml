@@ -91,9 +91,8 @@ endpoint = "localhost:8000"
 # it to the internet.
 admin_endpoint = ""
 # Server-wide limits, applied to every request in addition to the per-method
-# limits below. Two defaults are twice v1's, because the archive node's minimum
-# RAM is twice v1's: max_json_conversion_bytes (v1: 128 MiB) and
-# max_total_response_bytes (v1: 2 GiB).
+# limits below. Two defaults are twice v1's: max_json_conversion_bytes
+# (v1: 128 MiB) and max_total_response_bytes (v1: 2 GiB).
 request_backlog_global_queue_limit = 5000   # in-flight requests, all methods
 max_request_execution_duration = "25s"      # longer requests fail with HTTP 504
 request_execution_warning_threshold = "5s"  # longer requests log a warning
