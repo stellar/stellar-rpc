@@ -180,7 +180,7 @@ curl -s localhost:8000 -H 'content-type: application/json' -d '{"jsonrpc":"2.0",
 ```
 
 > [!NOTE]
-> `getHealth` returns an error until the node has committed a live ledger since it started and its newest ledger closed less than 30 seconds ago. On pubnet that takes about half an hour after `read server listening` appears. Send traffic to the node only once `getHealth` succeeds.
+> `getHealth` returns an error until the node has committed a live ledger since it started and its newest ledger closed less than 30 seconds ago. On pubnet that takes about half an hour after `read server listening` appears on recommended hardware as of this writing. Send traffic to the node only once `getHealth` succeeds.
 
 For a readiness probe, use this command. It exits 0 only when the node is healthy:
 
