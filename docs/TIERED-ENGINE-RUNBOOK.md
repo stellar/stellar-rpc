@@ -14,12 +14,12 @@ If you ran the beta, start from empty volumes. The on-disk formats have changed 
 
 We recommend an AWS `m6i.2xlarge` (8 vCPU, 32 GiB RAM) with every store on four gp3 volumes, and nothing on the instance's local disk:
 
-| Volume | Holds | IOPS | Throughput | Size for full history | Size for 7 days |
-|---|---|---|---|---|---|
-| small | `catalog`, `hot_wal` | 3,000 | 125 MiB/s | 10 GiB | 10 GiB |
-| hot | `hot`, captive core's `storage_path` | 3,000 | 175 MiB/s | 100 GiB | 100 GiB |
-| query | `data_path`, which holds `ledgers`, `events`, `events_index` and `txhash_index` | 3,000 | 175 MiB/s | 8 TiB | 50 GiB |
-| bin | `txhashes`, `scratch` | 3,000 | 125 MiB/s | 512 GiB | 10 GiB |
+| Volume | Holds | IOPS | Throughput | Size |
+|---|---|---|---|---|
+| small | `catalog`, `hot_wal` | 3,000 | 125 MiB/s | 10 GiB |
+| hot | `hot`, captive core's `storage_path` | 3,000 | 175 MiB/s | 100 GiB |
+| query | `data_path`, which holds `ledgers`, `events`, `events_index` and `txhash_index` | 3,000 | 175 MiB/s | 8 TiB |
+| bin | `txhashes`, `scratch` | 3,000 | 125 MiB/s | 512 GiB |
 
 The names in the Holds column are the keys that put each store on its volume in [5.1](#51-rpc-configuration).
 
@@ -46,8 +46,6 @@ Build and host your own data lake using Galexie.
 - [Galexie Admin Guide](https://developers.stellar.org/docs/data/indexers/build-your-own/galexie)
 
 The public AWS Open Data bucket supports anonymous access and requires no AWS credentials or IAM permissions. If using a self-hosted private data lake, configure access via IAM instance roles, mounted cloud credential files, or the standard AWS or Google Cloud credential environment variables.
-
-The lake must have a `.config.json` manifest for the same network as your captive-core file, or startup fails. The public data lake has one.
 
 ---
 
@@ -111,12 +109,7 @@ history_archive_urls = [
 ]
 ```
 
-**Retention** defaults to full history. To keep about 7 days instead, add this section, and use the 7-day sizes in [2](#2-hardware--infrastructure-requirements):
-
-```toml
-[history]
-retention_window = 120960
-```
+**Retention** defaults to full history. Leave the `[history]` section at its defaults.
 
 Set store paths before the first start. If you change one after the node has data, the node can no longer find the data already stored there.
 
@@ -160,7 +153,7 @@ docker run -d --name stellar-rpc \
 
 On initial startup, the container downloads ledger metadata from the configured data lake and backfills history before serving queries. **Nothing is served until the backfill completes.**
 
-- **Time Until Ready:** About 22 hours for full history and about 40 minutes for 7 days, from the first start until `getHealth` succeeds, on the hardware in [2](#2-hardware--infrastructure-requirements).
+- **Time Until Ready:** About 22 hours from the first start until `getHealth` succeeds, on the hardware in [2](#2-hardware--infrastructure-requirements).
 - **Port 8000 Status & Health Checks:** Port 8000 remains closed and `getHealth` fails throughout backfill. Do **not** configure liveness probes (or ECS target group checks) on port 8000, as failing health checks will trigger continuous restart loops. Use admin port 6061 for liveness checks (`GET /metrics` returns 200), and use `getHealth` on port 8000 only as a readiness check, with a probe like the one in [6.2](#62-verifying-node-readiness).
 - **Admin Port (6061):** Open and serving metrics. `stellar_rpc_ingest_local_latest_ledger` advances only after each backfill pass, so it stays flat for most of the backfill. Track progress with the backfill metrics in [6.1](#61-monitoring-backfill-progress).
 
