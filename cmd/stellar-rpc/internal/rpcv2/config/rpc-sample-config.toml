@@ -28,9 +28,9 @@
 #
 # Values shown are the defaults unless a comment says otherwise.
 #
-# Settings that v1 also has keep v1's names: --captive_core.config_path is
-# v1's --captive-core-config-path. Where a default differs from v1's, the comment
-# says so.
+# Settings that the legacy engine also has keep its names:
+# --captive_core.config_path is the legacy engine's --captive-core-config-path.
+# Where a default differs from the legacy engine's, the comment says so.
 
 # -----------------------------------------------------------------------------
 # [storage]: where the daemon's data lives
@@ -75,10 +75,11 @@ data_path = "/var/stellar/rpc"
 # value). Set it here rather than with a flag, so every restart sees the same
 # value.
 earliest_ledger = "genesis"
-# Keep at least the most recent N ledgers, like v1's history-retention-window;
-# 0 keeps everything. N is rounded up to whole chunks, and the chunk in
-# progress is kept too, so 120960 (about 7 days) keeps 130,000 to 139,999
-# ledgers. With both keys set, the later of the two starting points wins.
+# Keep at least the most recent N ledgers, like the legacy engine's
+# history-retention-window; 0 keeps everything. N is rounded up to whole
+# chunks, and the chunk in progress is kept too, so 120960 (about 7 days)
+# keeps 130,000 to 139,999 ledgers. With both keys set, the later of the two
+# starting points wins.
 retention_window = 0
 
 # -----------------------------------------------------------------------------
@@ -91,9 +92,9 @@ endpoint = "localhost:8000"
 # it to the internet.
 admin_endpoint = ""
 # Server-wide limits, applied to every request in addition to the per-method
-# limits below. Two defaults are twice v1's, because the archive node's minimum
-# RAM is twice v1's: max_json_conversion_bytes (v1: 128 MiB) and
-# max_total_response_bytes (v1: 2 GiB).
+# limits below. Two defaults are twice the legacy engine's:
+# max_json_conversion_bytes (legacy: 128 MiB) and max_total_response_bytes
+# (legacy: 2 GiB).
 request_backlog_global_queue_limit = 5000   # in-flight requests, all methods
 max_request_execution_duration = "25s"      # longer requests fail with HTTP 504
 request_execution_warning_threshold = "5s"  # longer requests log a warning
@@ -146,7 +147,8 @@ max_total_response_bytes = "4GiB"           # responses held before they are wri
 #max_limit = 200
 #default_limit = 50
 
-# Lower than v1's 200 and 50 because each item is a whole ledger's metadata.
+# Lower than the legacy engine's 200 and 50, because each item is a whole
+# ledger's metadata.
 [service.methods.getLedgers]
 #queue_limit = 1000
 #max_execution_duration = "10s"
@@ -237,13 +239,14 @@ destination_bucket_path = "my-bucket/path/to/ledgers"
 # [captive_core]: live ingestion through captive stellar-core
 # -----------------------------------------------------------------------------
 [captive_core]
-# A well-known network: "mainnet" (v1's "pubnet" also works), "testnet",
-# "futurenet" or "standalone". For the first three, config_path and
-# history_archive_urls default to the SDK's built-in values for that network,
-# so this one key is enough. As in v1, history_archive_urls must then stay
-# unset, and a config_path file (for your own quorum set) must be for the same
-# network. "standalone" sets only the network passphrase. Unset by default,
-# which takes the network from the config_path file.
+# A well-known network: "mainnet" ("pubnet", the legacy engine's name for it,
+# also works), "testnet", "futurenet" or "standalone". For the first three,
+# config_path and history_archive_urls default to the SDK's built-in values for
+# that network, so this one key is enough. As with the legacy engine,
+# history_archive_urls must then stay unset, and a config_path file (for your
+# own quorum set) must be for the same network. "standalone" sets only the
+# network passphrase. Unset by default, which takes the network from the
+# config_path file.
 #network = "testnet"
 # The captive-core config file: NETWORK_PASSPHRASE (unless network is set) and
 # a quorum set. Required unless network is mainnet, testnet or futurenet.
