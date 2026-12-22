@@ -11,6 +11,7 @@
 ### Fixed
 * **`getLedgers` no longer fails for ledgers older than the local retention window when the config has no `[buffered_storage_backend_config]` section.** With `SERVE_LEDGERS_FROM_DATASTORE` enabled, those requests used to fail with `-32603` ("failed to create buffered storage backend: buffer size must be > 0"). The buffer size and worker count now default to 100 and 10 when the config leaves them unset. An invalid section, such as one with more workers than the buffer size, now stops stellar-rpc at startup instead of failing every such request.
 * Bumped `go-stellar-sdk`, `golang.org/x/net`, `github.com/klauspost/compress` and `go.opentelemetry.io/otel`, and moved from chi v4 to its maintained v5 line, so that govulncheck reports no vulnerabilities. A handler that panics on the admin endpoint now gets a 500 response instead of a dropped connection.
+* Bumped `github.com/go-jose/go-jose/v4` to v4.1.6 and the Rust crates `serde_with` to 3.21.0, `time` to 0.3.47, `rand` to 0.8.6 and `keccak` to 0.1.6, to fix vulnerabilities that Dependabot reports ([#1249](https://github.com/stellar/stellar-rpc/pull/1249)).
 
 ## [v30.0.1](https://github.com/stellar/stellar-rpc/compare/v30.0.0...v30.0.1)
 
