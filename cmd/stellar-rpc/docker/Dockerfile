@@ -45,6 +45,14 @@ COPY --from=rocksdb-build /usr/local/include/ /usr/local/include/
 COPY --from=rocksdb-build /usr/local/lib/libzstd.a /usr/local/lib/librocksdb.a /usr/local/lib/
 
 WORKDIR /go/src/github.com/stellar/stellar-rpc
+
+# The internal repo's package build passes a git config that points the Go SDK at
+# its internal repo, with GONOSUMDB for it (scripts/internal-go-modules.sh).
+# Without the secret this is a plain download.
+ARG GONOSUMDB
+COPY go.mod go.sum ./
+RUN --mount=type=secret,id=go-modules-gitconfig,target=/etc/gitconfig go mod download
+
 ADD . ./
 RUN git config --global --add safe.directory "/go/src/github.com/stellar/stellar-rpc" || true
 
